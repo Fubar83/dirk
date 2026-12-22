@@ -1,0 +1,2319 @@
+// flint demo: a split-pane, keyboard-first file manager. Also hosts a million-row table and a component gallery.
+#include "files.h"
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <psapi.h>
+#include <math.h>
+#include <stdio.h>
+
+using namespace fl;
+
+enum class Kind : u8 { Files, Million, Gallery };
+
+struct Tab {
+    u32 id, gen;
+    Kind kind;
+    wchar_t path[kMaxPath];
+    wchar_t title[128];
+    Listing* list;
+    Arr<int> view;                  // sorted and filtered indices into list->items
+    Scroll scroll;
+    int cursor, anchor;             // rows in view. The cursor is separate from the marks, as in Norton Commander.
+    SortColumn sort;
+    bool asc, loading, flat, editing_path;
+    int zoom;                       // 0-2 rows, 3+ thumbnails
+    int cols;                       // columns in the thumbnail grid, for the arrow keys
+    int renaming;                   // row, or -1
+    double load_started, changed_at;
+    wchar_t filter_text[128];
+    TextBuf filter;
+    wchar_t reselect[260];          // put the cursor here after loading
+    bool rename_new;                // and start renaming it
+    Arr<wchar_t*> back, fwd;
+    int marked;
+    u64 marked_size;
+    HANDLE wait, watch;
+    SizeBatch* batch;               // folder sizes being added up, or null
+    u32 batch_id;
+    wchar_t* size_root;             // the folder they were asked for in
+    float sizes_ms;
+    wchar_t* trail;                 // the deepest path visited below here, for stepping back into it
+    bool search;                    // the filter covers subfolders too
+    SearchJob* job;                 // running search, or null
+    Query base;                     // what the running or finished search looked for
+    u64 scanned;
+    bool unsorted;                  // matches have arrived that are not in view yet
+    double next_sort;
+    Vec2 lasso;                     // marquee start, in content coordinates
+};
+
+struct Pane { u32 id; Arr<Tab*> tabs; int active; Rect rect; };
+struct Node { Node *a, *b, *up; bool down; float ratio; Pane* pane; };
+struct Place { wchar_t name[64]; wchar_t path[MAX_PATH]; wchar_t icon; float used; u64 free_bytes; bool drive; };
+
+static Node* g_root;
+static Arr<Pane*> g_panes;          // in layout order
+static Pane *g_focus, *g_prev;      // the active pane and the one before it
+static u32 g_next_id = 1;
+static Arr<Place> g_places;
+static Arr<wchar_t*> g_bookmarks, g_recent, g_closed;
+static float g_side_w = 196, g_info_w = 300;
+static bool g_side = true, g_info, g_hidden, g_ignored, g_fbar = true, g_perf;     // g_ignored: show what git ignores
+static bool g_open_marks = true, g_open_drives = true, g_open_places = true;
+static u64 g_million = 1000000;
+
+static wchar_t g_edit_text[kMaxPath];       // shared by path editing, renaming and dialogs: only one is active at a time
+static TextBuf g_edit{g_edit_text, kMaxPath};
+static PaletteState g_pal;
+static Op g_op;
+static Arr<wchar_t> g_op_paths;
+static int g_op_count;
+static wchar_t g_op_title[160], g_op_detail[kMaxPath + 32];
+
+static struct { Pane* from; int index; bool drop; } g_tabdrag;
+static struct { bool on, drop; Tab* from; wchar_t target[kMaxPath]; Rect hl; } g_drag;
+
+// Benchmark: flint_demo.exe --bench results.txt
+static wchar_t g_bench[MAX_PATH];
+static Arr<float> g_samples;
+
+constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
+             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5;
+static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
+static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
+static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
+
+template <int N, class... A> static Str Fmt(wchar_t (&buf)[N], const wchar_t* f, A... args) {
+    int n = _snwprintf_s(buf, _TRUNCATE, f, args...);
+    return {buf, (size_t)(n < 0 ? N - 1 : n)};
+}
+
+// ------------------------------------------------------------------ commands
+enum Cmd : u8 {
+    cNone, cPalette, cRename, cView, cEdit, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cQuit,
+    cOtherPane, cSplitRight, cSplitDown, cClosePane, cSwap, cMirror, cOpenOther, cCompare,
+    cNewTab, cCloseTab, cReopen, cNextTab, cPrevTab,
+    cGoTo, cGoLeft, cGoRight, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
+    cMark, cMarkAll, cInvert, cSameType, cCopy, cCut, cPaste, cDeleteKey, cCopyPath,
+    cOpen, cOpenTab, cExplorer, cTerminal, cProperties,
+    cFlat, cSizes, cHidden, cIgnored, cGrid, cBigger, cSmaller, cSidebar, cFBar, cPerf, cAnim,
+    cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent,
+    cMillion, cGallery, cCount
+};
+enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2 };
+struct CmdInfo { Cmd id; wchar_t icon; const wchar_t* name; const wchar_t* keys; int vk; u32 mods; u8 when; int vk2 = 0; };
+static const CmdInfo kCmds[] = {
+    {cPalette, icon::Bolt, L"Show all commands", L"F1|Ctrl+Shift+P", VK_F1, 0, Always},
+    {cRename, icon::Rename, L"Rename", L"F2", VK_F2, 0, FilesOnly},
+    {cView, icon::Eye, L"Toggle inspector", L"F3", VK_F3, 0, Always},
+    {cEdit, icon::Code, L"Edit file", L"F4", VK_F4, 0, FilesOnly},
+    {cCopyTo, icon::Copy, L"Copy to other pane", L"F5", VK_F5, 0, FilesOnly},
+    {cMoveTo, icon::Forward, L"Move to other pane", L"F6", VK_F6, 0, FilesOnly},
+    {cNewFolder, icon::NewFolder, L"New folder", L"F7", VK_F7, 0, FilesOnly},
+    {cDelete, icon::Delete, L"Delete to Recycle Bin", L"F8|Del", VK_F8, 0, FilesOnly},
+    {cContext, icon::More, L"Item menu", L"F9", VK_F9, 0, FilesOnly, VK_APPS},
+    {cQuit, icon::Close, L"Quit", L"F10", VK_F10, 0, Always},
+    {cOtherPane, icon::SplitRight, L"Switch pane", L"Tab", VK_TAB, 0, Always},
+    {cSplitRight, icon::SplitRight, L"Split right", L"Ctrl+Shift+Right", VK_RIGHT, ModCtrl | ModShift, NotTyping},
+    {cSplitDown, icon::SplitDown, L"Split down", L"Ctrl+Shift+Down", VK_DOWN, ModCtrl | ModShift, NotTyping},
+    {cClosePane, icon::Close, L"Close pane", L"Ctrl+Shift+W", 'W', ModCtrl | ModShift, Always},
+    {cSwap, icon::Refresh, L"Swap panes", L"Ctrl+U", 'U', ModCtrl, Always},
+    {cMirror, icon::Copy, L"Show this folder in other pane", L"Ctrl+E", 'E', ModCtrl, FilesOnly},
+    {cOpenOther, icon::OpenNew, L"Open folder in other pane", L"Ctrl+Enter", VK_RETURN, ModCtrl, FilesOnly},
+    {cCompare, icon::Check, L"Compare panes: mark new and changed files", L"Ctrl+M", 'M', ModCtrl, FilesOnly},
+    {cNewTab, icon::Add, L"New tab", L"Ctrl+T", 'T', ModCtrl, Always},
+    {cCloseTab, icon::Close, L"Close tab", L"Ctrl+W", 'W', ModCtrl, Always},
+    {cReopen, icon::Undo, L"Reopen closed tab", L"Ctrl+Shift+T", 'T', ModCtrl | ModShift, Always},
+    {cNextTab, icon::Forward, L"Next tab", L"Ctrl+Tab", VK_TAB, ModCtrl, Always},
+    {cPrevTab, icon::Back, L"Previous tab", L"Ctrl+Shift+Tab", VK_TAB, ModCtrl | ModShift, Always},
+    {cGoTo, icon::Search, L"Go to folder", L"Ctrl+P", 'P', ModCtrl, Always},
+    {cGoLeft, icon::Drive, L"Choose folder for first pane", L"Alt+F1", VK_F1, ModAlt, Always},
+    {cGoRight, icon::Drive, L"Choose folder for second pane", L"Alt+F2", VK_F2, ModAlt, Always},
+    {cPath, icon::Rename, L"Edit path", L"Ctrl+L", 'L', ModCtrl, FilesOnly},
+    {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly},
+    {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly},
+    {cUp, icon::Up, L"Up one folder", L"Left|Backspace", VK_UP, ModAlt, FilesOnly},
+    {cRefresh, icon::Refresh, L"Refresh", L"Ctrl+R", 'R', ModCtrl, FilesOnly},
+    {cBookmark, icon::Star, L"Bookmark this folder", L"Ctrl+D", 'D', ModCtrl, FilesOnly},
+    {cFilter, icon::Filter, L"Filter; press again to include subfolders", L"Ctrl+F", 'F', ModCtrl, FilesOnly},
+    {cSearch, icon::Search, L"Search subfolders", L"Ctrl+Shift+F", 'F', ModCtrl | ModShift, FilesOnly},
+    {cMark, icon::Check, L"Mark and move down", L"Ins|Space", VK_INSERT, 0, FilesOnly},
+    {cMarkAll, icon::Check, L"Mark all", L"Ctrl+A", 'A', ModCtrl, NotTyping | FilesOnly},
+    {cInvert, icon::Check, L"Invert marks", L"Num *", VK_MULTIPLY, 0, NotTyping | FilesOnly},
+    {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly},
+    {cCopy, icon::Copy, L"Copy", L"Ctrl+C", 'C', ModCtrl, NotTyping | FilesOnly},
+    {cCut, icon::Cut, L"Cut", L"Ctrl+X", 'X', ModCtrl, NotTyping | FilesOnly},
+    {cPaste, icon::Paste, L"Paste", L"Ctrl+V", 'V', ModCtrl, NotTyping | FilesOnly},
+    {cDeleteKey, 0, nullptr, nullptr, VK_DELETE, 0, NotTyping | FilesOnly},
+    {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly},
+    {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly},
+    {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly},
+    {cExplorer, icon::Folder, L"Show in File Explorer", nullptr, 0, 0, FilesOnly},
+    {cTerminal, icon::Terminal, L"Open terminal here", L"Alt+T", 'T', ModAlt, FilesOnly},
+    {cProperties, icon::Info, L"Properties", L"Alt+Enter", VK_RETURN, ModAlt, FilesOnly},
+    {cFlat, icon::Layers, L"Flatten subfolders", L"Ctrl+G", 'G', ModCtrl, FilesOnly},
+    {cSizes, icon::Speed, L"Calculate folder sizes", L"Ctrl+Shift+S", 'S', ModCtrl | ModShift, FilesOnly},
+    {cHidden, icon::Eye, L"Show hidden files", L"Ctrl+H", 'H', ModCtrl, Always},
+    {cIgnored, icon::Eye, L"Show files ignored by git", L"Ctrl+I", 'I', ModCtrl, Always},
+    {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly},
+    {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly},
+    {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly},
+    {cSidebar, icon::Sidebar, L"Toggle sidebar", L"Ctrl+B", 'B', ModCtrl, Always},
+    {cFBar, icon::List, L"Toggle function key bar", nullptr, 0, 0, Always},
+    {cPerf, icon::Speed, L"Toggle performance readout", L"Ctrl+Shift+I", 'I', ModCtrl | ModShift, Always},
+    {cAnim, icon::Bolt, L"Toggle animations", nullptr, 0, 0, Always},
+    {cUiBigger, icon::FontSize, L"Larger interface", L"Ctrl +", VK_OEM_PLUS, ModCtrl, Always, VK_ADD},
+    {cUiSmaller, icon::FontSize, L"Smaller interface", L"Ctrl -", VK_OEM_MINUS, ModCtrl, Always, VK_SUBTRACT},
+    {cUiReset, icon::FontSize, L"Reset interface size", L"Ctrl+0", '0', ModCtrl, Always},
+    {cThemeSystem, icon::Palette, L"Theme: follow Windows", nullptr, 0, 0, Always},
+    {cThemeLight, icon::Palette, L"Theme: Light", nullptr, 0, 0, Always},
+    {cThemeDark, icon::Palette, L"Theme: Dark", nullptr, 0, 0, Always},
+    {cThemeMidnight, icon::Palette, L"Theme: Midnight", nullptr, 0, 0, Always},
+    {cThemeEmber, icon::Palette, L"Theme: Ember", nullptr, 0, 0, Always},
+    {cWinAccent, icon::Palette, L"Toggle Windows accent colour", nullptr, 0, 0, Always},
+    {cMillion, icon::Speed, L"Open million-row table", nullptr, 0, 0, Always},
+    {cGallery, icon::Palette, L"Open component gallery", nullptr, 0, 0, Always},
+};
+static const CmdInfo* FindCmd(Cmd c) { for (auto& i : kCmds) if (i.id == c) return &i; return kCmds; }
+static void Exec(Ui& ui, Cmd c);
+
+// ---------------------------------------------------------------------- tabs
+static Tab& Cur(Pane* p = nullptr) { if (!p) p = g_focus; return *p->tabs[p->active]; }
+static bool IsFiles(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files; }
+static Entry* At(Tab& t, int row) { return t.list && row >= 0 && row < t.view.n ? &t.list->items[t.view[row]] : nullptr; }
+
+static Pane* Other() {
+    if (g_prev && g_prev != g_focus) for (Pane* p : g_panes) if (p == g_prev) return p;
+    for (Pane* p : g_panes) if (p != g_focus) return p;
+    return nullptr;
+}
+static void SetFocus(Ui& ui, Pane* p) {
+    if (!p || p == g_focus) return;
+    g_prev = g_focus;
+    g_focus = p;
+    ui.Focus(0);
+}
+
+static void SetTitle(Tab& t) {
+    if (t.kind == Kind::Million) { wcscpy_s(t.title, L"1,000,000 rows"); return; }
+    if (t.kind == Kind::Gallery) { wcscpy_s(t.title, L"Components"); return; }
+    const wchar_t* s = wcsrchr(t.path, L'\\');
+    wcsncpy_s(t.title, s && s[1] ? s + 1 : t.path, _TRUNCATE);
+}
+
+static void Unwatch(Tab& t) {
+    if (t.wait) UnregisterWaitEx(t.wait, nullptr);
+    if (t.watch) FindCloseChangeNotification(t.watch);
+    t.wait = t.watch = nullptr;
+}
+
+static void CountMarks(Tab& t) {
+    t.marked = 0;
+    t.marked_size = 0;
+    if (t.list) for (Entry& e : t.list->items) if (e.marked) { t.marked++; t.marked_size += e.size; }
+}
+
+static void EndBatch(Tab& t) { if (t.batch) EndSizes(t.batch); t.batch = nullptr; }
+
+static bool Inside(const wchar_t* root, const wchar_t* path) {
+    size_t n = wcslen(root);
+    if (n && root[n - 1] == '\\') n--;
+    return !_wcsnicmp(root, path, n) && (!path[n] || path[n] == '\\');
+}
+
+// Only ever runs on request: the marked folders, or all of them if nothing is marked. Totals of everything below
+// are kept, so subfolders show their sizes when opened.
+static void SizeFolders(Ui& ui, Tab& t) {
+    if (!t.list || (t.list->flat && !t.list->search) || t.loading || t.job) return;
+    EndBatch(t);
+    FillSizes(*t.list, false);
+    Arr<int> items;
+    bool marks = false;
+    for (int i : t.view) marks |= t.list->items[i].dir && t.list->items[i].marked;
+    for (int i : t.view) {
+        Entry& e = t.list->items[i];
+        if (!e.dir || e.link || (marks && !e.marked)) continue;
+        e.sized = Entry::Sizing;
+        e.size = 0;
+        items.Push(i);
+    }
+    if (items.n) {
+        static u32 id;
+        free(t.size_root);
+        t.size_root = _wcsdup(t.path);
+        t.sizes_ms = 0;
+        t.batch_id = ++id;
+        t.batch = StartSizes(*t.list, items, id);
+    }
+    items.Free();
+    CountMarks(t);
+    ui.Redraw();
+}
+
+static void EndJob(Tab& t) { if (t.job) EndSearch(t.job); t.job = nullptr; t.unsorted = false; }
+
+static void Load(Ui& ui, Tab& t) {
+    EndJob(t);
+    if (t.batch && !Inside(t.size_root, t.path)) EndBatch(t);     // keeps going while you look around below
+    t.loading = true;
+    t.load_started = ui.time;
+    t.changed_at = 0;
+    Query q = ParseQuery(t.filter.View());
+    if (t.search && !q.Empty()) {
+        t.loading = false;
+        t.scanned = 0;
+        t.base = q;
+        t.job = StartSearch(t.id, ++t.gen, t.path, q, g_hidden, g_ignored);
+        return;
+    }
+    LoadListing(t.id, ++t.gen, t.path, t.flat, !g_ignored);
+}
+
+static float RowH(const Tab& t) { return t.zoom == 0 ? 22.0f : t.zoom == 1 ? 26.0f : 32.0f; }
+static constexpr float kTiles[] = {72, 104, 144, 196, 256};
+static constexpr int kMaxZoom = 7;
+static float TileH(const Tab& t) { return kTiles[t.zoom - 3] + 42; }
+
+static void Reveal(Ui& ui, Tab& t) {
+    float h = g_focus->rect.H() - 32 - 30 - 25 - (t.zoom < 3 ? 25 : 0);
+    if (t.cursor < 0) return;
+    if (t.zoom < 3) ui.ScrollTo(t.scroll, t.cursor * (double)RowH(t), (t.cursor + 1) * (double)RowH(t) + 4, h);
+    else {
+        int row = t.cursor / Max(1, t.cols);
+        ui.ScrollTo(t.scroll, row * (double)TileH(t), (row + 1) * (double)TileH(t) + 12, h);
+    }
+}
+
+// After the filter changed: decides whether what is there can be narrowed down, or the disk has to be read again.
+static void SyncSearch(Ui& ui, Tab& t) {
+    bool results = t.list && t.list->search;
+    Query q = ParseQuery(t.filter.View());
+    if (!t.search || q.Empty()) {
+        if (t.job || results) Load(ui, t);
+        return;
+    }
+    if (t.job ? Narrows(q, t.base) : results && !t.list->truncated && Narrows(q, t.base)) return;
+    Load(ui, t);
+}
+
+// Keeps the cursor on the same item when the order or the filter changes. While a search is adding matches (stay),
+// also keeps it in the same place on screen.
+static void Rebuild(Tab& t, bool stay = false) {
+    if (!t.list) return;
+    int item = t.cursor >= 0 && t.cursor < t.view.n ? t.view[t.cursor] : -1;
+    int row = t.cursor;
+    BuildView(*t.list, ParseQuery(t.filter.View()), g_hidden, g_ignored, t.sort, t.asc, t.view);
+    t.renaming = -1;
+    t.cursor = t.view.n ? 0 : -1;
+    if (stay ? row > 0 : !t.filter.len) for (int i = 0; i < t.view.n; i++) if (t.view[i] == item) t.cursor = i;
+    if (stay && row > 0 && t.zoom < 3) {
+        double by = (t.cursor - row) * (double)RowH(t);
+        t.scroll.pos += by;
+        t.scroll.target += by;
+    }
+    t.anchor = t.cursor;
+}
+
+static void ClearHistory(Arr<wchar_t*>& h) { while (h.n) free(h[--h.n]); }
+static void Remember(Arr<wchar_t*>& list, const wchar_t* path, int max) {
+    for (int i = 0; i < list.n; i++) if (!_wcsicmp(list[i], path)) { free(list[i]); list.Remove(i); break; }
+    list.Insert(0, _wcsdup(path));
+    if (list.n > max) free(list[--list.n]);
+}
+
+// Going up remembers the way down, over any number of levels: each folder gets its old cursor position back, so
+// Left, Left, Right, Right ends where it began. Entering any other folder starts a new trail there.
+static void FollowTrail(Tab& t, const wchar_t* to) {
+    Entry* e = At(t, t.cursor);
+    if (e && !t.flat && !t.loading && Inside(to, t.path) && !Inside(t.path, to)) {
+        wchar_t item[kMaxPath];
+        Str n = t.list->Name(*e);
+        size_t len = wcslen(t.path);
+        if (len + n.size() + 2 < kMaxPath) {
+            Fmt(item, t.path[len - 1] == '\\' ? L"%s%.*s" : L"%s\\%.*s", t.path, (int)n.size(), n.data());
+            if (!t.trail || !Inside(item, t.trail)) { free(t.trail); t.trail = _wcsdup(item); }
+        }
+    }
+    if (!t.trail || !Inside(to, t.trail)) { free(t.trail); t.trail = _wcsdup(to); }
+}
+
+static void Go(Ui& ui, Tab& t, const wchar_t* path) {
+    wchar_t p[kMaxPath];
+    wcsncpy_s(p, path, _TRUNCATE);      // path may point into t
+    FollowTrail(t, p);
+    wcscpy_s(t.path, p);
+    t.kind = Kind::Files;
+    t.scroll = {};
+    t.cursor = t.anchor = -1;
+    t.renaming = -1;
+    t.flat = t.editing_path = t.search = false;
+    t.filter.Set({});
+    if (ui.IsFocused(FilterId(t))) ui.Focus(0);
+    size_t n = wcslen(t.path);
+    const wchar_t* next = t.trail + Min(n, wcslen(t.trail));
+    if (*next == '\\') next++;
+    wcsncpy_s(t.reselect, next, Min(wcscspn(next, L"\\"), ARRAYSIZE(t.reselect) - 1));
+    SetTitle(t);
+    Remember(g_recent, t.path, 60);
+    Load(ui, t);
+}
+static void Navigate(Ui& ui, Tab& t, const wchar_t* path) {
+    if (t.path[0]) t.back.Push(_wcsdup(t.path));
+    ClearHistory(t.fwd);
+    Go(ui, t, path);
+}
+static void History(Ui& ui, Tab& t, Arr<wchar_t*>& from, Arr<wchar_t*>& to) {
+    if (!from.n) return;
+    wchar_t* p = from[--from.n];
+    to.Push(_wcsdup(t.path));
+    Go(ui, t, p);
+    free(p);
+}
+static bool ParentOf(const wchar_t* path, wchar_t (&out)[kMaxPath]) {
+    wcscpy_s(out, path);
+    size_t n = wcslen(out);
+    if (n <= 3) return false;
+    if (out[n - 1] == '\\') out[--n] = 0;
+    wchar_t* s = wcsrchr(out, L'\\');
+    if (!s || s == out || (out[0] == '\\' && s - out < 3)) return false;
+    s[s == out + 2 ? 1 : 0] = 0;        // keep the slash in "C:\"
+    return true;
+}
+static void GoUp(Ui& ui, Tab& t) {
+    if (t.search) {                     // out of the results first
+        t.search = false;
+        t.filter.Set({});
+        SyncSearch(ui, t);
+        return;
+    }
+    wchar_t up[kMaxPath];
+    if (ParentOf(t.path, up)) Navigate(ui, t, up);
+}
+
+static Tab& NewTab(Ui& ui, Pane* pane, Kind kind, const wchar_t* path, int at = -1) {
+    Tab* t = (Tab*)calloc(1, sizeof(Tab));
+    if (!t) abort();
+    t->id = g_next_id++;
+    t->kind = kind;
+    t->asc = true;
+    t->cursor = t->anchor = t->renaming = -1;
+    t->filter.data = t->filter_text;
+    t->filter.cap = ARRAYSIZE(t->filter_text);
+    if (at < 0) at = pane->tabs.n;
+    pane->tabs.Insert(at, t);
+    pane->active = at;
+    if (kind == Kind::Files) Go(ui, *t, path);
+    SetTitle(*t);
+    ui.Redraw();
+    return *t;
+}
+
+static void CloseTab(Ui& ui, Pane* p, int i) {
+    Tab* t = p->tabs[i];
+    if (t->kind == Kind::Files) Remember(g_closed, t->path, 20);
+    Unwatch(*t);
+    EndBatch(*t);
+    EndJob(*t);
+    free(t->size_root);
+    free(t->trail);
+    FreeMsg(t->list);
+    t->view.Free();
+    ClearHistory(t->back);
+    ClearHistory(t->fwd);
+    t->back.Free();
+    t->fwd.Free();
+    if (g_drag.from == t) g_drag = {};
+    free(t);
+    p->tabs.Remove(i);
+    if (p->active > i || p->active == p->tabs.n) p->active = Max(0, p->active - 1);
+    ui.Redraw();
+}
+
+// --------------------------------------------------------------------- panes
+static Node* LeafOf(Node* n, Pane* p) {
+    if (n->pane) return n->pane == p ? n : nullptr;
+    Node* l = LeafOf(n->a, p);
+    return l ? l : LeafOf(n->b, p);
+}
+static void CollectPanes(Node* n) {
+    if (n->pane) g_panes.Push(n->pane);
+    else { CollectPanes(n->a); CollectPanes(n->b); }
+}
+static Node* NewLeaf(Node* up) {
+    Node* n = (Node*)calloc(1, sizeof(Node));
+    if (!n) abort();
+    n->pane = (Pane*)calloc(1, sizeof(Pane));
+    if (!n->pane) abort();
+    n->pane->id = g_next_id++;
+    n->up = up;
+    return n;
+}
+static Pane* SplitPane(Pane* p, bool down, bool before = false) {
+    Node* leaf = LeafOf(g_root, p);
+    Node* keep = (Node*)calloc(1, sizeof(Node));
+    if (!keep) abort();
+    keep->pane = p;
+    keep->up = leaf;
+    Node* fresh = NewLeaf(leaf);
+    leaf->pane = nullptr;
+    leaf->down = down;
+    leaf->ratio = 0.5f;
+    leaf->a = before ? fresh : keep;
+    leaf->b = before ? keep : fresh;
+    g_panes.Clear();
+    CollectPanes(g_root);
+    return fresh->pane;
+}
+// Removes panes whose last tab was closed; the neighbour takes over the space.
+static void PrunePanes(Ui& ui) {
+    for (int i = 0; i < g_panes.n; i++) {
+        Pane* p = g_panes[i];
+        if (p->tabs.n) continue;
+        Node* leaf = LeafOf(g_root, p);
+        if (!leaf->up) { ui.Quit(); return; }
+        Node* up = leaf->up;
+        Node* rest = up->a == leaf ? up->b : up->a;
+        Node* above = up->up;
+        *up = *rest;
+        up->up = above;
+        if (up->a) { up->a->up = up; up->b->up = up; }
+        free(rest);
+        free(leaf);
+        p->tabs.Free();
+        free(p);
+        g_panes.Clear();
+        CollectPanes(g_root);
+        if (g_prev == p) g_prev = nullptr;
+        if (g_focus == p) {
+            g_focus = g_panes[0];
+            for (Pane* q : g_panes) if (q == g_prev) g_focus = q;
+        }
+        ui.Redraw();
+        i = -1;
+    }
+}
+
+// ------------------------------------------------------------------ messages
+static void CALLBACK OnChange(void* ctx, BOOLEAN) {
+    ChangedMsg* m = (ChangedMsg*)calloc(1, sizeof(ChangedMsg));
+    if (!m) return;
+    m->kind = MsgKind::Changed;
+    m->tab = (u32)(ULONG_PTR)ctx;
+    PostMsg(m);
+}
+
+static Tab* FindTab(u32 id) {
+    for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->id == id) return t;
+    return nullptr;
+}
+
+static u64 HashName(Str s) {
+    u64 h = 0xcbf29ce484222325ull;
+    for (wchar_t c : s) h = (h ^ FoldCase(c)) * 0x100000001b3ull;
+    return h;
+}
+
+static bool HasHash(const Arr<u64>& sorted, u64 h) {
+    int lo = 0, hi = sorted.n;
+    while (lo < hi) { int m = (lo + hi) / 2; if (sorted[m] < h) lo = m + 1; else hi = m; }
+    return lo < sorted.n && sorted[lo] == h;
+}
+
+static Listing* g_go_list;          // folder being completed in the Go to palette
+static wchar_t g_go_dir[kMaxPath];
+static u32 g_go_gen;
+static PreviewMsg* g_preview;
+static u32 g_preview_gen;
+static u64 g_preview_key;
+static Scroll g_preview_scroll;
+static Listing* g_peek;             // folder shown in the inspector
+static Arr<int> g_peek_view, g_go_view;
+
+static void OnListing(Ui& ui, Listing* l) {
+    if (!l->tab) {
+        Listing*& slot = l->gen & 0x80000000 ? g_peek : g_go_list;
+        u32 want = l->gen & 0x80000000 ? (g_preview_gen | 0x80000000) : g_go_gen;
+        if (l->gen != want) { FreeMsg(l); return; }
+        FreeMsg(slot);
+        slot = l;
+        BuildView(*l, ParseQuery({}), g_hidden, true, SortName, true, l == g_peek ? g_peek_view : g_go_view);
+        return;
+    }
+    Tab* t = FindTab(l->tab);
+    if (!t || t->gen != l->gen) { FreeMsg(l); return; }
+    // A reload of the same folder keeps the marks, the cursor and the scroll position.
+    Arr<u64> marks;
+    u64 at = 0;
+    int row = t->cursor;
+    bool same = t->list && !wcscmp(t->list->path, l->path) && t->list->flat == l->flat;
+    if (same) {
+        for (Entry& e : t->list->items) if (e.marked) marks.Push(HashName(t->list->Name(e)));
+        if (Entry* e = At(*t, t->cursor)) at = HashName(t->list->Name(*e));
+    }
+    Sort(marks.data, marks.n, [](auto a, auto b) { return a < b; });
+    if (marks.n) for (Entry& e : l->items) e.marked = HasHash(marks, HashName(l->Name(e))) && (g_ignored || !e.ignored);
+    marks.Free();
+    if (!l->flat) FillSizes(*l, t->batch != nullptr);
+    FreeMsg(t->list);
+    t->list = l;
+    t->loading = false;
+    t->cursor = -1;
+    int renaming = t->renaming;
+    Rebuild(*t);
+    if (same) t->cursor = Clamp(row, t->view.n ? 0 : -1, t->view.n - 1);
+    if (at || t->reselect[0]) for (int i = 0; i < t->view.n; i++) {
+        Str n = l->Name(l->items[t->view[i]]);
+        if (t->reselect[0] ? n.size() == wcslen(t->reselect) && !_wcsnicmp(n.data(), t->reselect, n.size()) : HashName(n) == at) { t->cursor = i; break; }
+    }
+    if (same && renaming >= 0) t->renaming = t->cursor;
+    t->anchor = t->cursor;
+    if (t->reselect[0]) {
+        if (t->cursor > 0) for (Pane* p : g_panes) if (&Cur(p) == t) { Pane* f = g_focus; g_focus = p; Reveal(ui, *t); g_focus = f; t->scroll.pos = t->scroll.target; }
+        if (t->rename_new) Exec(ui, cRename);
+        t->reselect[0] = 0;
+    }
+    t->rename_new = false;
+    CountMarks(*t);
+    Unwatch(*t);
+    if (l->watch) {
+        t->watch = l->watch;
+        l->watch = nullptr;
+        RegisterWaitForSingleObject(&t->wait, t->watch, OnChange, (void*)(ULONG_PTR)t->id, INFINITE, WT_EXECUTEONLYONCE);
+    }
+}
+
+static void OnSearch(Ui& ui, SearchMsg* m) {
+    Tab* t = FindTab(m->tab);
+    if (!t || !t->job || t->gen != m->gen) return;
+    if (!t->list || t->list->gen != m->gen) {       // the first message replaces what was there
+        Listing* l = (Listing*)calloc(1, sizeof(Listing));
+        if (!l) abort();
+        l->kind = MsgKind::Listing;
+        l->tab = t->id;
+        l->gen = m->gen;
+        l->flat = l->search = true;
+        wcscpy_s(l->path, t->path);
+        Unwatch(*t);
+        FreeMsg(t->list);
+        t->list = l;
+        t->view.Clear();
+        t->cursor = t->anchor = t->renaming = -1;
+        t->next_sort = 0;
+        CountMarks(*t);
+    }
+    Listing& l = *t->list;
+    if (m->items.n) {
+        u32 base = (u32)l.names.n;
+        for (Entry& e : m->items) e.name += base;
+        memcpy(l.names.Grow(m->names.n), m->names.data, m->names.n * sizeof(wchar_t));
+        memcpy(l.items.Grow(m->items.n), m->items.data, m->items.n * sizeof(Entry));
+        t->unsorted = true;
+    }
+    t->scanned = m->scanned;
+    l.ms = m->ms;
+    if (!m->done) return;
+    EndSearch(t->job);
+    t->job = nullptr;
+    l.truncated = m->truncated;
+    l.skipped = m->skipped;
+    FillSizes(l, false);
+    t->unsorted = true;
+    t->next_sort = 0;
+    // Too many matches for the first letters typed: look again with all of them.
+    Query q = ParseQuery(t->filter.View());
+    if (l.truncated && !Narrows(t->base, q)) SyncSearch(ui, *t);
+}
+
+static void OnPost(Ui& ui, void* msg) {
+    Msg* m = (Msg*)msg;
+    switch (m->kind) {
+    case MsgKind::Listing: OnListing(ui, (Listing*)m); return;
+    case MsgKind::Changed:
+        // Reload a moment later, so a burst of changes costs one reload.
+        if (Tab* t = FindTab(((ChangedMsg*)m)->tab)) if (!t->changed_at) t->changed_at = ui.time;
+        break;
+    case MsgKind::Image: {
+        ImageMsg* i = (ImageMsg*)m;
+        if (i->dropped) ui.DropImage(i->key);
+        else ui.SetImage(i->key, i->px, i->w, i->h);
+        break;
+    }
+    case MsgKind::Size: {
+        SizeMsg* s = (SizeMsg*)m;
+        Tab* t = FindTab(s->tab);
+        if (!t || !t->batch || t->batch_id != s->id) break;
+        if (s->last) { t->sizes_ms = s->ms; EndBatch(*t); }
+        if (!t->list || (t->list->flat && !t->list->search)) break;
+        if (t->list->gen == s->gen) {
+            Entry& e = t->list->items[s->index];
+            e.size = s->size;
+            e.sized = !s->done ? Entry::Sizing : s->partial ? Entry::Partial : Entry::Sized;
+        } else FillSizes(*t->list, !s->last);       // reloaded, or looking at a subfolder
+        CountMarks(*t);
+        if (s->last && t->sort == SortSize && t->renaming < 0) Rebuild(*t);
+        break;
+    }
+    case MsgKind::Preview:
+        if (((PreviewMsg*)m)->gen == g_preview_gen) { FreeMsg(g_preview); g_preview = (PreviewMsg*)m; return; }
+        break;
+    case MsgKind::Search: OnSearch(ui, (SearchMsg*)m); break;
+    case MsgKind::Done: {
+        DoneMsg* d = (DoneMsg*)m;
+        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed"};
+        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename"};
+        wchar_t b[160];
+        const wchar_t* noun = d->count == 1 ? L"item" : L"items";
+        if (FAILED(d->hr) && !d->aborted) ui.Toast(Fmt(b, L"Could not %s %d %s (error 0x%08X)", fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
+        else if (d->aborted) ui.Toast(L"Stopped before finishing", icon::Info);
+        else ui.Toast(Fmt(b, L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
+        for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files) t->changed_at = ui.time - 1;
+        break;
+    }
+    }
+    FreeMsg(m);
+}
+
+// -------------------------------------------------------------------- places
+static void AddPlace(const wchar_t* name, const KNOWNFOLDERID& id, wchar_t icon) {
+    PWSTR p = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, nullptr, &p)) && wcslen(p) < MAX_PATH) {
+        Place pl{};
+        wcscpy_s(pl.name, name);
+        wcscpy_s(pl.path, p);
+        pl.icon = icon;
+        g_places.Push(pl);
+    }
+    CoTaskMemFree(p);
+}
+
+static void FindPlaces() {
+    AddPlace(L"Home", FOLDERID_Profile, icon::Home);
+    AddPlace(L"Desktop", FOLDERID_Desktop, icon::Desktop);
+    AddPlace(L"Downloads", FOLDERID_Downloads, icon::Download);
+    AddPlace(L"Documents", FOLDERID_Documents, icon::Document);
+    AddPlace(L"Pictures", FOLDERID_Pictures, icon::Photo);
+    AddPlace(L"Music", FOLDERID_Music, icon::Music);
+    AddPlace(L"Videos", FOLDERID_Videos, icon::Video);
+    DWORD mask = GetLogicalDrives();
+    for (int i = 0; i < 26; i++) {
+        if (!(mask >> i & 1)) continue;
+        wchar_t root[] = {wchar_t('A' + i), ':', '\\', 0};
+        if (GetDriveTypeW(root) != DRIVE_FIXED) continue;      // never block the UI on network or removable media
+        ULARGE_INTEGER avail, total, free_all;
+        if (!GetDiskFreeSpaceExW(root, &avail, &total, &free_all) || !total.QuadPart) continue;
+        Place p{};
+        swprintf_s(p.name, L"Drive %c:", 'A' + i);
+        wcscpy_s(p.path, root);
+        p.icon = icon::Drive;
+        p.used = 1 - (float)((double)free_all.QuadPart / total.QuadPart);
+        p.free_bytes = avail.QuadPart;
+        p.drive = true;
+        g_places.Push(p);
+    }
+}
+
+// --------------------------------------------------------------------- icons
+struct Look { wchar_t icon; u32 color; };
+static Look LookFor(const Listing& l, const Entry& e) {
+    if (e.dir) return {icon::Folder, 0xE5B454};
+    static const struct { const wchar_t* exts; Look look; } table[] = {
+        {L" png jpg jpeg gif bmp webp svg ico tif tiff heic psd ", {icon::Photo, 0x4FB6A8}},
+        {L" mp3 wav flac ogg m4a aac wma ", {icon::Music, 0xD977A8}},
+        {L" mp4 mkv mov avi webm wmv ", {icon::Video, 0xB07BE0}},
+        {L" zip 7z rar gz tar xz zst cab iso ", {icon::Zip, 0xC9925A}},
+        {L" c h cc cpp cxx hpp hlsl cs rs go py js ts tsx jsx java html css json xml yml yaml toml sh ps1 bat cmd cmake sql lua ", {icon::Code, 0x5B9BE6}},
+        {L" exe msi dll sys lnk ", {icon::App, 0x7F9BB8}},
+        {L" txt md log doc docx pdf rtf odt xls xlsx csv ppt pptx ", {icon::Document, 0x8FA3BF}},
+        {L" ini cfg conf reg inf dat ", {icon::Settings, 0x9097A3}},
+    };
+    Str x = l.Ext(e);
+    if (x.size() && x.size() < 8) {
+        wchar_t key[12];
+        int n = 0;
+        key[n++] = ' ';
+        for (wchar_t c : x) key[n++] = c >= 'A' && c <= 'Z' ? wchar_t(c + 32) : c;
+        key[n++] = ' ';
+        key[n] = 0;
+        for (auto& t : table) if (wcsstr(t.exts, key)) return t.look;
+    }
+    return {icon::Page, 0x8D93A0};
+}
+
+static Str TypeName(const Listing& l, const Entry& e, wchar_t (&buf)[32]) {
+    if (e.dir) return L"Folder";
+    Str x = l.Ext(e);
+    if (x.empty() || x.size() > 10) return L"File";
+    int n = 0;
+    for (wchar_t c : x) buf[n++] = c >= 'a' && c <= 'z' ? wchar_t(c - 32) : c;
+    memcpy(buf + n, L" file", 5 * sizeof(wchar_t));
+    return {buf, (size_t)n + 5};
+}
+
+static void JoinPath(const wchar_t* dir, Str name, wchar_t (&out)[kMaxPath]) {
+    size_t n = wcslen(dir);
+    _snwprintf_s(out, _TRUNCATE, L"%s%s%.*s", dir, n && dir[n - 1] == '\\' ? L"" : L"\\", (int)name.size(), name.data());
+}
+
+// Real shell icons, cached per type (or per item where each has its own). A glyph stands in until one loads.
+static void FileIcon(Ui& ui, Rect r, const Listing& l, const Entry& e, int size, float alpha) {
+    int px = (int)(size * ui.scale + 0.5f);
+    Str x = l.Ext(e);
+    u64 key;
+    wchar_t low[4] = {};
+    if (x.size() == 3) for (int i = 0; i < 3; i++) low[i] = FoldCase(x[i]);
+    bool own = e.special || (!e.dir && low[0] && wcsstr(L"exe lnk ico url msi", low));
+    if (own) key = HashName(l.path) * 31 + HashName(l.Name(e)) + e.time;
+    else key = e.dir ? 0xD12 : HashName(x) + 0xF11E;
+    key = key * 1024 + px;
+    Img s = ui.Image(r, key, 0, alpha);
+    if (s == Img::Missing) {
+        wchar_t p[kMaxPath];
+        JoinPath(l.path, l.Name(e), p);
+        RequestImage(key, p, px, false);
+    }
+    if (s != Img::Ready) {
+        Look k = LookFor(l, e);
+        Color c = Rgb(k.color);
+        if (!ui.theme.dark) c = Mix(c, Rgb(0x000000), 0.18f);
+        ui.Icon(r, k.icon, size * 0.9f, Fade(c, alpha));
+    }
+}
+
+static bool HasThumb(const Listing& l, const Entry& e) {
+    if (e.dir || e.cloud) return false;
+    Look k = LookFor(l, e);
+    return k.icon == icon::Photo || k.icon == icon::Video || k.icon == icon::Music || (k.icon == icon::Document && !l.Ext(e).empty());
+}
+static bool Thumb(Ui& ui, Rect r, const Listing& l, const Entry& e, int size, float alpha) {
+    int px = Min(512, (int)(size * ui.scale + 0.5f));
+    u64 key = (HashName(l.path) * 31 + HashName(l.Name(e)) + e.time + e.size) * 1024 + px + 1;
+    Img s = ui.Image(r, key, 2, alpha);
+    if (s == Img::Missing) {
+        wchar_t p[kMaxPath];
+        JoinPath(l.path, l.Name(e), p);
+        RequestImage(key, p, px, true);
+    }
+    return s == Img::Ready;
+}
+
+static u64 PathIcon(Ui& ui, const wchar_t* path) {    // key only; the caller draws it
+    return (HashName(path) + 0x9A7) * 1024 + (int)(16 * ui.scale + 0.5f);
+}
+static bool DrawPathIcon(Ui& ui, Rect r, const wchar_t* path) {
+    u64 key = PathIcon(ui, path);
+    Img s = ui.Image(r, key);
+    if (s == Img::Missing) RequestImage(key, path, (int)(16 * ui.scale + 0.5f), false);
+    return s == Img::Ready;
+}
+
+// -------------------------------------------------------------- file actions
+static void Open(Ui& ui, Tab& t, int row) {
+    Entry* e = At(t, row);
+    if (!e) return;
+    wchar_t p[kMaxPath];
+    JoinPath(t.path, t.list->Name(*e), p);
+    if (e->dir) Navigate(ui, t, p);
+    else if ((INT_PTR)ShellExecuteW(ui.hwnd, nullptr, p, nullptr, t.path, SW_SHOWNORMAL) <= 32)
+        ui.Toast(L"No app is set up to open this file", icon::Info);
+}
+
+static void ClearMarks(Tab& t) {
+    if (t.marked) for (Entry& e : t.list->items) e.marked = false;
+    t.marked = 0;
+    t.marked_size = 0;
+}
+static void MoveCursor(Ui& ui, Tab& t, int row, u32 mods) {
+    if (!t.view.n) return;
+    row = Clamp(row, 0, t.view.n - 1);
+    if (mods & ModShift) {
+        if (t.anchor < 0) t.anchor = Max(0, t.cursor);
+        ClearMarks(t);
+        for (int i = Min(t.anchor, row); i <= Max(t.anchor, row); i++) At(t, i)->marked = true;
+        CountMarks(t);
+    } else t.anchor = row;
+    t.cursor = row;
+    Reveal(ui, t);
+}
+
+// The marked items, or the one under the cursor when nothing is marked.
+static int Targets(Tab& t, Arr<wchar_t>& out) {
+    int n = 0;
+    auto add = [&](Entry& e) {
+        wchar_t p[kMaxPath];
+        JoinPath(t.path, t.list->Name(e), p);
+        int len = (int)wcslen(p) + 1;
+        memcpy(out.Grow(len), p, len * sizeof(wchar_t));
+        n++;
+    };
+    if (!t.list) return 0;
+    if (t.marked) { for (Entry& e : t.list->items) if (e.marked) add(e); }
+    else if (Entry* e = At(t, t.cursor)) add(*e);
+    out.Push(0);
+    return n;
+}
+
+static void Describe(const wchar_t* verb, int n, const wchar_t* paths) {
+    const wchar_t* name = wcsrchr(paths, L'\\');
+    if (n == 1) Fmt(g_op_title, L"%s \u201C%.90s\u201D", verb, name ? name + 1 : paths);
+    else Fmt(g_op_title, L"%s %d items", verb, n);
+}
+
+static void AskOp(Ui& ui, Tab& t, Op op) {
+    g_op_paths.Clear();
+    g_op_count = Targets(t, g_op_paths);
+    if (!g_op_count) return;
+    g_op = op;
+    if (op == Op::Delete) {
+        Describe(L"Delete", g_op_count, g_op_paths.data);
+        wcscpy_s(g_op_detail, L"This goes to the Recycle Bin, so you can restore it.");
+        ui.OpenDialog(kConfirm);
+        return;
+    }
+    Pane* o = Other();
+    Describe(op == Op::Copy ? L"Copy" : L"Move", g_op_count, g_op_paths.data);
+    wcscpy_s(g_op_detail, IsFiles(o) ? L"To the other pane:" : L"To this folder:");
+    g_edit.Set(IsFiles(o) ? Cur(o).path : t.path);
+    ui.OpenDialog(kConfirm, &g_edit);
+}
+
+static void GiveOp(Ui& ui, Op op, const wchar_t* arg) {     // hands g_op_paths to the worker
+    StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg);
+    g_op_paths = {};
+}
+
+static bool ValidName(Str s) {
+    if (s.empty() || s[s.size() - 1] == L'.' || s[s.size() - 1] == L' ') return false;
+    for (wchar_t c : s) if (c < 32 || wcschr(L"\\/:*?\"<>|", c)) return false;
+    return true;
+}
+
+static void FinishRename(Ui& ui, Tab& t, bool commit) {
+    Entry* e = At(t, t.renaming);
+    t.renaming = -1;
+    if (!e || !commit) return;
+    Str old = t.list->Name(*e);
+    size_t slash = old.rfind(L'\\');
+    if (slash != Str::npos) old = old.substr(slash + 1);
+    if (g_edit.View() == old) return;
+    if (!ValidName(g_edit.View())) { ui.Toast(L"A name can't be empty or contain \\ / : * ? \" < > |", icon::Info); return; }
+    wchar_t p[kMaxPath];
+    JoinPath(t.path, t.list->Name(*e), p);
+    wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE);
+    g_op_paths.Clear();
+    int len = (int)wcslen(p) + 1;
+    memcpy(g_op_paths.Grow(len), p, len * sizeof(wchar_t));
+    g_op_paths.Push(0);
+    g_op_count = 1;
+    GiveOp(ui, Op::Rename, g_edit.data);
+}
+
+static bool IsBookmark(const wchar_t* p) { for (wchar_t* b : g_bookmarks) if (!_wcsicmp(b, p)) return true; return false; }
+
+static void SetZoom(Ui& ui, Tab& t, int z) {
+    t.zoom = Clamp(z, 0, kMaxZoom);
+    if (t.zoom >= 3) t.cols = Max(1, (int)((g_focus->rect.W() - 16) / (kTiles[t.zoom - 3] + 20)));
+    Reveal(ui, t);
+    t.scroll.pos = t.scroll.target;
+}
+
+static void Exec(Ui& ui, Cmd c) {
+    if (!g_focus->tabs.n) return;
+    Tab& t = Cur();
+    const CmdInfo& info = *FindCmd(c == cDeleteKey ? cDelete : c);
+    if (info.when & FilesOnly && t.kind != Kind::Files) return;
+    Entry* e = At(t, t.cursor);
+    Pane* other = Other();
+    wchar_t p[kMaxPath];
+    if (e) JoinPath(t.path, t.list->Name(*e), p);
+    const wchar_t* here = t.path[0] ? t.path : g_places[0].path;
+
+    switch (c) {
+    case cPalette: ui.OpenPalette(kCmdPalette, g_pal); break;
+    case cGoLeft: case cGoRight: SetFocus(ui, g_panes[c == cGoLeft ? 0 : Min(1, g_panes.n - 1)]); [[fallthrough]];
+    case cGoTo: ui.OpenPalette(kGoTo, g_pal); break;
+    case cRename:
+        if (!e) break;
+        {
+            Str n = t.list->Name(*e);
+            size_t slash = n.rfind(L'\\');
+            size_t skip = slash == Str::npos ? 0 : slash + 1;
+            g_edit.Set(n.substr(skip));
+            t.renaming = t.cursor;
+            Reveal(ui, t);
+            ui.Focus(RenameId(t), 0, e->ext < e->len ? int(e->ext - 1 - skip) : -1);      // leave the extension alone
+        }
+        break;
+    case cView: g_info = !g_info; break;
+    case cEdit:
+        if (!e || e->dir) break;
+        if ((INT_PTR)ShellExecuteW(ui.hwnd, L"edit", p, nullptr, t.path, SW_SHOWNORMAL) <= 32) {
+            wchar_t q[kMaxPath + 4];
+            Fmt(q, L"\"%s\"", p);
+            ShellExecuteW(ui.hwnd, nullptr, L"notepad.exe", q, t.path, SW_SHOWNORMAL);
+        }
+        break;
+    case cCopyTo: AskOp(ui, t, Op::Copy); break;
+    case cMoveTo: AskOp(ui, t, Op::Move); break;
+    case cDelete: case cDeleteKey: AskOp(ui, t, Op::Delete); break;
+    case cNewFolder: g_edit.Set(L"New folder"); ui.OpenDialog(kNewFolder, &g_edit); break;
+    case cContext: {
+        Vec2 at{g_focus->rect.x0 + 60, g_focus->rect.y0 + 110};
+        if (t.zoom < 3 && t.cursor >= 0) at.y = g_focus->rect.y0 + 87 + (float)((t.cursor + 1) * (double)RowH(t) - t.scroll.pos);
+        ui.OpenMenu(kContext, at);
+        break;
+    }
+    case cQuit: ui.Quit(); break;
+    case cOtherPane:
+        for (int i = 0; i < g_panes.n; i++) if (g_panes[i] == g_focus) { SetFocus(ui, g_panes[(i + 1) % g_panes.n]); break; }
+        break;
+    case cSplitRight: case cSplitDown: {
+        Pane* n = SplitPane(g_focus, c == cSplitDown);
+        NewTab(ui, n, Kind::Files, here);
+        SetFocus(ui, n);
+        break;
+    }
+    case cClosePane: if (g_panes.n > 1) while (g_focus->tabs.n) CloseTab(ui, g_focus, 0); break;
+    case cSwap:
+        if (other) {
+            Arr<Tab*> tabs = g_focus->tabs;
+            int active = g_focus->active;
+            g_focus->tabs = other->tabs;
+            g_focus->active = other->active;
+            other->tabs = tabs;
+            other->active = active;
+            SetFocus(ui, other);
+        }
+        break;
+    case cMirror: case cOpenOther: {
+        const wchar_t* dir = c == cOpenOther && e && e->dir ? p : t.path;
+        if (!other) {
+            Pane* n = SplitPane(g_focus, false);
+            NewTab(ui, n, Kind::Files, dir);
+        } else if (IsFiles(other)) Navigate(ui, Cur(other), dir);
+        else NewTab(ui, other, Kind::Files, dir);
+        break;
+    }
+    case cCompare: {
+        if (!IsFiles(other) || !t.list || !Cur(other).list) { ui.Toast(L"Open a folder in both panes to compare them", icon::Info); break; }
+        Listing& o = *Cur(other).list;
+        struct Item { u64 name; const Entry* e; };
+        Arr<Item> idx;
+        idx.Reserve(o.items.n);
+        for (Entry& x : o.items) idx.Push({HashName(o.Name(x)), &x});
+        Sort(idx.data, idx.n, [](const Item& a, const Item& b) { return a.name < b.name; });
+        ClearMarks(t);
+        for (int i : t.view) {
+            Entry& x = t.list->items[i];
+            u64 h = HashName(t.list->Name(x));
+            int lo = 0, hi = idx.n;
+            while (lo < hi) { int m = (lo + hi) / 2; if (idx[m].name < h) lo = m + 1; else hi = m; }
+            Item* f = idx.begin() + lo;
+            // Missing there, or newer here. Two seconds of slack for FAT timestamps.
+            x.marked = f == idx.end() || f->name != h || (!x.dir && x.time > f->e->time + 20000000ull);
+        }
+        idx.Free();
+        CountMarks(t);
+        wchar_t b[96];
+        if (t.marked) ui.Toast(Fmt(b, L"Marked %d new or newer %s", t.marked, t.marked == 1 ? L"item" : L"items"), icon::Check);
+        else ui.Toast(L"Nothing here is missing from the other pane or newer", icon::Check);
+        break;
+    }
+    case cNewTab: NewTab(ui, g_focus, Kind::Files, here, g_focus->active + 1); break;
+    case cCloseTab: CloseTab(ui, g_focus, g_focus->active); break;
+    case cReopen:
+        if (g_closed.n) {
+            wchar_t* s = g_closed[0];
+            g_closed.Remove(0);
+            NewTab(ui, g_focus, Kind::Files, s, g_focus->active + 1);
+            free(s);
+        }
+        break;
+    case cNextTab: g_focus->active = (g_focus->active + 1) % g_focus->tabs.n; ui.Focus(0); break;
+    case cPrevTab: g_focus->active = (g_focus->active + g_focus->tabs.n - 1) % g_focus->tabs.n; ui.Focus(0); break;
+    case cPath: g_edit.Set(t.path); t.editing_path = true; ui.Focus(PathId(t)); break;
+    case cBack: History(ui, t, t.back, t.fwd); break;
+    case cForward: History(ui, t, t.fwd, t.back); break;
+    case cUp: GoUp(ui, t); break;
+    case cRefresh: Load(ui, t); break;
+    case cSizes: SizeFolders(ui, t); break;
+    case cBookmark:
+        if (IsBookmark(t.path)) {
+            for (int i = 0; i < g_bookmarks.n; i++) if (!_wcsicmp(g_bookmarks[i], t.path)) { free(g_bookmarks[i]); g_bookmarks.Remove(i); break; }
+            ui.Toast(L"Bookmark removed", icon::Star);
+        } else {
+            g_bookmarks.Push(_wcsdup(t.path));
+            ui.Toast(L"Bookmarked", icon::StarFill);
+        }
+        break;
+    case cFilter:
+        if (!ui.IsFocused(FilterId(t))) { ui.Focus(FilterId(t)); break; }
+        [[fallthrough]];
+    case cSearch:
+        t.search = !t.search || (c == cSearch && !ui.IsFocused(FilterId(t)));
+        if (t.flat) { t.flat = false; Load(ui, t); }
+        ui.Focus(FilterId(t), t.filter.len, -1);
+        SyncSearch(ui, t);
+        break;
+    case cMark:
+        if (!e) break;
+        e->marked = !e->marked;
+        CountMarks(t);
+        if (t.cursor + 1 < t.view.n) MoveCursor(ui, t, t.cursor + 1, 0);
+        break;
+    case cMarkAll: for (int i : t.view) t.list->items[i].marked = true; CountMarks(t); break;
+    case cInvert: for (int i : t.view) t.list->items[i].marked = !t.list->items[i].marked; CountMarks(t); break;
+    case cSameType: {
+        Str x = e ? t.list->Ext(*e) : Str{};
+        wchar_t b[64];
+        g_edit.Set(x.empty() || x.size() > 40 ? Str{L"*"} : Fmt(b, L"*.%.*s", (int)x.size(), x.data()));
+        ui.OpenDialog(kSelectMask, &g_edit);
+        break;
+    }
+    case cCopy: case cCut: {
+        Arr<wchar_t> paths;
+        if (int n = Targets(t, paths)) {
+            wchar_t b[64];
+            ClipboardPutFiles(ui.hwnd, paths, c == cCut);
+            ui.Toast(Fmt(b, L"%s %d %s, ready to paste", c == cCut ? L"Cut" : L"Copied", n, n == 1 ? L"item" : L"items"), info.icon);
+        }
+        paths.Free();
+        break;
+    }
+    case cPaste: {
+        bool cut;
+        g_op_paths.Clear();
+        if (ClipboardGetFiles(ui.hwnd, g_op_paths, g_op_count, cut)) GiveOp(ui, cut ? Op::Move : Op::Copy, t.path);
+        else ui.Toast(L"The clipboard has no files", icon::Info);
+        break;
+    }
+    case cCopyPath: ui.SetClipboard(e ? p : t.path); ui.Toast(L"Path copied", icon::Copy); break;
+    case cOpen: Open(ui, t, t.cursor); break;
+    case cOpenTab: if (e && e->dir) NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1); break;
+    case cExplorer: {
+        wchar_t arg[kMaxPath + 16];
+        Fmt(arg, e ? L"/select,\"%s\"" : L"\"%s\"", e ? p : t.path);
+        ShellExecuteW(ui.hwnd, nullptr, L"explorer.exe", arg, nullptr, SW_SHOWNORMAL);
+        break;
+    }
+    case cTerminal: {
+        wchar_t arg[kMaxPath + 16];
+        Fmt(arg, L"-d \"%s\\.\"", t.path);      // the trailing dot keeps "C:\" from escaping the quote
+        if ((INT_PTR)ShellExecuteW(ui.hwnd, nullptr, L"wt.exe", arg, t.path, SW_SHOWNORMAL) <= 32)
+            ShellExecuteW(ui.hwnd, nullptr, L"powershell.exe", nullptr, t.path, SW_SHOWNORMAL);
+        break;
+    }
+    case cProperties: {
+        SHELLEXECUTEINFOW x{sizeof x};
+        x.fMask = SEE_MASK_INVOKEIDLIST;
+        x.hwnd = ui.hwnd;
+        x.lpVerb = L"properties";
+        x.lpFile = e ? p : t.path;
+        ShellExecuteExW(&x);
+        break;
+    }
+    case cFlat: t.flat = !t.flat; t.search = false; t.scroll = {}; t.cursor = -1; Load(ui, t); break;
+    case cHidden: g_hidden = !g_hidden; for (Pane* q : g_panes) for (Tab* x : q->tabs) { if (x->list && x->list->search) Load(ui, *x); else Rebuild(*x); } break;
+    case cIgnored:
+        g_ignored = !g_ignored;
+        for (Pane* q : g_panes) for (Tab* x : q->tabs) {
+            if (!x->list) continue;
+            if (!g_ignored) for (Entry& i : x->list->items) i.marked &= !i.ignored;     // never act on what is out of sight
+            CountMarks(*x);
+            if (x->list->flat) Load(ui, *x); else Rebuild(*x);
+        }
+        ui.Toast(g_ignored ? L"Showing files ignored by git" : L"Hiding files ignored by git", icon::Eye);
+        break;
+    case cGrid: SetZoom(ui, t, t.zoom < 3 ? 4 : 0); break;
+    case cBigger: SetZoom(ui, t, t.zoom + 1); break;
+    case cSmaller: SetZoom(ui, t, t.zoom - 1); break;
+    case cSidebar: g_side = !g_side; break;
+    case cFBar: g_fbar = !g_fbar; break;
+    case cPerf: g_perf = !g_perf; break;
+    case cAnim: ui.animations = !ui.animations; ui.Toast(ui.animations ? L"Animations on" : L"Animations off", icon::Bolt); break;
+    case cUiBigger: ui.SetZoom(ui.GetZoom() + 0.1f); break;
+    case cUiSmaller: ui.SetZoom(ui.GetZoom() - 0.1f); break;
+    case cUiReset: ui.SetZoom(1); break;
+    case cThemeSystem: case cThemeLight: case cThemeDark: case cThemeMidnight: case cThemeEmber: ui.SetTheme(ThemeMode(c - cThemeSystem)); break;
+    case cWinAccent: { static bool on; on = !on; ui.SetAccent(on ? ui.SystemAccent() : Color{}); break; }
+    case cMillion: NewTab(ui, g_focus, Kind::Million, nullptr); break;
+    case cGallery: NewTab(ui, g_focus, Kind::Gallery, nullptr); break;
+    default: break;
+    }
+    ui.Redraw();
+}
+
+// --------------------------------------------------------------------- views
+static bool Caption(Ui& ui, Rect& bar) {        // whichever strip reaches the top right corner holds the window buttons
+    if (bar.y0 > 0 || bar.x1 < ui.window.x1 - 0.5f) return false;
+    ui.CaptionButtons(bar);
+    return true;
+}
+
+static void NavBar(Ui& ui, Rect r, Tab& t) {
+    const Theme& th = ui.theme;
+    bool files = t.kind == Kind::Files;
+    wchar_t up[kMaxPath];
+    r = r.Inset(4, 3);
+    if (!files) { ui.Text(r.Inset(8, 0), t.title, {}, th.muted); return; }
+    if (ui.IconButton(r.CutLeft(26), icon::Back, L"Back (Alt+Left)", t.back.n, 12)) Exec(ui, cBack);
+    if (ui.IconButton(r.CutLeft(26), icon::Forward, L"Forward (Alt+Right)", t.fwd.n, 12)) Exec(ui, cForward);
+    if (ui.IconButton(r.CutLeft(26), icon::Up, L"Up (Backspace)", ParentOf(t.path, up), 12)) Exec(ui, cUp);
+    bool star = IsBookmark(t.path);
+    if (ui.IconButton(r.CutLeft(26), star ? icon::StarFill : icon::Star, star ? L"Remove bookmark (Ctrl+D)" : L"Bookmark this folder (Ctrl+D)", true, 12)) Exec(ui, cBookmark);
+    r.CutLeft(4);
+    if (ui.IconButton(r.CutRight(26), icon::More, L"Item menu (F9)", true, 12)) ui.OpenMenu(kContext, {r.x1 + 26, r.y1 + 4});
+    if (ui.IconButton(r.CutRight(26), t.zoom < 3 ? icon::Grid : icon::List, t.zoom < 3 ? L"Thumbnails (Alt+G)" : L"Details (Alt+G)", true, 12)) Exec(ui, cGrid);
+    r.CutRight(4);
+
+    if (t.editing_path) {
+        ui.TextField(r, PathId(t), g_edit, L"Type a path");
+        bool enter = ui.Key(VK_RETURN);
+        if (enter) {
+            wchar_t p[kMaxPath];
+            DWORD n = ExpandEnvironmentStringsW(g_edit.data, p, kMaxPath);
+            if (n > 1 && n <= kMaxPath) {
+                size_t len = wcslen(p);
+                if (len > 3 && p[len - 1] == '\\') p[len - 1] = 0;
+                Navigate(ui, t, p);
+            }
+            t.editing_path = false;
+            ui.Focus(0);
+        } else if (ui.Key(VK_ESCAPE) || !ui.IsFocused(PathId(t))) {
+            t.editing_path = false;
+            if (ui.IsFocused(PathId(t))) ui.Focus(0);
+            ui.Redraw();
+        }
+        return;
+    }
+
+    // Breadcrumb
+    ui.PushClip(r);
+    struct Part { int start, end; };
+    Part parts[64];
+    int n = 0, len = (int)wcslen(t.path);
+    for (int i = 0; i < len && n < 64;) {
+        while (i < len && t.path[i] == '\\') i++;
+        int s = i;
+        while (i < len && t.path[i] != '\\') i++;
+        if (i > s) parts[n++] = {s, i};
+    }
+    TextStyle ts{Font::Text, 12};
+    float need = 0;
+    int first = n;
+    while (first > 0) {     // drop leading parts until the rest fits
+        float w = ui.TextWidth({t.path + parts[first - 1].start, size_t(parts[first - 1].end - parts[first - 1].start)}, ts) + 25;
+        if (need + w > r.W() && first < n) break;
+        need += w;
+        first--;
+    }
+    ui.PushId(0xB4EA);
+    int go = -1;
+    for (int i = first; i < n; i++) {
+        Str s{t.path + parts[i].start, size_t(parts[i].end - parts[i].start)};
+        Rect b = r.CutLeft(Min(ui.TextWidth(s, ts) + 13, r.W()));
+        Signal sig = ui.Interact(ui.MakeId((u64)i), b);
+        if (sig.hot) ui.Fill(b, sig.held ? th.press : th.hover, 3);
+        ui.Text(b.Inset(6, 0), s, ts, i == n - 1 || sig.hot ? th.text : th.faint);
+        if (sig.clicked) go = i;
+        if (i < n - 1 && r.W() > 12) ui.Icon(r.CutLeft(12), icon::ChevronRight, 7, th.faint);
+    }
+    Signal rest = ui.Interact(ui.MakeId(999), r);
+    ui.Tooltip(rest, 0, L"Click to type a path (Ctrl+L)");
+    if (rest.hot) ui.SetCursor(Cursor::Text);
+    ui.PopId();
+    ui.PopClip();
+    if (rest.clicked || (go >= 0 && go == n - 1)) Exec(ui, cPath);
+    else if (go >= 0) {
+        wchar_t p[kMaxPath];
+        wcsncpy_s(p, t.path, parts[go].end);
+        if (go == 0 && p[1] == ':') wcscat_s(p, L"\\");
+        Navigate(ui, t, p);
+    }
+}
+
+static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_t* path, wchar_t glyph, const Place* drive) {
+    const Theme& th = ui.theme;
+    Tab& t = Cur();
+    Signal s = ui.Interact(ui.MakeId(id), row);
+    bool here = t.kind == Kind::Files && !_wcsicmp(t.path, path);
+    if (here) ui.Fill(row, th.selection);
+    else if (s.hot) ui.Fill(row, s.held ? th.press : th.hover);
+    if (g_drag.on && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
+    Rect in = row;
+    in.CutLeft(26);
+    in.CutRight(8);
+    Rect ic = in.CutLeft(16);
+    in.CutLeft(8);
+    if (!DrawPathIcon(ui, ic, path)) ui.Icon(ic, glyph, 13, th.muted);
+    if (drive) {
+        wchar_t sz[32], txt[48];
+        Str f = FormatSize(drive->free_bytes, sz);
+        Rect top{in.x0, row.y0 + 2, in.x1, row.y1 - 8};
+        ui.Text(top, Fmt(txt, L"%.*s free", (int)f.size(), f.data()), {Font::Text, 11}, th.faint, Align::Right);
+        ui.Text(top, name, {Font::Text, 12}, th.text);
+        ui.Progress({in.x0, row.y1 - 8, in.x1, row.y1 - 5}, drive->used, drive->used > 0.9f ? th.danger : th.accent);
+    } else ui.Text(in, name, {Font::Text, 12}, here || s.hot ? th.text : Mix(th.muted, th.text, 0.5f));
+    if (s.clicked) {
+        if (t.kind == Kind::Files) { if (!here) Navigate(ui, t, path); }
+        else NewTab(ui, g_focus, Kind::Files, path);
+    }
+    if (s.middle_clicked) NewTab(ui, g_focus, Kind::Files, path);
+}
+
+static void SidebarView(Ui& ui, Rect r) {
+    const Theme& th = ui.theme;
+    ui.Fill(r, th.side);
+    Rect top = r.CutTop(32);
+    ui.Fill(top, th.window);
+    ui.Fill({top.x0, top.y1 - 1, top.x1, top.y1}, th.border);
+    ui.PushId(0x51DE);
+    top = top.Inset(4, 3);
+    if (ui.IconButton(top.CutLeft(28), icon::Sidebar, L"Hide sidebar (Ctrl+B)", true, 13)) Exec(ui, cSidebar);
+    if (ui.IconButton(top.CutRight(28), icon::Bolt, L"All commands (F1)", true, 13)) Exec(ui, cPalette);
+    if (ui.IconButton(top.CutRight(28), icon::Search, L"Go to folder (Ctrl+P)", true, 13)) Exec(ui, cGoTo);
+
+    if (g_perf) {
+        static double sampled = -10;
+        static u64 mem;
+        if (ui.time - sampled > 1) {
+            PROCESS_MEMORY_COUNTERS_EX pm{};
+            GetProcessMemoryInfo(GetCurrentProcess(), (PROCESS_MEMORY_COUNTERS*)&pm, sizeof pm);
+            mem = pm.PrivateUsage;
+            sampled = ui.time;
+        }
+        wchar_t b[64], z[32];
+        Rect box = r.CutBottom(84);
+        ui.Fill({box.x0, box.y0, box.x1, box.y0 + 1}, th.border);
+        box = box.Inset(12, 8);
+        TextStyle ts{Font::Mono, 11};
+        ui.Text(box.CutTop(17), Fmt(b, L"frame   %.2f ms", ui.stats.cpu_ms), ts, th.muted);
+        ui.Text(box.CutTop(17), Fmt(b, L"quads   %d, %d draw", ui.stats.quads, ui.stats.draw_calls), ts, th.muted);
+        Str m = FormatSize(mem, z);
+        ui.Text(box.CutTop(17), Fmt(b, L"memory  %.*s", (int)m.size(), m.data()), ts, th.muted);
+        ui.Text(box.CutTop(17), Fmt(b, L"start   %.0f ms", ui.stats.startup_ms), ts, th.muted);
+    }
+
+    int drives = 0;
+    for (Place& p : g_places) drives += p.drive;
+    double content = 3 * 26 + 12 + (g_open_marks ? Max(1, g_bookmarks.n) * 24 : 0) + (g_open_drives ? drives * 32 : 0) +
+                     (g_open_places ? (g_places.n - drives) * 24 : 0);
+    static Scroll scroll;
+    ui.BeginScroll(r, ui.MakeId(1), content, scroll);
+    Rect in = r.Offset(0, 4 - (float)scroll.pos);
+    in.y1 = in.y0 + 10000;
+    ui.Section(in.CutTop(26), L"Bookmarks", icon::Star, g_open_marks);
+    if (g_open_marks) {
+        if (!g_bookmarks.n) ui.Text(in.CutTop(24).Inset(30, 0), L"Ctrl+D adds this folder", {Font::Text, 11.5f}, th.faint);
+        for (int i = 0; i < g_bookmarks.n; i++) {
+            const wchar_t *p = g_bookmarks[i], *s = wcsrchr(p, L'\\');
+            PlaceRow(ui, in.CutTop(24), 5000 + i, s && s[1] ? s + 1 : p, p, icon::Folder, nullptr);
+        }
+    }
+    ui.Section(in.CutTop(26), L"Drives", icon::Drive, g_open_drives);
+    if (g_open_drives) for (int i = 0; i < g_places.n; i++)
+        if (g_places[i].drive) PlaceRow(ui, in.CutTop(32), 100 + i, g_places[i].name, g_places[i].path, g_places[i].icon, &g_places[i]);
+    ui.Section(in.CutTop(26), L"Places", icon::Home, g_open_places);
+    if (g_open_places) for (int i = 0; i < g_places.n; i++)
+        if (!g_places[i].drive) PlaceRow(ui, in.CutTop(24), 100 + i, g_places[i].name, g_places[i].path, g_places[i].icon, nullptr);
+    ui.EndScroll(r, ui.MakeId(1), content, scroll);
+    ui.PopId();
+}
+
+static void EmptyState(Ui& ui, Rect r, wchar_t glyph, Str title, Str detail) {
+    Rect c = r.Center(Min(r.W() - 20, 420.0f), 90);
+    ui.Icon(c.CutTop(42), glyph, 26, ui.theme.faint);
+    ui.Text(c.CutTop(24), title, {Font::Semibold, 13}, ui.theme.text, Align::Center);
+    ui.Text(c.CutTop(20), detail, {Font::Text, 12}, ui.theme.muted, Align::Center);
+}
+
+// Mouse behaviour shared by rows and tiles. Returns true if the item was opened (t may have changed).
+static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
+    Entry& e = *At(t, i);
+    u32 mods = ui.ModsDown();
+    if (s.pressed) {
+        if (mods & ModShift) MoveCursor(ui, t, i, ModShift);
+        else if (mods & ModCtrl) {
+            if (!t.marked && t.cursor != i) if (Entry* c = At(t, t.cursor)) c->marked = true;
+            e.marked = !e.marked;
+            t.cursor = t.anchor = i;
+            CountMarks(t);
+        } else {
+            if (!e.marked) ClearMarks(t);       // pressing a marked item may be the start of a drag
+            t.cursor = t.anchor = i;
+        }
+        if (s.double_clicked && !mods) { ClearMarks(t); Open(ui, t, i); return true; }
+    }
+    if (s.held && !g_drag.on && !mods && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
+        g_drag.on = true;
+        g_drag.from = &t;
+    }
+    if (s.released && g_drag.on && g_drag.from == &t) g_drag.drop = true;
+    else if (s.clicked && !mods && t.marked) ClearMarks(t);
+    if (s.right_clicked) {
+        if (!e.marked) ClearMarks(t);
+        t.cursor = t.anchor = i;
+        ui.OpenMenu(kContext, ui.mouse);
+    }
+    if (s.middle_clicked && e.dir) {
+        wchar_t p[kMaxPath];
+        JoinPath(t.path, t.list->Name(e), p);
+        NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1);
+        return true;
+    }
+    if (g_drag.on && e.dir && !e.marked && !(g_drag.from == &t && t.cursor == i) && r.Contains(ui.mouse)) {
+        JoinPath(t.path, t.list->Name(e), g_drag.target);
+        g_drag.hl = r;
+    }
+    return false;
+}
+
+static Str SizeText(const Entry& e, wchar_t (&buf)[32]) {
+    if (!e.dir || e.sized == Entry::Sized) return FormatSize(e.size, buf);
+    if (e.sized == Entry::NoSize) return {};
+    if (e.sized == Entry::Sizing && !e.size) return L"\u2026";
+    wchar_t num[32];
+    Str s = FormatSize(e.size, num);
+    if (e.sized == Entry::Sizing) return Fmt(buf, L"%.*s\u2026", (int)s.size(), s.data());
+    return Fmt(buf, L"> %.*s", (int)s.size(), s.data());      // parts of it were off limits
+}
+
+static void ItemBack(Ui& ui, Rect r, const Tab& t, int i, const Entry& e, bool hot, bool focused, float radius) {
+    const Theme& th = ui.theme;
+    if (e.marked) ui.Fill(r, Fade(th.accent, th.dark ? 0.24f : 0.18f), radius);
+    if (i == t.cursor) {
+        if (focused) ui.Box(r, Fade(th.accent, th.dark ? 0.42f : 0.28f), th.accent, radius);
+        else ui.Box(r, {}, Mix(th.border, th.faint, 0.5f), radius);
+    } else if (hot) ui.Fill(r, th.hover, radius);
+}
+
+static void RenameField(Ui& ui, Rect r, Tab& t) {
+    ui.TextField(r, RenameId(t), g_edit, L"Name");
+    if (ui.Key(VK_RETURN)) { FinishRename(ui, t, true); ui.Focus(0); }
+    else if (ui.Key(VK_ESCAPE)) { FinishRename(ui, t, false); ui.Focus(0); }
+}
+
+static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
+    const Theme& th = ui.theme;
+    Id id = ui.MakeId(L"files");
+
+    if (t.unsorted && t.renaming < 0) {
+        // Large result lists take longer to sort, so do it less often: at most a tenth of the time.
+        if (ui.time >= t.next_sort) {
+            LARGE_INTEGER a, b, f;
+            QueryPerformanceFrequency(&f);
+            QueryPerformanceCounter(&a);
+            Rebuild(t, true);
+            QueryPerformanceCounter(&b);
+            t.unsorted = false;
+            t.next_sort = ui.time + Max(0.05, 10.0 * (b.QuadPart - a.QuadPart) / f.QuadPart);
+        } else ui.WakeIn(t.next_sort - ui.time);
+    }
+    if (t.changed_at && !t.loading) {
+        double wait = t.changed_at + 0.2 - ui.time;
+        if (wait <= 0) Load(ui, t); else ui.WakeIn(wait);
+    }
+    if (t.zoom < 3) {
+        // Narrow panes show fewer columns.
+        static Column cols[3][4] = {{{L"Name", 0, 120}, {L"Modified", 122, 70}, {L"Type", 80, 50}, {L"Size", 68, 50, Align::Right}},
+                                    {{L"Name", 0, 120}, {L"Modified", 122, 70}, {L"Size", 68, 50, Align::Right}},
+                                    {{L"Name", 0, 100}, {L"Size", 68, 50, Align::Right}}};
+        static const u8 kinds[3][4] = {{SortName, SortDate, SortType, SortSize}, {SortName, SortDate, SortSize}, {SortName, SortSize}};
+        int set = r.W() > 520 ? 0 : r.W() > 380 ? 1 : 2, count = 4 - set, at = -1;
+        for (int i = 0; i < count; i++) if (kinds[set][i] == t.sort) at = i;
+        Rect head = r.CutTop(24);
+        int col = ui.TableHeader(head, id ^ 0x40, cols[set], count, at, t.asc);
+        ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
+        r.y0 += 1;
+        if (col >= 0) {
+            SortColumn s = (SortColumn)kinds[set][col];
+            t.asc = t.sort == s ? !t.asc : s == SortName || s == SortType;
+            t.sort = s;
+            Rebuild(t);
+            Reveal(ui, t);
+        }
+        if (!t.list || t.list->error || !t.view.n) goto message;
+
+        float h = RowH(t);
+        double content = t.view.n * (double)h + 4;
+        ui.BeginScroll(r, id ^ 0x20, content, t.scroll);
+        int first = Max(0, (int)(t.scroll.pos / h)), last = Min(t.view.n, first + (int)(r.H() / h) + 2);
+        int icon_size = t.zoom < 2 ? 16 : 24;
+        Query q = ParseQuery(t.filter.View());         // to show why each row matched
+        for (int i = first; i < last; i++) {
+            Entry& e = *At(t, i);
+            float y = r.y0 + 1 + (float)(i * (double)h - t.scroll.pos);
+            Rect row{r.x0, y, r.x1, y + h};
+            float x = r.x0 + cols[set][0].width;
+            Rect name{r.x0 + 8, y, x - 6, y + h};
+            Rect ic = name.CutLeft((float)icon_size);
+            name.CutLeft(8);
+            bool renaming = t.renaming == i;
+            if (renaming) {
+                ItemBack(ui, row, t, i, e, false, focused, 0);
+                RenameField(ui, Rect{name.x0 - 6, y + 1, name.x1, y + h - 1}, t);
+            } else {
+                Signal s = ui.Interact(id + 1000 + (u64)i * 2, row);
+                if (ItemInput(ui, t, i, s, row)) { ui.EndScroll(r, id ^ 0x20, content, t.scroll); return; }
+                ItemBack(ui, row, t, i, e, s.hot, focused, 0);
+            }
+            float dim = e.hidden || e.ignored ? 0.5f : 1.0f;
+            FileIcon(ui, ic, *t.list, e, icon_size, dim);
+            Color fg = e.marked ? Mix(th.accent, th.text, 0.45f) : th.text;
+            if (!renaming) {
+                Str n = t.list->Name(e), folder{};
+                size_t cut = t.list->flat ? n.rfind(L'\\') : Str::npos;
+                if (cut != Str::npos) { folder = n.substr(0, cut); n = n.substr(cut + 1); }
+                ui.TextMarked(name, n, {}, Fade(fg, dim), q.n ? MatchMarks(q, n) : 0, th.accent);
+                if (folder.size()) {
+                    name.CutLeft(ui.TextWidth(n) + 12);
+                    if (name.W() > 40) ui.Text(name, folder, {Font::Text, 11.5f}, i == t.cursor && focused ? th.muted : th.faint);
+                }
+            }
+            wchar_t buf[32];
+            TextStyle cell_font{Font::Text, 12};
+            Color sub = Fade(i == t.cursor && focused ? th.text : th.muted, dim);
+            for (int c = 1; c < count; c++) {
+                Rect cell = Rect{x, y, x + cols[set][c].width, y + h}.Inset(8, 0);
+                x += cols[set][c].width;
+                int k = kinds[set][c];
+                if (k == SortDate) ui.Text(cell, FormatTime(e.time, buf), cell_font, sub);
+                if (k == SortType) ui.Text(cell, TypeName(*t.list, e, buf), cell_font, sub);
+                if (k == SortSize) ui.Text(cell, SizeText(e, buf), cell_font, sub, Align::Right);
+            }
+        }
+        ui.EndScroll(r, id ^ 0x20, content, t.scroll);
+    } else {
+        if (!t.list || t.list->error || !t.view.n) goto message;
+        float tile = kTiles[t.zoom - 3], th_h = TileH(t);
+        t.cols = Max(1, (int)((r.W() - 16) / (tile + 20)));
+        float tw = (r.W() - 16) / t.cols;
+        int rows = (t.view.n + t.cols - 1) / t.cols;
+        double content = rows * (double)th_h + 12;
+        ui.BeginScroll(r, id ^ 0x20, content, t.scroll);
+        int r0 = Max(0, (int)(t.scroll.pos / th_h)), r1 = Min(rows, r0 + (int)(r.H() / th_h) + 2);
+        for (int i = r0 * t.cols; i < Min(t.view.n, r1 * t.cols); i++) {
+            Entry& e = *At(t, i);
+            float x = r.x0 + 6 + (i % t.cols) * tw, y = r.y0 + 6 + (float)((i / t.cols) * (double)th_h - t.scroll.pos);
+            Rect cell = Rect{x, y, x + tw, y + th_h}.Inset(3);
+            Rect in = cell.Inset(6, 5);
+            Rect sub = in.CutBottom(14), name = in.CutBottom(17);
+            in.CutBottom(3);
+            bool renaming = t.renaming == i;
+            if (renaming) {
+                ItemBack(ui, cell, t, i, e, false, focused, 4);
+                RenameField(ui, Rect{cell.x0, name.y0 - 2, cell.x1, name.y1 + 3}, t);
+            } else {
+                Signal s = ui.Interact(id + 1000 + (u64)i * 2, cell);
+                if (ItemInput(ui, t, i, s, cell)) { ui.EndScroll(r, id ^ 0x20, content, t.scroll); return; }
+                ItemBack(ui, cell, t, i, e, s.hot, focused, 4);
+                Str n = t.list->Name(e);
+                if (t.list->flat) { size_t k = n.rfind(L'\\'); if (k != Str::npos) n = n.substr(k + 1); }
+                ui.Text(name, n, {Font::Text, 12}, e.marked ? Mix(th.accent, th.text, 0.45f) : th.text, Align::Center);
+            }
+            float dim = e.hidden || e.ignored ? 0.5f : 1.0f;
+            Rect pic = in.Center(Min(in.W(), tile), Min(in.H(), tile));
+            if (!HasThumb(*t.list, e) || !Thumb(ui, pic, *t.list, e, (int)tile, dim)) FileIcon(ui, pic, *t.list, e, tile < 90 ? 48 : 64, dim);
+            wchar_t buf[32];
+            ui.Text(sub, e.dir && !e.sized ? Str{L"Folder"} : SizeText(e, buf), {Font::Text, 11}, th.faint, Align::Center);
+        }
+
+        // Dragging from empty space draws a selection box.
+        Signal bg = ui.Interact(id ^ 0x80, r);
+        Vec2 at{ui.mouse.x - r.x0, ui.mouse.y - r.y0 + (float)t.scroll.pos};
+        if (bg.pressed) { t.lasso = at; if (!(ui.ModsDown() & ModCtrl)) ClearMarks(t); }
+        if (bg.held && fabsf(at.x - t.lasso.x) + fabsf(at.y - t.lasso.y) > 5) {
+            Rect box{Min(at.x, t.lasso.x), Min(at.y, t.lasso.y), Max(at.x, t.lasso.x), Max(at.y, t.lasso.y)};
+            for (int i = 0; i < t.view.n; i++) {
+                float x = 6 + (i % t.cols) * tw, y = 6 + (i / t.cols) * th_h;
+                At(t, i)->marked = x + 3 < box.x1 && x + tw - 3 > box.x0 && y + 3 < box.y1 && y + th_h - 3 > box.y0;
+            }
+            CountMarks(t);
+            ui.Box(box.Offset(r.x0, r.y0 - (float)t.scroll.pos), Fade(th.accent, 0.16f), th.accent, 2);
+            if (ui.mouse.y > r.y1 - 20) { t.scroll.target += 14; ui.Redraw(); }
+            if (ui.mouse.y < r.y0 + 20) { t.scroll.target -= 14; ui.Redraw(); }
+        }
+        ui.EndScroll(r, id ^ 0x20, content, t.scroll);
+    }
+    return;
+
+message:
+    if (!t.list) {
+        if (ui.time - t.load_started > 0.15) EmptyState(ui, r, icon::Folder, L"Loading\u2026", t.path);
+        else ui.WakeIn(0.16);
+    } else if (t.list->error) {
+        bool denied = t.list->error == ERROR_ACCESS_DENIED;
+        EmptyState(ui, r, denied ? icon::Lock : icon::Folder, denied ? L"You don't have access to this folder" : L"This folder can't be opened",
+                   denied ? L"Run as an administrator, or pick another folder." : L"It may have been moved, renamed or deleted.");
+    } else if (t.job || t.unsorted) EmptyState(ui, r, icon::Search, L"Searching\u2026", t.path);
+    else if (t.filter.len && t.search) EmptyState(ui, r, icon::Search, L"No matches",
+        t.list->skipped ? g_hidden ? L"Files ignored by git were skipped. Ctrl+I includes them." : L"Hidden and git-ignored files were skipped. Ctrl+H and Ctrl+I include them." :
+        g_hidden ? L"Press Esc to leave the search." : L"Hidden folders were skipped. Ctrl+H includes them.");
+    else if (t.filter.len) EmptyState(ui, r, icon::Search, L"No matches in this folder", L"Press Ctrl+F to search subfolders too.");
+    else if (t.list->ignored) EmptyState(ui, r, icon::Folder, L"Git ignores everything in this folder", L"Press Ctrl+I to show it.");
+    else EmptyState(ui, r, icon::Folder, L"This folder is empty", L"Press F7 to create a folder in it.");
+}
+
+static constexpr float kRow = 24;
+static void MillionView(Ui& ui, Rect r, Tab& t, bool focused) {
+    static Column cols[] = {{L"Record", 0, 160}, {L"Hash", 190, 100}, {L"Load", 170, 90}, {L"Value", 120, 70, Align::Right}};
+    const Theme& th = ui.theme;
+    Id id = ui.MakeId(L"million");
+    if (ui.TableHeader(r.CutTop(24), id, cols, 4, 0, t.asc) == 0) t.asc = !t.asc;
+    ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
+    r.y0 += 1;
+    if (g_bench[0]) t.scroll.target += 1700;
+    if (focused && !ui.Typing()) {
+        if (ui.Key(VK_HOME)) t.scroll.target = 0;
+        if (ui.Key(VK_END)) t.scroll.target = 1e12;
+        if (ui.Key(VK_NEXT)) t.scroll.target += r.H() - kRow;
+        if (ui.Key(VK_PRIOR)) t.scroll.target -= r.H() - kRow;
+        if (ui.Key(VK_DOWN)) t.scroll.target += kRow;
+        if (ui.Key(VK_UP)) t.scroll.target -= kRow;
+    }
+    double content = g_million * (double)kRow + 8;
+    ui.BeginScroll(r, id ^ 0x20, content, t.scroll);
+    u64 first = (u64)(t.scroll.pos / kRow), last = Min(g_million, first + (u64)(r.H() / kRow) + 2);
+    for (u64 i = first; i < last; i++) {
+        u64 rec = t.asc ? i : g_million - 1 - i;
+        float y = r.y0 + 4 + (float)(i * (double)kRow - t.scroll.pos);
+        Rect row{r.x0, y, r.x1, y + kRow};
+        Signal s = ui.Interact(id + 1000 + i * 2, row);
+        if (s.pressed) t.cursor = (int)rec;
+        if (t.cursor == (int)rec) ui.Fill(row, th.selection);
+        if (s.hot) ui.Fill(row, th.hover);
+        u64 h = (rec + 1) * 0x9E3779B97F4A7C15ull;
+        h ^= h >> 29;
+        wchar_t buf[32], txt[64];
+        Str num = FormatCount(rec + 1, buf);
+        swprintf_s(txt, L"Record %.*s", (int)num.size(), num.data());
+        float x = r.x0 + cols[0].width;
+        ui.Text(Rect{r.x0, y, x, y + kRow}.Inset(8, 0), txt, {}, th.text);
+        swprintf_s(txt, L"%016llx", h);
+        ui.Text(Rect{x, y, x + cols[1].width, y + kRow}.Inset(8, 0), txt, {Font::Mono, 12}, th.muted);
+        x += cols[1].width;
+        float load = (h >> 40 & 1023) / 1023.0f;
+        ui.Progress(Rect{x, y, x + cols[2].width, y + kRow}.Inset(12, 10), load, load > 0.85f ? th.danger : th.accent);
+        x += cols[2].width;
+        ui.Text(Rect{x, y, x + cols[3].width, y + kRow}.Inset(8, 0), FormatCount(h >> 44, buf), {}, th.muted, Align::Right);
+    }
+    ui.EndScroll(r, id ^ 0x20, content, t.scroll);
+}
+
+static void GalleryView(Ui& ui, Rect r, Tab& t) {
+    const Theme& th = ui.theme;
+    static bool c1 = true, c2, t1 = true, t2;
+    static float vol = 0.62f;
+    static int seg = 1, clicks;
+    static wchar_t name_text[128];
+    static TextBuf name{name_text, ARRAYSIZE(name_text)};
+
+    Id id = ui.MakeId(L"gallery");
+    bool two = r.W() > 700;
+    double content = two ? 500 : 840;
+    ui.BeginScroll(r, id ^ 0x20, content, t.scroll);
+    Rect body = r.Inset(28, 0).Offset(0, 24 - (float)t.scroll.pos);
+    Rect left = body, right = body;
+    if (two) { left.x1 = body.x0 + body.W() * 0.5f - 20; right.x0 = left.x1 + 40; }
+    auto heading = [&](Rect& c, Str s) { ui.Text(c.CutTop(24), s, {Font::Semibold, 14}, th.text); c.CutTop(8); };
+
+    heading(left, L"Buttons");
+    Rect b = left.CutTop(30);
+    if (ui.Button(b.CutLeft(120), L"Primary", ButtonKind::Primary)) clicks++;
+    b.CutLeft(8);
+    if (ui.Button(b.CutLeft(96), L"Normal")) clicks++;
+    b.CutLeft(8);
+    if (ui.Button(b.CutLeft(110), L"Ghost", ButtonKind::Ghost, icon::Palette)) clicks++;
+    left.CutTop(6);
+    wchar_t msg[64];
+    swprintf_s(msg, L"Clicked %d %s", clicks, clicks == 1 ? L"time" : L"times");
+    ui.Text(left.CutTop(24), msg, {Font::Text, 12}, th.muted);
+    left.CutTop(20);
+
+    heading(left, L"Choices");
+    ui.Checkbox(left.CutTop(30), L"Show hidden files", c1);
+    ui.Checkbox(left.CutTop(30), L"Calculate folder sizes", c2);
+    ui.Toggle(left.CutTop(34), L"Smooth scrolling", t1);
+    ui.Toggle(left.CutTop(34), L"Compact rows", t2);
+    left.CutTop(20);
+
+    heading(left, L"Theme");
+    const Str modes[] = {L"System", L"Light", L"Dark", L"Midnight", L"Ember"};
+    int mode = (int)ui.GetTheme();
+    if (ui.Segmented(left.CutTop(30), ui.MakeId(L"theme"), modes, 5, mode)) ui.SetTheme((ThemeMode)mode);
+    left.CutTop(28);
+
+    heading(left, L"Popups");
+    b = left.CutTop(30);
+    if (ui.Button(b.CutLeft(90), L"Toast")) ui.Toast(L"Something finished", icon::Check);
+    b.CutLeft(8);
+    if (ui.Button(b.CutLeft(90), L"Palette")) ui.OpenPalette(kCmdPalette, g_pal);
+    left.CutTop(28);
+
+    if (!two) right.y0 = left.y0;
+    heading(right, L"Text field");
+    ui.TextField(right.CutTop(30), ui.MakeId(L"name"), name, L"Type here");
+    right.CutTop(6);
+    ui.Text(right.CutTop(24), L"Select, copy, paste, undo and IME input all work.", {Font::Text, 12}, th.muted);
+    right.CutTop(20);
+
+    heading(right, L"Slider and progress");
+    ui.Slider(right.CutTop(28), ui.MakeId(L"volume"), vol, 0, 1);
+    right.CutTop(12);
+    ui.Progress(right.CutTop(6), vol, th.accent);
+    right.CutTop(32);
+
+    heading(right, L"Segmented control");
+    const Str views[] = {L"Details", L"List", L"Grid", L"Gallery"};
+    ui.Segmented(right.CutTop(30), ui.MakeId(L"views"), views, 4, seg);
+    right.CutTop(32);
+
+    heading(right, L"Languages");
+    ui.Text(right.CutTop(24), L"\u65E5\u672C\u8A9E  \uD55C\uAD6D\uC5B4  \u4E2D\u6587  \u0395\u03BB\u03BB\u03B7\u03BD\u03B9\u03BA\u03AC  \u0420\u0443\u0441\u0441\u043A\u0438\u0439", {Font::Text, 14}, th.text);
+    ui.EndScroll(r, id ^ 0x20, content, t.scroll);
+}
+
+
+// ------------------------------------------------------------------ keyboard
+static void ListKeys(Ui& ui, Tab& t) {
+    if (t.renaming >= 0 || t.editing_path) return;
+    bool filtering = ui.IsFocused(FilterId(t));
+    if (ui.Typing() && !filtering) return;
+    bool grid = t.zoom >= 3;
+    int step = grid ? t.cols : 1, page = grid ? t.cols * 3 : Max(1, (int)(g_focus->rect.H() / RowH(t)) - 6);
+    for (u32 m : {0u, (u32)ModShift}) {
+        int by = 0;
+        if (ui.Key(VK_DOWN, m)) by = step;
+        if (ui.Key(VK_UP, m)) by = -step;
+        if (ui.Key(VK_NEXT, m)) by = page;
+        if (ui.Key(VK_PRIOR, m)) by = -page;
+        if (!filtering) {
+            if (grid && ui.Key(VK_RIGHT, m)) by = 1;
+            if (grid && ui.Key(VK_LEFT, m)) by = -1;
+            if (ui.Key(VK_HOME, m)) by = -t.view.n;
+            if (ui.Key(VK_END, m)) by = t.view.n;
+        }
+        if (by) MoveCursor(ui, t, t.cursor < 0 ? 0 : t.cursor + by, m);
+    }
+    if (ui.Key(VK_RETURN)) {
+        if (filtering) ui.Focus(0);
+        Open(ui, t, t.cursor);
+        return;
+    }
+    if (ui.Key(VK_ESCAPE)) {
+        if (filtering || t.filter.len || t.search) {
+            t.filter.Set({});
+            t.search = false;
+            if (t.job || (t.list && t.list->search)) SyncSearch(ui, t);
+            else { Rebuild(t); Reveal(ui, t); }
+            if (filtering) ui.Focus(0);
+        }
+        else ClearMarks(t);
+        ui.Redraw();
+    }
+    if (filtering) return;
+    if (ui.Key(VK_BACK)) { Exec(ui, cUp); return; }
+    if (!grid) {
+        Entry* e = At(t, t.cursor);
+        if (ui.Key(VK_LEFT)) { Exec(ui, cUp); return; }
+        if (ui.Key(VK_RIGHT) && e && e->dir) { Open(ui, t, t.cursor); return; }
+    }
+    if (ui.Key(VK_SPACE)) { Exec(ui, cMark); return; }
+    // Typing anywhere starts filtering; the field picks the characters up when it is drawn this frame.
+    Str s = ui.Typed();
+    if (s.size() && s[0] > ' ') { ui.Focus(FilterId(t), t.filter.len, -1); }
+}
+
+static void Shortcuts(Ui& ui) {
+    if (ui.MouseButton(3)) Exec(ui, cBack);
+    if (ui.MouseButton(4)) Exec(ui, cForward);
+    bool typing = ui.Typing();
+    if (g_drag.on && ui.Key(VK_ESCAPE)) g_drag = {};
+    bool numpad = false;
+    for (const CmdInfo& c : kCmds) {
+        if (!c.vk || (typing && c.when & NotTyping)) continue;
+        if (c.when & FilesOnly && Cur().kind != Kind::Files) continue;
+        if (!ui.Key(c.vk, c.mods) && !(c.vk2 && ui.Key(c.vk2, c.mods))) continue;
+        numpad |= c.vk == VK_ADD || c.vk == VK_MULTIPLY;
+        Exec(ui, c.id);
+        if (!g_focus->tabs.n) return;
+    }
+    if (ui.Key('P', ModCtrl | ModShift)) Exec(ui, cPalette);
+    if (!typing) for (int i = 0; i < 9; i++) if (ui.Key('1' + i, ModCtrl)) g_focus->active = i == 8 ? g_focus->tabs.n - 1 : Min(i, g_focus->tabs.n - 1);
+    if (Cur().kind == Kind::Files && !numpad) ListKeys(ui, Cur());
+}
+
+// ----------------------------------------------------------- popups and menus
+static void Popups(Ui& ui) {
+    if (!g_focus->tabs.n) return;
+    Tab& t = Cur();
+
+    // Context menu: the same commands as everywhere else, with their keys beside them.
+    if (ui.IsOpen(kContext)) {
+        Entry* e = At(t, t.cursor);
+        bool dir = e && e->dir;
+        static const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cEdit, cNone, cCopyTo, cMoveTo, cCopy, cCut, cPaste, cNone, cRename, cDelete,
+                                   cNewFolder, cNone, cCopyPath, cExplorer, cTerminal, cProperties};
+        MenuItem items[ARRAYSIZE(cmds)];
+        for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
+            const CmdInfo& c = *FindCmd(cmds[i]);
+            if (!cmds[i]) { items[i] = {0, {}, {}, true}; continue; }
+            bool off = (!e && cmds[i] != cPaste && cmds[i] != cNewFolder && cmds[i] != cTerminal && cmds[i] != cExplorer && cmds[i] != cProperties && cmds[i] != cCopyPath) ||
+                       ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !dir) || (cmds[i] == cEdit && dir);
+            items[i] = {c.icon, c.name, c.keys ? Str{c.keys} : Str{}, false, off};
+        }
+        int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
+        if (pick >= 0) { Exec(ui, cmds[pick]); return; }
+    }
+
+    if (ui.IsOpen(kCmdPalette)) {
+        struct Hit { int score, at; u64 marks; };
+        Hit hits[ARRAYSIZE(kCmds)];
+        PaletteItem items[ARRAYSIZE(kCmds)];
+        int n = 0;
+        for (int i = 0; i < (int)ARRAYSIZE(kCmds); i++) {
+            if (!kCmds[i].name || kCmds[i].id == cPalette || (kCmds[i].when & FilesOnly && t.kind != Kind::Files)) continue;
+            u64 m;
+            int s = FuzzyMatch(kCmds[i].name, g_pal.query.View(), &m);
+            if (s >= 0) hits[n++] = {s, i, m};
+        }
+        Sort(hits, n, [](const Hit& a, const Hit& b) { return a.score != b.score ? a.score > b.score : a.at < b.at; });
+        for (int i = 0; i < n; i++) {
+            const CmdInfo& c = kCmds[hits[i].at];
+            items[i] = {c.icon, 0, c.name, {}, c.keys ? Str{c.keys} : Str{}, hits[i].marks};
+        }
+        int pick = ui.Palette(kCmdPalette, g_pal, L"Run a command", items, n);
+        if (pick >= 0) { Exec(ui, kCmds[hits[pick].at].id); return; }
+    }
+
+    if (ui.IsOpen(kGoTo)) {
+        struct Hit { int score, order; u64 marks; Str text, path; wchar_t icon; };
+        static Arr<Hit> hits;
+        static Arr<PaletteItem> items;
+        hits.Clear();
+        items.Clear();
+        Str q = g_pal.query.View();
+        size_t slash = q.rfind(L'\\');
+        bool typed_path = slash != Str::npos;
+        auto add = [&](Str text, Str path, wchar_t glyph, int bonus, Str needle) {
+            for (Hit& h : hits) if (!h.path.empty() && h.path == path) return;
+            u64 m;
+            int s = FuzzyMatch(text, needle, &m);
+            if (s < 0 && !path.empty() && !needle.empty()) { s = FuzzyMatch(path, needle) / 4; if (FuzzyMatch(path, needle) < 0) return; m = 0; }
+            if (s >= 0) hits.Push({s + bonus, hits.n, m, text, path, glyph});
+        };
+        if (typed_path) {       // complete a path one folder at a time
+            wchar_t dir[kMaxPath];
+            size_t n = Min(slash == 2 ? slash + 1 : slash, (size_t)kMaxPath - 1);
+            memcpy(dir, q.data(), n * sizeof(wchar_t));
+            dir[n] = 0;
+            if (n && wcscmp(dir, g_go_dir)) { wcscpy_s(g_go_dir, dir); g_go_gen = (g_go_gen + 1) & 0x7FFFFFFF; LoadListing(0, g_go_gen, dir); }
+            Str rest = q.substr(slash + 1);
+            if (g_go_list && !wcscmp(g_go_list->path, dir))
+                for (int i : g_go_view) {
+                    Entry& e = g_go_list->items[i];
+                    if (e.dir) add(g_go_list->Name(e), {}, icon::Folder, 0, rest);
+                }
+        } else {
+            for (wchar_t* b : g_bookmarks) { const wchar_t* s = wcsrchr(b, L'\\'); add(s && s[1] ? s + 1 : b, b, icon::StarFill, 12, q); }
+            for (Place& p : g_places) add(p.name, p.path, p.icon, 8, q);
+            for (wchar_t* r : g_recent) { const wchar_t* s = wcsrchr(r, L'\\'); add(s && s[1] ? s + 1 : r, r, icon::History, 4, q); }
+            if (t.list && t.kind == Kind::Files && !q.empty() && !t.flat) for (int i : t.view) if (t.list->items[i].dir) add(t.list->Name(t.list->items[i]), {}, icon::Folder, 0, q);
+        }
+        Sort(hits.data, hits.n, [](const Hit& a, const Hit& b) { return a.score != b.score ? a.score > b.score : a.order < b.order; });
+        for (int i = 0; i < Min(hits.n, 200); i++)
+            items.Push({hits[i].icon, 0, hits[i].text, hits[i].path.empty() ? (typed_path ? Str{} : Str{L"in this folder"}) : hits[i].path, {}, hits[i].marks});
+        int pick = ui.Palette(kGoTo, g_pal, L"Go to a folder, or type a path", items.data, items.n);
+        wchar_t p[kMaxPath] = {};
+        auto resolve = [&](const Hit& h) {
+            if (!h.path.empty()) Fmt(p, L"%.*s", (int)h.path.size(), h.path.data());
+            else JoinPath(typed_path ? g_go_dir : t.path, h.text, p);
+        };
+        if (g_pal.complete && g_pal.sel < items.n) {
+            resolve(hits[g_pal.sel]);
+            size_t n = wcslen(p);
+            if (n && p[n - 1] != '\\') wcscat_s(p, L"\\");
+            ui.OpenPalette(kGoTo, g_pal, p);
+        } else if (pick >= 0 || (typed_path && !g_pal.changed && ui.Key(VK_RETURN))) {
+            // With nothing typed after the last slash, Enter means the folder itself.
+            if (pick >= 0 && !(typed_path && slash + 1 == q.size() && g_pal.sel == 0)) resolve(hits[pick]);
+            else wcscpy_s(p, g_go_dir);
+            if (t.kind == Kind::Files) Navigate(ui, t, p); else NewTab(ui, g_focus, Kind::Files, p);
+            return;
+        }
+    }
+
+    bool del = g_op == Op::Delete;
+    int r = ui.Dialog(kConfirm, g_op_title, g_op_detail, del ? L"Delete" : g_op == Op::Copy ? L"Copy" : L"Move", del ? nullptr : &g_edit, del);
+    if (r == 1) { GiveOp(ui, g_op, del ? nullptr : g_edit.data); ClearMarks(t); }
+
+    if (ui.Dialog(kNewFolder, L"New folder", t.path, L"Create", &g_edit) == 1) {
+        wchar_t p[kMaxPath];
+        JoinPath(t.path, g_edit.View(), p);
+        if (!ValidName(g_edit.View())) ui.Toast(L"A name can't be empty or contain \\ / : * ? \" < > |", icon::Info);
+        else if (CreateDirectoryW(p, nullptr)) { wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE); Load(ui, t); }
+        else ui.Toast(GetLastError() == ERROR_ALREADY_EXISTS ? L"Something with that name already exists" : L"Windows wouldn't create a folder here", icon::Info);
+    }
+    if (ui.Dialog(kSelectMask, L"Mark by pattern", L"Use * and ? as wildcards. Adds to the current marks.", L"Mark", &g_edit) == 1) {
+        for (int i : t.view) {
+            Entry& e = t.list->items[i];
+            Str n = t.list->Name(e);
+            if (!e.dir && Wild(g_edit.View(), n)) e.marked = true;
+        }
+        CountMarks(t);
+    }
+
+    if (ui.IsOpen(kDropMenu)) {
+        MenuItem items[] = {{icon::Forward, L"Move here", {}}, {icon::Copy, L"Copy here", {}}, {0, {}, {}, true}, {icon::Close, L"Cancel", L"Esc"}};
+        int pick = ui.Menu(kDropMenu, items, 4);
+        if (pick == 0 || pick == 1) GiveOp(ui, pick ? Op::Copy : Op::Move, g_drag.target);
+    }
+}
+
+// --------------------------------------------------------------------- panes
+static void Footer(Ui& ui, Rect r, Tab& t) {
+    const Theme& th = ui.theme;
+    ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
+    r.y0 += 1;
+    TextStyle ts{Font::Text, 11.5f};
+    if (t.kind != Kind::Files) { ui.Text(r.Inset(10, 0), t.kind == Kind::Million ? L"Only the visible rows are laid out and drawn" : L"", ts, th.faint); return; }
+    bool filtering = ui.IsFocused(FilterId(t)), active = filtering || t.filter.len || t.search;
+    float width = Clamp(r.W() * 0.4f, 110.0f, t.search ? 320.0f : 220.0f);
+    if (ui.TextField(r.CutLeft(width), FilterId(t), t.filter, t.search ? L"Search subfolders" : L"Type to filter", t.search ? icon::Search : icon::Filter, true)) {
+        t.scroll = {};
+        Rebuild(t);
+        SyncSearch(ui, t);
+    }
+    if (active && r.W() > 100) {
+        Rect c = r.CutLeft(84).Center(76, 17);
+        Signal s = ui.Interact(FilterId(t) + 7, c);
+        if (t.search || s.hot) ui.Fill(c, t.search ? th.selection : th.hover, 3);
+        if (!t.search) ui.Box(c, {}, th.border, 3);
+        ui.Text(c, L"Subfolders", {Font::Text, 11}, t.search ? th.text : th.muted, Align::Center);
+        if (s.clicked) { t.search = !t.search; if (t.flat) { t.flat = false; Load(ui, t); } SyncSearch(ui, t); ui.Focus(FilterId(t), t.filter.len, -1); }
+    }
+    if (!t.list) return;
+    r.CutRight(10);
+    wchar_t b[128], x[32], y[32];
+    Str n = FormatCount(t.view.n, x);
+    if (t.marked) {
+        Str z = FormatSize(t.marked_size, y);
+        ui.Text(r, Fmt(b, L"%d of %.*s marked, %.*s", t.marked, (int)n.size(), n.data(), (int)z.size(), z.data()), ts, th.accent, Align::Right);
+    } else if (filtering && !t.filter.len) {
+        Str hint = L"=exact   a|b   !not   *.txt   >10mb   :image   :today";
+        if (ui.TextWidth(hint, ts) < r.W()) ui.Text(r, hint, ts, th.faint, Align::Right);
+    } else if (t.job) {
+        Str z = FormatCount(t.scanned, y);
+        ui.Text(r, Fmt(b, r.W() < 180 ? L"%.*s\u2026" : L"%.*s found, %.*s searched\u2026", (int)n.size(), n.data(), (int)z.size(), z.data()), ts, th.muted, Align::Right);
+    } else if (t.list->search && r.W() >= 130) {
+        Str z = FormatCount(t.scanned, y);
+        if (t.list->skipped) {      // say so if there is room: a search for build folders would look complete otherwise
+            Str s = Fmt(b, L"%s%.*s found, git-ignored skipped", t.list->truncated ? L"First " : L"", (int)n.size(), n.data());
+            if (ui.TextWidth(s, ts) < r.W()) { ui.Text(r, s, ts, th.faint, Align::Right); return; }
+        }
+        if (r.W() < 230) ui.Text(r, Fmt(b, L"%s%.*s found", t.list->truncated ? L"First " : L"", (int)n.size(), n.data()), ts, th.faint, Align::Right);
+        else ui.Text(r, Fmt(b, L"%s%.*s of %.*s in %.0f ms", t.list->truncated ? L"First " : L"", (int)n.size(), n.data(), (int)z.size(), z.data(), t.list->ms), ts, th.faint, Align::Right);
+    } else if (r.W() < 130) ui.Text(r, Fmt(b, L"%.*s %s", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items"), ts, th.faint, Align::Right);
+    else if (t.loading && ui.time - t.load_started > 0.15) ui.Text(r, L"Reading\u2026", ts, th.muted, Align::Right);
+    else if (t.batch) ui.Text(r, L"Adding up folders\u2026", ts, th.muted, Align::Right);
+    else if (t.sizes_ms && !_wcsicmp(t.size_root, t.path)) ui.Text(r, Fmt(b, L"%.*s items, sizes in %.0f ms", (int)n.size(), n.data(), t.sizes_ms), ts, th.faint, Align::Right);
+    else if (t.list->ignored && !t.list->flat) ui.Text(r, Fmt(b, L"%.*s %s, %d ignored by git", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items", t.list->ignored), ts, th.faint, Align::Right);
+    else ui.Text(r, Fmt(b, L"%s%.*s %s in %.1f ms", t.list->truncated ? L"First " : L"", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items", t.list->ms), ts, th.faint, Align::Right);
+    if (t.flat && !active) {
+        float w = 78;
+        r.CutRight(150);
+        if (r.W() > w) { Rect c = r.CutRight(w).Center(w, 17); ui.Fill(c, th.selection, 3); ui.Text(c, L"Flattened", {Font::Text, 11}, th.text, Align::Center); }
+    }
+}
+
+static void PaneView(Ui& ui, Rect r, Pane* p) {
+    const Theme& th = ui.theme;
+    p->rect = r;
+    if (!p->tabs.n) return;
+    if (ui.Pressed(r)) SetFocus(ui, p);
+    if (g_drag.on && r.Contains(ui.mouse) && IsFiles(p) && !(g_drag.from == &Cur(p))) {
+        wcscpy_s(g_drag.target, Cur(p).path);       // rows drawn below may narrow this to a folder
+        g_drag.hl = r;
+    }
+    ui.PushId(p->id);
+    ui.Fill(r, th.panel);
+    Rect bar = r.CutTop(32);
+    ui.Fill(bar, th.window);
+    ui.Fill({bar.x0, bar.y1 - 1, bar.x1, bar.y1}, th.border);
+    if (Caption(ui, bar)) bar.CutRight(16);
+    if (!g_side && r.x0 == 0 && bar.y0 == 0) {
+        if (ui.IconButton(bar.CutLeft(34).Center(28, 26), icon::Sidebar, L"Show sidebar (Ctrl+B)", true, 13)) Exec(ui, cSidebar);
+    }
+    Arr<TabItem> items;
+    for (Tab* t : p->tabs) {
+        u64 img = 0;
+        if (t->kind == Kind::Files) {
+            img = PathIcon(ui, t->path);
+            if (ui.Image({}, img) == Img::Missing) RequestImage(img, t->path, (int)(16 * ui.scale + 0.5f), false);
+        }
+        items.Push({t->id, t->title, t->kind == Kind::Files ? icon::Folder : t->kind == Kind::Million ? icon::Speed : icon::Palette, img});
+    }
+    TabEvent ev = ui.TabBar(bar, items.data, items.n, p->active, p == g_focus);
+    items.Free();
+    switch (ev.kind) {
+    case TabEvent::Select: p->active = ev.index; break;
+    case TabEvent::Close: CloseTab(ui, p, ev.index); break;
+    case TabEvent::New: SetFocus(ui, p); Exec(ui, cNewTab); break;
+    case TabEvent::Move: {
+        Tab* t = p->tabs[ev.index];
+        p->tabs.Remove(ev.index);
+        p->tabs.Insert(ev.to, t);
+        p->active = ev.to;
+        break;
+    }
+    case TabEvent::Drag: case TabEvent::Drop: g_tabdrag = {p, ev.index, ev.kind == TabEvent::Drop}; break;
+    default: break;
+    }
+    if (p->tabs.n) {
+        Tab& t = Cur(p);
+        ui.PushId(t.id);
+        ui.PushClip(r);
+        Rect nav = r.CutTop(30);
+        NavBar(ui, nav, t);
+        ui.Fill({nav.x0, nav.y1 - 1, nav.x1, nav.y1}, th.border);
+        Rect foot = r.CutBottom(25);
+        if (t.kind == Kind::Files) {
+            if (ui.ModsDown() & ModCtrl) if (float w = ui.Wheel(r)) SetZoom(ui, t, t.zoom + (w > 0 ? 1 : -1));
+            FilesView(ui, r, t, p == g_focus);
+        } else if (t.kind == Kind::Million) MillionView(ui, r, t, p == g_focus);
+        else GalleryView(ui, r, t);
+        if (&Cur(p) == &t) {
+            Footer(ui, foot, t);
+            if (t.renaming >= 0 && !ui.IsFocused(RenameId(t))) FinishRename(ui, t, true);
+        }
+        ui.PopClip();
+        ui.PopId();
+    }
+    ui.PopId();
+}
+
+static void Layout(Ui& ui, Rect r, Node* n) {
+    if (n->pane) { PaneView(ui, r, n->pane); return; }
+    float size = n->down ? r.H() : r.W(), lo = n->down ? 140.0f : 170.0f;
+    float at = Clamp(size * n->ratio, Min(lo, size * 0.5f), Max(size - lo, size * 0.5f));
+    at = floorf(at * ui.scale) / ui.scale;
+    Rect a = n->down ? r.CutTop(at) : r.CutLeft(at);
+    Rect line = n->down ? r.CutTop(1) : r.CutLeft(1);
+    ui.Fill(line, ui.theme.dark ? Rgb(0x000000, 0.6f) : ui.theme.border);
+    ui.Fill(line, ui.theme.border);
+    // The grab area overlaps both panes, and comes first so that it wins.
+    Rect grip = n->down ? Rect{line.x0, line.y0 - 3, line.x1, line.y1 + 3} : Rect{line.x0 - 3, line.y0, line.x1 + 3, line.y1};
+    if (ui.Splitter(grip, ui.MakeId((u64)(size_t)n), at, Min(lo, size * 0.5f), Max(size - lo, size * 0.5f), n->down)) n->ratio = at / size;
+    Layout(ui, a, n->a);
+    Layout(ui, r, n->b);
+}
+
+// Dropping a tab on a pane's edge splits it; anywhere else moves the tab there.
+static void DockTabs(Ui& ui) {
+    if (!g_tabdrag.from) return;
+    auto d = g_tabdrag;
+    g_tabdrag = {};
+    Pane* to = nullptr;
+    for (Pane* p : g_panes) if (p->rect.Contains(ui.mouse)) to = p;
+    if (!to || d.index >= d.from->tabs.n) return;
+    Rect r = to->rect, z = r;
+    float fx = (ui.mouse.x - r.x0) / r.W(), fy = (ui.mouse.y - r.y0) / r.H();
+    int side = 0;       // 1 left, 2 right, 3 top, 4 bottom
+    if (ui.mouse.y > r.y0 + 62) {
+        float m = Min(Min(fx, 1 - fx), Min(fy, 1 - fy));
+        if (m < 0.28f) side = m == fx ? 1 : m == 1 - fx ? 2 : m == fy ? 3 : 4;
+    }
+    if (side == 1) z.x1 = r.x0 + r.W() / 2;
+    if (side == 2) z.x0 = r.x0 + r.W() / 2;
+    if (side == 3) z.y1 = r.y0 + r.H() / 2;
+    if (side == 4) z.y0 = r.y0 + r.H() / 2;
+    bool noop = to == d.from && (!side || d.from->tabs.n == 1);
+    Tab* t = d.from->tabs[d.index];
+    if (!d.drop) {
+        ui.BeginOverlay();
+        if (!noop) ui.Box(z.Inset(3), Fade(ui.theme.accent, 0.18f), ui.theme.accent, 4);
+        float w = Min(180.0f, ui.TextWidth(t->title) + 24);
+        Rect g{ui.mouse.x + 12, ui.mouse.y + 8, ui.mouse.x + 12 + w, ui.mouse.y + 34};
+        ui.Shadow(g.Offset(0, 3), 4, 10, ui.theme.shadow);
+        ui.Box(g, ui.theme.raised, ui.theme.accent, 4);
+        ui.Text(g.Inset(12, 0), t->title, {}, ui.theme.text);
+        ui.EndOverlay();
+        return;
+    }
+    if (noop) return;
+    if (side) to = SplitPane(to, side >= 3, side == 1 || side == 3);
+    d.from->tabs.Remove(d.index);
+    if (d.from->active >= d.from->tabs.n) d.from->active = Max(0, d.from->tabs.n - 1);
+    to->tabs.Push(t);
+    to->active = to->tabs.n - 1;
+    SetFocus(ui, to);
+    ui.Redraw();
+}
+
+static void DragFiles(Ui& ui) {
+    if (!g_drag.on) return;
+    Tab& t = *g_drag.from;
+    int n = t.marked ? t.marked : 1;
+    if (g_drag.drop) {
+        g_op_paths.Clear();
+        g_op_count = Targets(t, g_op_paths);
+        if (g_drag.target[0] && g_op_count) ui.OpenMenu(kDropMenu, ui.mouse);
+        g_drag.on = g_drag.drop = false;
+        g_drag.from = nullptr;
+        return;     // target stays valid for the menu
+    }
+    ui.BeginOverlay();
+    if (g_drag.target[0]) ui.Box(g_drag.hl, Fade(ui.theme.accent, 0.10f), ui.theme.accent, 3);
+    wchar_t b[160];
+    Entry* e = At(t, t.cursor);
+    Str s = n == 1 && e ? t.list->Name(*e) : Fmt(b, L"%d items", n);
+    float w = Min(240.0f, ui.TextWidth(s) + 24);
+    Rect g{ui.mouse.x + 12, ui.mouse.y + 8, ui.mouse.x + 12 + w, ui.mouse.y + 34};
+    ui.Shadow(g.Offset(0, 3), 4, 10, ui.theme.shadow);
+    ui.Box(g, ui.theme.raised, ui.theme.accent, 4);
+    ui.Text(g.Inset(12, 0), s, {}, ui.theme.text);
+    ui.EndOverlay();
+}
+
+// ----------------------------------------------------------------- inspector
+static void Inspector(Ui& ui, Rect r) {
+    const Theme& th = ui.theme;
+    ui.PushId(0x1259);
+    ui.Fill(r, th.side);
+    Rect bar = r.CutTop(32);
+    ui.Fill(bar, th.window);
+    ui.Fill({bar.x0, bar.y1 - 1, bar.x1, bar.y1}, th.border);
+    Caption(ui, bar);
+    ui.Text(bar.Inset(12, 0), L"Inspector", {Font::Text, 12}, th.muted);
+    Tab& t = Cur();
+    Entry* e = t.kind == Kind::Files ? At(t, t.cursor) : nullptr;
+    if (!e) { EmptyState(ui, r, icon::Eye, L"Nothing to show", L"Move the cursor to an item."); ui.PopId(); return; }
+
+    Str name = t.list->Name(*e);
+    bool pic = HasThumb(*t.list, *e) && LookFor(*t.list, *e).icon != icon::Document;
+    u64 key = (HashName(t.path) * 31 + HashName(name) + e->time) | 1;
+    if (key != g_preview_key) {
+        g_preview_key = key;
+        g_preview_gen = (g_preview_gen + 1) & 0x7FFFFFFF;
+        g_preview_scroll = {};
+        FreeMsg(g_preview); g_preview = nullptr;
+        FreeMsg(g_peek); g_peek = nullptr;
+        wchar_t p[kMaxPath];
+        JoinPath(t.path, name, p);
+        if (e->dir) LoadListing(0, g_preview_gen | 0x80000000, p);
+        else if (!pic && !e->cloud) LoadPreview(g_preview_gen, p);
+    }
+    Rect info = r.CutBottom(82).Inset(12, 8);
+    ui.Fill({r.x0, r.y1, r.x1, r.y1 + 1}, th.border);
+    wchar_t a[32], b[96];
+    Str sz = FormatSize(e->size, a);
+    ui.Text(info.CutTop(20), name, {Font::Semibold, 12.5f}, th.text);
+    ui.Text(info.CutTop(18), e->dir ? (g_peek ? Fmt(b, L"Folder, %d %s", g_peek_view.n, g_peek_view.n == 1 ? L"item" : L"items") : Str{L"Folder"})
+                                    : Fmt(b, L"%.*s", (int)sz.size(), sz.data()), {Font::Text, 12}, th.muted);
+    ui.Text(info.CutTop(18), FormatTime(e->time, a), {Font::Text, 12}, th.muted);
+
+    Id sid = ui.MakeId(7);
+    if (e->dir) {
+        if (g_peek) {
+            double content = g_peek_view.n * 22.0 + 8;
+            ui.BeginScroll(r, sid, content, g_preview_scroll);
+            int first = Max(0, (int)(g_preview_scroll.pos / 22));
+            for (int i = first; i < Min(g_peek_view.n, first + (int)(r.H() / 22) + 2); i++) {
+                Entry& c = g_peek->items[g_peek_view[i]];
+                float y = r.y0 + 4 + (float)(i * 22.0 - g_preview_scroll.pos);
+                Rect row = Rect{r.x0, y, r.x1, y + 22}.Inset(12, 0);
+                FileIcon(ui, row.CutLeft(16), *g_peek, c, 16, 1);
+                row.CutLeft(8);
+                ui.Text(row, g_peek->Name(c), {Font::Text, 12}, th.muted);
+            }
+            ui.EndScroll(r, sid, content, g_preview_scroll);
+        }
+    } else if (pic) {
+        Rect box = r.Inset(12);
+        float side = Min(box.W(), box.H());
+        int px = side * ui.scale > 256 ? 512 : 256;     // two sizes, so resizing the panel does not reload the image
+        if (!Thumb(ui, box, *t.list, *e, (int)(px / ui.scale), 1)) FileIcon(ui, box, *t.list, *e, 64, 0.8f);
+    } else if (g_preview) {
+        PreviewMsg& m = *g_preview;
+        double content = (m.lines.n - 1) * 16.0 + 16;
+        ui.BeginScroll(r, sid, content, g_preview_scroll);
+        int first = Max(0, (int)(g_preview_scroll.pos / 16));
+        for (int i = first; i < Min(m.lines.n - 1, first + (int)(r.H() / 16) + 2); i++) {
+            float y = r.y0 + 8 + (float)(i * 16.0 - g_preview_scroll.pos);
+            Str line{m.text.data + m.lines[i], size_t(m.lines[i + 1] - m.lines[i])};
+            // Clipped at the edge rather than ellipsized: this is text, not a label.
+            ui.Text({r.x0 + 12, y, r.x0 + 6000, y + 16}, line, {Font::Mono, 11}, m.binary ? th.faint : th.muted);
+        }
+        ui.EndScroll(r, sid, content, g_preview_scroll);
+    } else if (e->cloud) EmptyState(ui, r, icon::Download, L"Stored online", L"Opening it will download it.");
+    ui.PopId();
+}
+
+static void FunctionKeys(Ui& ui, Rect r) {
+    const Theme& th = ui.theme;
+    ui.Fill(r, th.window);
+    ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
+    static const struct { Cmd c; const wchar_t* label; } keys[] = {
+        {cPalette, L"Commands"}, {cRename, L"Rename"}, {cView, L"View"}, {cEdit, L"Edit"}, {cCopyTo, L"Copy"},
+        {cMoveTo, L"Move"}, {cNewFolder, L"New folder"}, {cDelete, L"Delete"}, {cContext, L"Menu"}, {cQuit, L"Quit"}};
+    float w = r.W() / ARRAYSIZE(keys);
+    ui.PushId(0xF0F0);
+    for (int i = 0; i < (int)ARRAYSIZE(keys); i++) {
+        Rect c = r.CutLeft(w);
+        Signal s = ui.Interact(ui.MakeId((u64)i), c);
+        if (s.hot) ui.Fill(c, s.held ? th.press : th.hover);
+        wchar_t b[8];
+        TextStyle ts{Font::Text, 12};
+        bool off = FindCmd(keys[i].c)->when & FilesOnly && Cur().kind != Kind::Files;
+        Rect in = c.Center(Min(ui.TextWidth(keys[i].label, ts) + 34, c.W() - 8), c.H());
+        Rect cap = in.CutLeft(27).Center(27, 17);
+        ui.Fill(cap, th.press, 3);
+        ui.Text(cap, Fmt(b, L"F%d", i + 1), {Font::Semibold, 11}, off ? th.faint : th.accent, Align::Center);
+        in.CutLeft(6);
+        ui.Text(in, keys[i].label, ts, off ? th.faint : s.hot ? th.text : th.muted);
+        if (s.clicked) Exec(ui, keys[i].c);
+    }
+    ui.PopId();
+}
+
+// --------------------------------------------------------------------- frame
+static void BenchStep(Ui& ui) {
+    if (ui.stats.frames > 60) g_samples.Push(ui.stats.cpu_ms);
+    ui.Redraw();
+    if (g_samples.n < 1200) return;
+    Sort(g_samples.data, g_samples.n, [](auto a, auto b) { return a < b; });
+    double sum = 0;
+    for (float f : g_samples) sum += f;
+    FILE* f = nullptr;
+    if (!_wfopen_s(&f, g_bench, L"w") && f) {
+        fprintf(f, "frames %d  avg %.3f ms  median %.3f  p99 %.3f  max %.3f  quads %d  startup %.0f ms\n", g_samples.n,
+                sum / g_samples.n, g_samples[g_samples.n / 2], g_samples[g_samples.n * 99 / 100], g_samples[g_samples.n - 1],
+                ui.stats.quads, ui.stats.startup_ms);
+        fclose(f);
+    }
+    g_samples.Clear();
+    ui.Quit();
+}
+
+static void Frame(Ui& ui) {
+    if (!g_focus || !g_focus->tabs.n) return;
+    if (g_bench[0]) BenchStep(ui);
+    ui.CaptionArea({0, 0, ui.window.x1, 32});
+    if (!g_drag.on && !ui.IsOpen(kDropMenu)) g_drag.target[0] = 0;
+    if (g_drag.on) g_drag.target[0] = 0;
+    Shortcuts(ui);
+    PrunePanes(ui);
+    if (!g_focus->tabs.n) return;
+
+    Rect all = ui.window;
+    ui.Fill(all, ui.theme.panel);
+    if (g_fbar) FunctionKeys(ui, all.CutBottom(26));
+    if (g_side && all.W() > 620) {
+        Rect s = all.CutLeft(g_side_w);
+        Rect line = all.CutLeft(1);
+        ui.Splitter({line.x0 - 3, line.y0, line.x1 + 3, line.y1}, ui.MakeId(L"side"), g_side_w, 150, 340);
+        SidebarView(ui, s);
+        ui.Fill(line, ui.theme.border);
+    }
+    if (g_info && all.W() > 640) {
+        Rect s = all.CutRight(g_info_w);
+        Rect line = all.CutRight(1);
+        float inv = -g_info_w;
+        if (ui.Splitter({line.x0 - 3, line.y0, line.x1 + 3, line.y1}, ui.MakeId(L"info"), inv, -520, -200)) g_info_w = -inv;
+        Inspector(ui, s);
+        ui.Fill(line, ui.theme.border);
+    }
+    Layout(ui, all, g_root);
+    DockTabs(ui);
+    DragFiles(ui);
+    Popups(ui);
+    PrunePanes(ui);
+}
+
+// ------------------------------------------------------------------ settings
+static bool SettingsPath(wchar_t (&out)[MAX_PATH]) {
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, MAX_PATH);
+    if (!n || n > MAX_PATH - 32) return false;
+    wcscat_s(out, L"\\flint");
+    CreateDirectoryW(out, nullptr);
+    wcscat_s(out, L"\\demo.txt");
+    return true;
+}
+static int g_theme, g_scale = 100;
+static void LoadSettings() {
+    wchar_t p[MAX_PATH], line[kMaxPath + 8];
+    FILE* f = nullptr;
+    if (!SettingsPath(p) || _wfopen_s(&f, p, L"r, ccs=UTF-8") || !f) return;
+    while (fgetws(line, ARRAYSIZE(line), f)) {
+        size_t n = wcslen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        if (n < 3) continue;
+        int v = _wtoi(line + 2);
+        switch (line[0]) {
+        case 't': g_theme = Clamp(v, 0, (int)ThemeMode::Count - 1); break;
+        case 'z': g_scale = Clamp(v, 60, 250); break;
+        case 'w': g_side_w = (float)Clamp(v, 150, 340); break;
+        case 'f': g_side = v & 1; g_fbar = v & 2; g_hidden = v & 4; g_info = v & 8; g_ignored = v & 16; break;
+        case 'b': g_bookmarks.Push(_wcsdup(line + 2)); break;
+        }
+    }
+    fclose(f);
+}
+static void SaveSettings() {
+    wchar_t p[MAX_PATH];
+    FILE* f = nullptr;
+    if (!SettingsPath(p) || _wfopen_s(&f, p, L"w, ccs=UTF-8") || !f) return;
+    fwprintf(f, L"t %d\nz %d\nw %d\nf %d\n", g_theme, g_scale, (int)g_side_w, (int)g_side | g_fbar << 1 | g_hidden << 2 | g_info << 3 | g_ignored << 4);
+    for (wchar_t* b : g_bookmarks) fwprintf(f, L"b %s\n", b);
+    fclose(f);
+}
+
+int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
+    FindPlaces();
+    if (!g_places.n) return 1;
+    static const wchar_t* start[2];
+    static Kind kind = Kind::Files;
+    bool plain = false;
+    int argc = 0, paths = 0, theme = -1;
+    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
+    for (int i = 1; i < argc; i++) {
+        bool more = i + 1 < argc;
+        if (!wcscmp(argv[i], L"--bench") && more) { wcsncpy_s(g_bench, argv[++i], _TRUNCATE); kind = Kind::Million; plain = true; }
+        else if (!wcscmp(argv[i], L"--million")) kind = Kind::Million;
+        else if (!wcscmp(argv[i], L"--gallery")) kind = Kind::Gallery;
+        else if (!wcscmp(argv[i], L"--plain")) plain = true;            // ignore saved settings and leave them alone
+        else if (!wcscmp(argv[i], L"--theme") && more) theme = Clamp(_wtoi(argv[++i]), 0, (int)ThemeMode::Count - 1);
+        else if (argv[i][0] != '-' && paths < 2) start[paths++] = argv[i];
+    }
+    if (!plain) LoadSettings();
+    if (theme >= 0) g_theme = theme;
+    if (!start[0]) start[0] = g_places[0].path;
+    if (!start[1]) start[1] = paths ? start[0] : g_places[Min(2, g_places.n - 1)].path;
+
+    AppDesc app;
+    app.title = L"Flint";
+    app.width = 1240;
+    app.on_post = OnPost;
+    app.frame = [](Ui& ui) {
+        static bool init;
+        if (!init) {
+            init = true;
+            ui.SetTheme((ThemeMode)g_theme);
+            ui.SetZoom(g_scale / 100.0f);
+            g_root = NewLeaf(nullptr);
+            g_focus = g_root->pane;
+            CollectPanes(g_root);
+            if (kind != Kind::Files) NewTab(ui, g_focus, kind, nullptr);
+            else {
+                NewTab(ui, g_focus, Kind::Files, start[0]);
+                NewTab(ui, SplitPane(g_focus, false), Kind::Files, start[1]);
+            }
+        }
+        Frame(ui);
+        g_theme = (int)ui.GetTheme();
+        g_scale = (int)(ui.GetZoom() * 100 + 0.5f);
+    };
+    int code = Run(app);
+    if (!plain) SaveSettings();
+    return code;
+}

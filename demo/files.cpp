@@ -1,0 +1,487 @@
+#include "files.h"
+#include <windows.h>
+#include <stdio.h>
+
+using namespace fl;
+
+static wchar_t Fold(wchar_t c) { return FoldCase(c); }
+static bool Digit(wchar_t c) { return c >= '0' && c <= '9'; }
+
+int NaturalCompare(Str a, Str b) {
+    size_t i = 0, j = 0;
+    while (i < a.size() && j < b.size()) {
+        if (Digit(a[i]) && Digit(b[j])) {
+            while (i < a.size() && a[i] == '0') i++;
+            while (j < b.size() && b[j] == '0') j++;
+            size_t si = i, sj = j;
+            while (i < a.size() && Digit(a[i])) i++;
+            while (j < b.size() && Digit(b[j])) j++;
+            if (i - si != j - sj) return i - si < j - sj ? -1 : 1;
+            for (size_t k = 0; k < i - si; k++)
+                if (a[si + k] != b[sj + k]) return a[si + k] < b[sj + k] ? -1 : 1;
+            continue;
+        }
+        wchar_t x = Fold(a[i++]), y = Fold(b[j++]);
+        if (x != y) return x < y ? -1 : 1;
+    }
+    if (i < a.size()) return 1;
+    return j < b.size() ? -1 : 0;
+}
+
+// Junctions and symbolic links, but not other reparse points such as OneDrive folders.
+static bool IsLink(const WIN32_FIND_DATAW& d) {
+    return d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && IsReparseTagNameSurrogate(d.dwReserved0);
+}
+
+constexpr int kMaxFlat = 300000;
+
+Entry MakeEntry(const WIN32_FIND_DATAW& d, int prefix, int len) {
+    DWORD at = d.dwFileAttributes;
+    Entry e{};
+    e.len = u16(prefix + len);
+    e.tail = (u16)prefix;
+    e.dir = at & FILE_ATTRIBUTE_DIRECTORY;
+    e.hidden = at & FILE_ATTRIBUTE_HIDDEN;
+    e.special = e.dir && at & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT);
+    e.link = e.dir && IsLink(d);
+    e.cloud = at & (0x400000 /*RECALL_ON_DATA_ACCESS*/ | FILE_ATTRIBUTE_OFFLINE);
+    e.ext = e.len;
+    if (!e.dir) for (int i = len - 1; i > 0; i--) if (d.cFileName[i] == '.') { e.ext = u16(prefix + i + 1); break; }
+    e.size = (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow;
+    e.time = (u64)d.ftLastWriteTime.dwHighDateTime << 32 | d.ftLastWriteTime.dwLowDateTime;
+    return e;
+}
+
+// Lists one folder. prefix is the path relative to the root, empty or ending in a backslash.
+// inside gets, per item, the rules that apply within it.
+static bool ListInto(Listing* l, const wchar_t* root, Str prefix, IgnoreSet* set, const Rules* rules, Arr<const Rules*>& inside) {
+    wchar_t pattern[kMaxPath * 2 + 8];
+    size_t n = wcslen(root);
+    bool unc = n > 1 && root[0] == '\\' && root[1] == '\\';
+    if (n + prefix.size() > kMaxPath * 2 - 8) return false;
+    swprintf_s(pattern, L"%s%s%s%.*s*", unc ? L"" : L"\\\\?\\", root, n && root[n - 1] == '\\' ? L"" : L"\\", (int)prefix.size(), prefix.data());
+    WIN32_FIND_DATAW d;
+    HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &d, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    // prefix may point into l->names, which moves as it grows.
+    wchar_t pre[kMaxPath];
+    int pn = Min((int)prefix.size(), kMaxPath - 1);
+    memcpy(pre, prefix.data(), pn * sizeof(wchar_t));
+    int first = l->items.n;
+    bool git = false, file = false;
+    do {
+        const wchar_t* s = d.cFileName;
+        if (s[0] == '.' && (!s[1] || (s[1] == '.' && !s[2]))) continue;
+        int sn = (int)wcslen(s);
+        if (pn + sn >= kMaxPath) continue;
+        git |= !wcscmp(s, L".git");
+        file |= !wcscmp(s, L".gitignore");
+        Entry e = MakeEntry(d, pn, sn);
+        e.name = (u32)l->names.n;
+        memcpy(l->names.Grow(pn), pre, pn * sizeof(wchar_t));
+        memcpy(l->names.Grow(sn), s, sn * sizeof(wchar_t));
+        if (e.link) e.size = 1;     // marks "do not descend"; cleared below
+        l->items.Push(e);
+    } while (FindNextFileW(h, &d));
+    FindClose(h);
+    size_t dn = wcslen(pattern) - 1;            // without the star
+    rules = EnterFolder(set, rules, {pattern, dn}, git, file);
+    for (int i = first; i < l->items.n; i++) {
+        Entry& e = l->items[i];
+        const Rules* r = rules;
+        Str name = l->Name(e).substr(e.tail);
+        if (r && dn + name.size() < ARRAYSIZE(pattern)) {
+            memcpy(pattern + dn, name.data(), name.size() * sizeof(wchar_t));
+            Ignore ig = Ignored(r, {pattern, dn + name.size()}, dn, e.dir && !e.link);
+            e.ignored = ig == Ignore::Yes;
+            if (e.dir && ig != Ignore::No) r = EnterIgnored(set, r);
+        }
+        if (l->flat) inside.Push(r);
+    }
+    return true;
+}
+
+static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
+    CallbackMayRunLong(inst);
+    Listing* l = (Listing*)ctx;
+    LARGE_INTEGER f, t0, t1;
+    QueryPerformanceFrequency(&f);
+    QueryPerformanceCounter(&t0);
+    // Watch before reading, so nothing that changes in between is missed.
+    if (l->tab) {
+        HANDLE w = FindFirstChangeNotificationW(l->path, l->flat, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+                                                FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES);
+        l->watch = w == INVALID_HANDLE_VALUE ? nullptr : w;
+    }
+    IgnoreSet* set = NewIgnores();
+    Arr<const Rules*> inside;
+    wchar_t top[kMaxPath + 8];
+    size_t pn = wcslen(l->path);
+    swprintf_s(top, L"%s%s%s", l->path[0] == '\\' && l->path[1] == '\\' ? L"" : L"\\\\?\\", l->path, pn && l->path[pn - 1] == '\\' ? L"" : L"\\");
+    if (!ListInto(l, l->path, {}, set, RulesAbove(set, top), inside)) {
+        l->error = GetLastError();
+        if (l->error == ERROR_FILE_NOT_FOUND) l->error = 0;     // empty drive root
+    }
+    // The growing item list doubles as the breadth-first queue.
+    if (l->flat) for (int i = 0; i < l->items.n; i++) {
+        if (l->items.n > kMaxFlat) { l->truncated = true; break; }
+        Entry e = l->items[i];
+        if (!e.dir || e.size || (e.ignored && l->skip_ignored)) continue;
+        wchar_t pre[kMaxPath + 1];
+        memcpy(pre, l->Name(e).data(), e.len * sizeof(wchar_t));
+        pre[e.len] = '\\';
+        ListInto(l, l->path, {pre, (size_t)e.len + 1}, set, inside[i], inside);
+    }
+    inside.Free();
+    FreeIgnores(set);
+    for (Entry& e : l->items) if (e.dir) e.size = 0;
+    QueryPerformanceCounter(&t1);
+    l->ms = float(t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart;
+    PostMsg(l);
+}
+
+void LoadListing(u32 tab, u32 gen, const wchar_t* path, bool flat, bool skip_ignored) {
+    Listing* l = (Listing*)calloc(1, sizeof(Listing));
+    if (!l) return;
+    l->kind = MsgKind::Listing;
+    l->tab = tab;
+    l->gen = gen;
+    l->flat = flat;
+    l->skip_ignored = skip_ignored;
+    wcscpy_s(l->path, path);
+    if (!TrySubmitThreadpoolCallback(LoadWork, l, nullptr)) FreeMsg(l);
+}
+
+void PostMsg(Msg* m) { if (!Post(m)) FreeMsg(m); }
+
+void FreeMsg(Msg* m) {
+    if (!m) return;
+    if (m->kind == MsgKind::Listing) {
+        Listing* l = (Listing*)m;
+        l->items.Free();
+        l->names.Free();
+        if (l->watch) FindCloseChangeNotification(l->watch);
+    }
+    if (m->kind == MsgKind::Search) { ((SearchMsg*)m)->items.Free(); ((SearchMsg*)m)->names.Free(); }
+    if (m->kind == MsgKind::Image) free(((ImageMsg*)m)->px);
+    if (m->kind == MsgKind::Preview) { ((PreviewMsg*)m)->text.Free(); ((PreviewMsg*)m)->lines.Free(); }
+    free(m);
+}
+
+void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn col, bool asc, Arr<int>& view) {
+    bool all = q.Empty();
+    // Nothing fits: settle for names that contain the letters in order, such as "rdm" for readme.
+    for (int fuzzy = 0; fuzzy < 2; fuzzy++) {
+        view.Clear();
+        view.Reserve(l.items.n);
+        l.ignored = 0;
+        for (int i = 0; i < l.items.n; i++) {
+            Entry& e = l.items[i];
+            if ((e.hidden && !hidden) || (l.flat && !l.search && e.dir)) continue;
+            if (e.ignored && !ignored) { l.ignored++; continue; }
+            e.rank = 0;
+            if (!all) {
+                Str n = l.Name(e);
+                size_t at = e.tail;
+                int rank = MatchItem(q, e, n, at, at ? MatchFolder(q, n.substr(0, at - 1)) : 0, fuzzy);
+                if (rank < 0) continue;
+                e.rank = (u8)rank;
+            }
+            view.Push(i);
+        }
+        if (view.n || all || l.flat || !q.words) break;
+    }
+    // Most comparisons are settled by one number: rank, then folders first, then the first letters of the name.
+    // Digits compare by value, so the letters stop at the first one, which sorts below every letter.
+    struct Key { u64 k; int i; };
+    Arr<Key> keys;
+    keys.Reserve(view.n);
+    for (int i : view) {
+        const Entry& e = l.items[i];
+        u64 k = 0;
+        if (col == SortName) {
+            Str n = l.Name(e).substr(e.tail);
+            bool more = true;
+            for (size_t j = 0; j < 3; j++) {
+                wchar_t c = more && j < n.size() ? Fold(n[j]) : 0;
+                if (Digit(c)) { c = '0'; more = false; }
+                k = k << 16 | c;
+            }
+            if (!asc) k = ~k & 0xffffffffffff;
+            k |= (u64)e.rank << 56;
+        }
+        if (!e.dir) k |= 1ull << 48;            // folders first, whatever the direction
+        keys.Push({k, i});
+    }
+    Sort(keys.data, keys.n, [&](const Key& ka, const Key& kb) {
+        if (ka.k != kb.k) return ka.k < kb.k;
+        int ia = ka.i, ib = kb.i;
+        const Entry &a = l.items[ia], &b = l.items[ib];
+        int c = 0;
+        if (col == SortDate) c = a.time < b.time ? -1 : a.time > b.time;
+        if (col == SortSize) c = a.size < b.size ? -1 : a.size > b.size;
+        if (col == SortType) c = NaturalCompare(l.Ext(a), l.Ext(b));
+        if (!c && l.flat) c = NaturalCompare(l.Name(a).substr(a.tail), l.Name(b).substr(b.tail));
+        if (!c) c = NaturalCompare(l.Name(a), l.Name(b));
+        if (!c) c = ia < ib ? -1 : ia > ib;
+        return asc ? c < 0 : c > 0;
+    });
+    for (int i = 0; i < view.n; i++) view[i] = keys[i].i;
+    keys.Free();
+}
+
+Str FormatSize(u64 b, wchar_t (&buf)[32]) {
+    static const wchar_t* unit[] = {L"B", L"KB", L"MB", L"GB", L"TB", L"PB"};
+    int u = 0;
+    double v = (double)b;
+    while (v >= 1000 && u < 5) { v /= 1024; u++; }
+    int n = swprintf_s(buf, u && v < 10 ? L"%.1f %s" : L"%.0f %s", v, unit[u]);
+    return {buf, (size_t)n};
+}
+
+Str FormatTime(u64 t, wchar_t (&buf)[32]) {
+    if (!t) return {};
+    FILETIME ft{(DWORD)t, (DWORD)(t >> 32)}, local;
+    SYSTEMTIME s;
+    FileTimeToLocalFileTime(&ft, &local);
+    FileTimeToSystemTime(&local, &s);
+    int n = swprintf_s(buf, L"%04d-%02d-%02d  %02d:%02d", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute);
+    return {buf, (size_t)n};
+}
+
+Str FormatCount(u64 v, wchar_t (&buf)[32]) {
+    wchar_t* p = buf + 31;
+    int k = 0;
+    do {
+        if (k && k % 3 == 0) *--p = ',';
+        *--p = wchar_t('0' + v % 10);
+        v /= 10;
+        k++;
+    } while (v);
+    return {p, (size_t)(buf + 31 - p)};
+}
+
+// -------------------------------------------------------------- folder sizes
+// Directory entries already carry file sizes, so no file is opened. Every subfolder is a separate piece of work on
+// a shared stack: threads stay busy however lopsided the tree is, and going depth first keeps the stack short.
+// A folder is finished once everything below it is; its total is remembered and added to its parent.
+// Links are not followed. Sizes are logical, so hard links count each time and compression is ignored.
+struct SizeBatch { volatile LONG refs, cancel, left; u32 tab, gen, id; LARGE_INTEGER start; };
+struct SizeDir {
+    SizeDir *up, *top;
+    SizeBatch* batch;
+    wchar_t* path;
+    u64 hash, time, own;                    // modified: as listed by the parent, and by the folder itself
+    volatile LONG64 bytes, live;            // live: running total, only used in the top folder
+    volatile LONG pending, partial, shown;
+    int index;
+};
+
+static Arr<SizeDir*> s_dirs;
+static SRWLOCK s_dirs_lock = SRWLOCK_INIT;
+static CONDITION_VARIABLE s_dirs_more = CONDITION_VARIABLE_INIT;
+
+// Totals by path hash. An entry only counts while the folder's modification time is unchanged. NTFS updates the time
+// in the parent's listing late, often because the scan itself opened the folder, so both versions are accepted.
+struct Total { u64 key, time, own, size; bool partial; };
+static Total* s_totals;
+static u32 s_totals_cap, s_totals_n;
+static SRWLOCK s_totals_lock = SRWLOCK_INIT;
+
+// FNV-1a, so that hashing a folder and then "\name" gives the same as hashing the whole path.
+static u64 HashPath(u64 h, Str s) {
+    for (wchar_t c : s) h = (h ^ FoldCase(c)) * 0x100000001b3ull;
+    return h;
+}
+static u64 HashChild(u64 dir, Str name) { return HashPath(HashPath(dir, L"\\"), name); }
+static u64 HashRoot(const Listing& l) {
+    Str p = l.path;
+    while (p.size() && p[p.size() - 1] == '\\') p = p.substr(0, p.size() - 1);
+    return HashPath(0xcbf29ce484222325ull, p);
+}
+
+static Total* Slot(Total* t, u32 cap, u64 key) {
+    u32 i = u32(key ^ key >> 32) & (cap - 1);
+    while (t[i].key && t[i].key != key) i = (i + 1) & (cap - 1);
+    return &t[i];
+}
+
+static void Remember(const SizeDir& d) {
+    AcquireSRWLockExclusive(&s_totals_lock);
+    if (s_totals_n * 4 >= s_totals_cap * 3) {
+        u32 cap = s_totals_cap ? s_totals_cap * 2 : 1024;
+        Total* t = (Total*)calloc(cap, sizeof(Total));
+        if (!t) abort();
+        for (u32 i = 0; i < s_totals_cap; i++) if (s_totals[i].key) *Slot(t, cap, s_totals[i].key) = s_totals[i];
+        free(s_totals);
+        s_totals = t;
+        s_totals_cap = cap;
+    }
+    Total* t = Slot(s_totals, s_totals_cap, d.hash);
+    if (!t->key) s_totals_n++;
+    *t = {d.hash, d.time, d.own, (u64)d.bytes, d.partial != 0};
+    ReleaseSRWLockExclusive(&s_totals_lock);
+}
+
+void FillSizes(Listing& l, bool running) {
+    if (!s_totals && !running) {
+        for (Entry& e : l.items) if (e.sized == Entry::Sizing) { e.size = 0; e.sized = Entry::NoSize; }
+        return;
+    }
+    u64 root = HashRoot(l);
+    AcquireSRWLockShared(&s_totals_lock);
+    for (Entry& e : l.items) {
+        if (!e.dir || e.link || e.sized >= Entry::Sized) continue;
+        Total* t = s_totals_cap ? Slot(s_totals, s_totals_cap, HashChild(root, l.Name(e))) : nullptr;
+        if (t && t->key && (t->time == e.time || t->own == e.time)) { e.size = t->size; e.sized = t->partial ? Entry::Partial : Entry::Sized; }
+        else { e.size = 0; e.sized = running ? Entry::Sizing : Entry::NoSize; }
+    }
+    ReleaseSRWLockShared(&s_totals_lock);
+}
+
+static void Unref(SizeBatch* b) { if (!InterlockedDecrement(&b->refs)) free(b); }
+void EndSizes(SizeBatch* b) { InterlockedExchange(&b->cancel, 1); Unref(b); }
+
+static wchar_t* Join(const wchar_t* dir, const wchar_t* name, size_t n) {
+    size_t d = wcslen(dir);
+    wchar_t* p = (wchar_t*)malloc((d + n + 2) * sizeof(wchar_t));
+    if (!p) abort();
+    memcpy(p, dir, d * sizeof(wchar_t));
+    if (d && p[d - 1] != '\\') p[d++] = '\\';
+    memcpy(p + d, name, n * sizeof(wchar_t));
+    p[d + n] = 0;
+    return p;
+}
+
+static SizeDir* NewDir(SizeBatch* b, SizeDir* up, const wchar_t* parent, u64 parent_hash, Str name, u64 time) {
+    SizeDir* d = (SizeDir*)calloc(1, sizeof(SizeDir));
+    if (!d) abort();
+    d->up = up;
+    d->top = up ? up->top : d;
+    d->batch = b;
+    d->path = Join(parent, name.data(), name.size());
+    d->hash = HashChild(parent_hash, name);
+    d->time = time;
+    d->pending = 1;
+    d->shown = (LONG)GetTickCount();
+    return d;
+}
+
+static void PushDirs(const Arr<SizeDir*>& d) {
+    AcquireSRWLockExclusive(&s_dirs_lock);
+    memcpy(s_dirs.Grow(d.n), d.data, d.n * sizeof(SizeDir*));
+    ReleaseSRWLockExclusive(&s_dirs_lock);
+    if (d.n > 1) WakeAllConditionVariable(&s_dirs_more); else WakeConditionVariable(&s_dirs_more);
+}
+
+static void Report(SizeDir* top, bool done, bool last) {
+    SizeBatch* b = top->batch;
+    SizeMsg* m = b->cancel ? nullptr : (SizeMsg*)calloc(1, sizeof(SizeMsg));
+    if (!m) return;
+    LARGE_INTEGER now, f;
+    QueryPerformanceCounter(&now);
+    QueryPerformanceFrequency(&f);
+    m->kind = MsgKind::Size;
+    m->tab = b->tab;
+    m->gen = b->gen;
+    m->id = b->id;
+    m->index = top->index;
+    m->size = (u64)top->live;
+    m->partial = top->partial;
+    m->done = done;
+    m->last = last;
+    m->ms = float(now.QuadPart - b->start.QuadPart) * 1000 / f.QuadPart;
+    PostMsg(m);
+}
+
+// One piece of d is done. Finishes d and then its parents, as far up as nothing else is pending.
+static void Finish(SizeDir* d) {
+    while (d && !InterlockedDecrement(&d->pending)) {
+        SizeBatch* b = d->batch;
+        SizeDir* up = d->up;
+        if (!b->cancel) Remember(*d);       // a cancelled scan has holes
+        if (up) {
+            InterlockedAdd64(&up->bytes, d->bytes);
+            if (d->partial) up->partial = 1;
+        } else {
+            Report(d, true, !InterlockedDecrement(&b->left));
+            Unref(b);
+        }
+        free(d);
+        d = up;
+    }
+}
+
+static DWORD WINAPI SizeThread(void*) {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    Arr<SizeDir*> found;
+    for (;;) {
+        AcquireSRWLockExclusive(&s_dirs_lock);
+        while (!s_dirs.n) SleepConditionVariableSRW(&s_dirs_more, &s_dirs_lock, INFINITE, 0);
+        SizeDir* d = s_dirs[--s_dirs.n];
+        ReleaseSRWLockExclusive(&s_dirs_lock);
+
+        found.Clear();
+        if (!d->batch->cancel) {
+            wchar_t* pattern = Join(d->path, L"*", 1);
+            WIN32_FIND_DATAW f;
+            HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &f, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+            free(pattern);
+            LONG64 sum = 0;
+            if (h == INVALID_HANDLE_VALUE) d->partial = 1;
+            else {
+                do {
+                    const wchar_t* s = f.cFileName;
+                    if (!(f.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) { sum += (LONG64)((u64)f.nFileSizeHigh << 32 | f.nFileSizeLow); continue; }
+                    u64 time = (u64)f.ftLastWriteTime.dwHighDateTime << 32 | f.ftLastWriteTime.dwLowDateTime;
+                    if (s[0] == '.' && !s[1]) d->own = time;
+                    if (IsLink(f) || (s[0] == '.' && (!s[1] || (s[1] == '.' && !s[2])))) continue;
+                    found.Push(NewDir(d->batch, d, d->path, d->hash, s, time));
+                } while (FindNextFileW(h, &f));
+                FindClose(h);
+            }
+            InterlockedAdd64(&d->bytes, sum);
+            SizeDir* top = d->top;
+            InterlockedAdd64(&top->live, sum);
+            // Big folders show a running total a few times a second.
+            LONG tick = (LONG)GetTickCount(), was = top->shown;
+            if (tick - was > 250 && InterlockedCompareExchange(&top->shown, tick, was) == was) Report(top, false, false);
+        }
+        free(d->path);
+        if (found.n) { InterlockedAdd(&d->pending, found.n); PushDirs(found); }
+        Finish(d);
+    }
+}
+
+SizeBatch* StartSizes(const Listing& l, const Arr<int>& items, u32 id) {
+    static bool started;
+    if (!started) {
+        started = true;
+        SYSTEM_INFO si;
+        GetSystemInfo(&si);
+        for (int i = 0; i < Clamp((int)si.dwNumberOfProcessors, 2, 8); i++)
+            if (HANDLE t = CreateThread(nullptr, 0, SizeThread, nullptr, 0, nullptr)) CloseHandle(t);
+    }
+    SizeBatch* b = (SizeBatch*)calloc(1, sizeof(SizeBatch));
+    if (!b) abort();
+    b->refs = items.n + 1;
+    b->left = items.n;
+    b->tab = l.tab;
+    b->gen = l.gen;
+    b->id = id;
+    QueryPerformanceCounter(&b->start);
+    bool unc = l.path[0] == '\\' && l.path[1] == '\\';
+    wchar_t* root = Join(unc ? L"" : L"\\\\?", l.path, wcslen(l.path));
+    u64 hash = HashRoot(l);
+    Arr<SizeDir*> dirs;
+    for (int i = items.n - 1; i >= 0; i--) {        // the stack pops from the end, so the first folder goes last
+        const Entry& e = l.items[items[i]];
+        SizeDir* d = NewDir(b, nullptr, root, hash, l.Name(e), e.time);
+        d->index = items[i];
+        dirs.Push(d);
+    }
+    free(root);
+    PushDirs(dirs);
+    dirs.Free();
+    return b;
+}

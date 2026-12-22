@@ -1,0 +1,125 @@
+# flint
+
+A small, fast, immediate-mode UI library for native Windows apps, in C++20.
+Direct3D 11 draws everything in one instanced draw call, DirectWrite rasterises glyphs into an atlas,
+and nothing is drawn while nothing changes. No dependencies beyond Windows itself.
+
+## Build
+
+```powershell
+cmake -S . -B build
+cmake --build build --config Release
+.\build\Release\flint_demo.exe
+```
+
+Needs Visual Studio 2022 and a Windows 10/11 SDK. Mica needs Windows 11 22H2 or later; elsewhere the window is opaque.
+
+## A minimal app
+
+```cpp
+#include "flint.h"
+using namespace fl;
+
+int __stdcall wWinMain(struct HINSTANCE__*, struct HINSTANCE__*, wchar_t*, int) {
+    AppDesc app;
+    app.title = L"Hello";
+    app.frame = [](Ui& ui) {
+        Rect r = ui.window;
+        ui.Fill(r, ui.theme.window);
+        Rect bar = r.CutTop(40);            // layout: cut pieces off a rectangle
+        ui.CaptionArea(bar);
+        ui.CaptionButtons(bar);
+        if (ui.Button(r.Center(120, 34), L"Close", ButtonKind::Primary)) ui.Quit();
+    };
+    return Run(app);
+}
+```
+
+Release builds start at `src/entry.cpp` instead of the C runtime's startup code, so `main` and functions registered
+with `atexit` are not run. Global constructors are.
+
+## The demo: a two-pane file manager
+
+```
+flint_demo.exe [folder] [folder] [--theme 0-4] [--plain] [--million] [--gallery] [--bench results.txt]
+```
+
+`--plain` neither reads nor writes the settings in `%LOCALAPPDATA%\flint\demo.txt`. `--bench` scrolls the
+million-row table and records CPU time per frame.
+
+Everything is on the keyboard. F1 lists and searches every command. Operations act on the marked items, or on the item
+under the cursor if nothing is marked.
+
+| Keys | |
+|---|---|
+| type | Filter the folder. Ctrl+F, or the Subfolders button, extends it to everything below |
+| Ctrl+Shift+F | Search subfolders |
+| Left, Right | Up, and into a folder. Going up remembers the way back down, over any number of levels |
+| Tab, Ctrl+U, Ctrl+E | Switch pane, swap panes, show this folder in the other pane |
+| F2, F3, F4 | Rename, inspector, edit |
+| F5, F6, F7, F8 | Copy or move to the other pane, new folder, delete to the Recycle Bin |
+| Space, Ctrl+A, Num +, Num * | Mark, mark all, mark by pattern, invert |
+| Ctrl+M | Mark what is new or changed compared with the other pane |
+| Ctrl+Shift+S | Add up folder sizes: the marked folders, or all of them |
+| Ctrl+P, Ctrl+L, Alt+F1, Alt+F2 | Go to a folder, edit the path, choose a folder for the first or second pane |
+| Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab | New, close, reopen, next tab |
+| Ctrl+Shift+Right, Ctrl+Shift+Down, Ctrl+Shift+W | Split right, split down, close pane |
+| Ctrl+G, Alt+G | Flatten subfolders, thumbnails |
+| Ctrl+H, Ctrl+I | Show hidden files, show files ignored by git |
+| Ctrl+Up, Ctrl+Down, Ctrl +, Ctrl - | Item size, interface size |
+
+Filtering and searching understand the same things. All of them have to hold, in any order:
+
+| Type | To find |
+|---|---|
+| `report 2026` | Names with both words. In a search, a parent folder's name may supply some of them, but not all |
+| `"two words"`, `jpg\|png` | An exact phrase, either of two words |
+| `=readme.md`, `="my file.txt"`, `=src\main.cpp` | Exactly that name, extension included, in any case. With a path, the folder has to match too |
+| `*.txt`, `img?.jpg`, `src\main` | Wildcards for the whole name, part of a path |
+| `bin\` | Folders with exactly that name |
+| `src\*\bin`, `src\**\bin` | With a slash, wildcards go folder by folder, starting anywhere: `*` is one folder, `**` any number, also none |
+| `!old`, `!:image` | Anything but |
+| `>10mb`, `<1.5k` | Files by size. A bare number means MB |
+| `:image` `:video` `:audio` `:document` `:code` `:archive` `:program` `:folder` `:file` | By kind; two letters are enough |
+| `:today` `:week` `:month` `:year` | Changed since midnight, or in the last 7, 31 or 365 days |
+
+Sorted by name, the best fits come first: the whole name, then its start, the start of a word, and the rest. If nothing
+in a folder fits, names with the same letters in order are shown (`rdm` for readme). A search reads the disk as it goes,
+without an index, shows matches as they are found, and stops after about 20,000. It looks at names, not inside files, and
+skips hidden folders unless Ctrl+H is on.
+
+Files that git ignores are left out of lists, flattened folders and searches, and the footer says how many. Ctrl+I shows
+them, dimmed. The rules are git's own: `.gitignore` at every level, `.git/info/exclude` and your global excludes file,
+and tracked files always show. `.git` itself counts as ignored. A folder that is ignored as a whole shows everything once you open it. A list notices
+changes in its own folder; after editing a `.gitignore` further up, reload with Ctrl+R. Folder sizes and file operations on a
+folder include what is ignored.
+
+Folder sizes are only calculated when asked for. One request covers the whole tree, so subfolders show their sizes as
+soon as they are opened. Sizes are a snapshot: a folder's size disappears when its own contents change, but a change
+deeper down goes unnoticed until you ask again. `>` means some of it could not be read. Links are not followed, and
+hard links count every time, so `C:\Windows` adds up to more than it occupies.
+
+## Layout
+
+| File | What it does |
+|---|---|
+| `include/flint.h` | The whole public API |
+| `src/gfx.cpp`, `src/ui.hlsl` | Renderer |
+| `src/text.cpp` | Fonts, fallback, glyph atlas |
+| `src/images.cpp` | Image cache in one texture |
+| `src/ui.cpp` | Ids, input, focus, animation, themes |
+| `src/widgets.cpp`, `src/tabs.cpp` | Widgets, tab strip |
+| `src/popup.cpp` | Menus, palette, dialogs, toasts, fuzzy matching |
+| `src/app.cpp`, `src/entry.cpp` | Window, message loop, frame scheduling; startup |
+| `demo/files.cpp` | Listing, sorting, folder sizes, previews |
+| `demo/search.cpp` | Query language, searching subfolders |
+| `demo/ignore.cpp` | Git's ignore rules |
+| `demo/shell.cpp` | Icons, thumbnails, file operations, clipboard |
+| `demo/main.cpp` | Panes, tabs, commands |
+
+## Not done yet
+
+- UI Automation (screen readers cannot see the controls)
+- Complex text shaping (Arabic, Indic scripts, ligatures) and colour emoji
+- Multi-line text editing, multiple windows, drag and drop with other apps
+- Batch rename, searching inside files

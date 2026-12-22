@@ -1,0 +1,131 @@
+// The demo's backend. Everything that touches a disk or the shell runs off the UI thread and posts a Msg back.
+#pragma once
+#include "flint.h"
+
+constexpr int kMaxPath = 1024;
+
+enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search };
+struct Msg { MsgKind kind; };
+
+struct Entry {
+    fl::u32 name;       // offset into Listing::names
+    fl::u16 tail;       // where the name proper starts, after any relative path
+    fl::u16 len, ext;   // ext: offset of the extension within the name, or len
+    bool dir, hidden, marked;
+    bool special;       // the folder has its own icon (desktop.ini)
+    bool ignored;       // by git
+    bool link;          // a junction or symbolic link to a folder
+    bool cloud;         // reading it would download it
+    enum : fl::u8 { NoSize, Sizing, Sized, Partial } sized;     // folders only; Partial = some of it was not readable
+    fl::u8 rank;        // how well it fits the filter; lower is better
+    fl::u64 size, time;
+};
+
+struct Listing : Msg {
+    fl::u32 tab, gen;
+    wchar_t path[kMaxPath];
+    fl::Arr<Entry> items;
+    fl::Arr<wchar_t> names;
+    unsigned long error;
+    float ms;
+    bool flat, truncated;
+    bool skip_ignored;  // do not read ignored folders when flattening
+    int ignored;        // left out of the last view because git ignores them
+    bool search;        // the results of a search; then flat is set as well
+    bool skipped;       // that search left out what git ignores
+    void* watch;        // change notification handle, owned by the receiver
+    fl::Str Name(const Entry& e) const { return {names.data + e.name, e.len}; }
+    fl::Str Ext(const Entry& e) const { return Name(e).substr(e.ext); }
+};
+struct ChangedMsg : Msg { fl::u32 tab; };
+struct ImageMsg : Msg { fl::u64 key; int w, h; fl::u32* px; bool dropped; };
+struct PreviewMsg : Msg {
+    fl::u32 gen;
+    bool binary, cut;
+    fl::Arr<wchar_t> text;
+    fl::Arr<int> lines;     // start of each line, plus one past the end
+};
+struct SizeMsg : Msg { fl::u32 tab, gen, id; int index; fl::u64 size; bool partial, done, last; float ms; };
+struct SearchMsg : Msg {
+    fl::u32 tab, gen;
+    fl::Arr<Entry> items;       // new matches; names hold paths relative to where the search began
+    fl::Arr<wchar_t> names;
+    fl::u64 scanned;
+    bool done, truncated;
+    bool skipped;               // something was left out because git ignores it
+    float ms;
+};
+enum class Op : fl::u8 { Copy, Move, Delete, Rename };
+struct DoneMsg : Msg { Op op; int count; long hr; bool aborted; };
+
+enum SortColumn { SortName, SortDate, SortType, SortSize };
+
+void PostMsg(Msg* m);                                               // frees the message if the window is gone
+void FreeMsg(Msg* m);
+
+void LoadListing(fl::u32 tab, fl::u32 gen, const wchar_t* path, bool flat = false, bool skip_ignored = false);
+int NaturalCompare(fl::Str a, fl::Str b);                           // case-insensitive, "file2" < "file10"
+struct _WIN32_FIND_DATAW;
+Entry MakeEntry(const _WIN32_FIND_DATAW& d, int prefix, int len);   // without Entry::name
+
+// What the filter and the search understand. All of it has to hold, in any order:
+//   word  "two words"  jpg|png  *.txt  src\main    in the name; other words may be in a folder's name instead
+//   !word                                          not in the name
+//   >10mb  <1kb                                    size
+//   :image :video :audio :document :code :archive :program :folder :file    kind
+//   :today :week :month :year                      modified since
+struct Query {
+    struct Term { fl::u16 at, len; fl::u8 group; bool exclude, wild, path, exact, dir; };     // terms in one group are alternatives
+    wchar_t text[160];
+    Term terms[24];
+    int n;
+    fl::u32 words;                  // one bit per group
+    fl::u32 kinds, not_kinds;
+    fl::u64 min_size, max_size, since;
+    fl::Str Text(const Term& t) const { return {text + t.at, t.len}; }
+    bool Empty() const { return !n && !kinds && !not_kinds && !min_size && max_size == ~0ull && !since; }
+};
+Query ParseQuery(fl::Str s);
+fl::u32 MatchFolder(const Query& q, fl::Str folder);                // the words found in it
+int MatchItem(const Query& q, const Entry& e, fl::Str full, size_t name_at, fl::u32 folder, bool fuzzy = false);    // rank, or -1
+fl::u64 MatchMarks(const Query& q, fl::Str name);                   // characters to highlight
+bool Narrows(const Query& q, const Query& base);
+bool Wild(fl::Str pattern, fl::Str s);
+bool WildPath(fl::Str pattern, fl::Str path);
+
+// Git's ignore rules. Paths are absolute and folders end in a backslash. A set owns all the rules made from it and may
+// be used from several threads.
+struct IgnoreSet;
+struct Rules;                                   // null: nothing is ignored
+enum class Ignore : fl::u8 { No, Yes, Tracked };        // Tracked: a pattern fits, but git tracks it or something in it
+IgnoreSet* NewIgnores();
+void FreeIgnores(IgnoreSet* s);
+const Rules* RulesAbove(IgnoreSet* s, fl::Str dir);     // in force where dir is, before looking into dir
+const Rules* EnterFolder(IgnoreSet* s, const Rules* up, fl::Str dir, bool has_git, bool has_gitignore);
+const Rules* EnterIgnored(IgnoreSet* s, const Rules* up);       // for a folder that came back as Tracked
+Ignore Ignored(const Rules* r, fl::Str path, size_t name_at, bool dir);
+
+// Searches everything below path, posting SearchMsgs until one says done.
+struct SearchJob;
+SearchJob* StartSearch(fl::u32 tab, fl::u32 gen, const wchar_t* path, const Query& q, bool hidden, bool ignored);
+void EndSearch(SearchJob* s);
+
+void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn col, bool asc, fl::Arr<int>& view);
+
+// Adds up whole folder trees on several threads. Items are indices of folders in l. Posts a SizeMsg carrying id for
+// each of them, and remembers the total of every folder below them, which FillSizes then puts into any listing.
+struct SizeBatch;
+SizeBatch* StartSizes(const Listing& l, const fl::Arr<int>& items, fl::u32 id);
+void EndSizes(SizeBatch* b);                    // cancels it if it is still running
+void FillSizes(Listing& l, bool running);       // running: folders without a total yet are still being added up
+
+void RequestImage(fl::u64 key, const wchar_t* path, int px, bool thumbnail);
+void LoadPreview(fl::u32 gen, const wchar_t* path);
+// paths: null-separated, ending with an empty string. The callee frees it.
+void StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg);
+void ClipboardPutFiles(HWND__* owner, const fl::Arr<wchar_t>& paths, bool cut);
+bool ClipboardGetFiles(HWND__* owner, fl::Arr<wchar_t>& paths, int& count, bool& cut);
+
+fl::Str FormatSize(fl::u64 bytes, wchar_t (&buf)[32]);
+fl::Str FormatTime(fl::u64 filetime, wchar_t (&buf)[32]);
+fl::Str FormatCount(fl::u64 n, wchar_t (&buf)[32]);
