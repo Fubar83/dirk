@@ -55,6 +55,7 @@ struct Place { wchar_t name[64]; wchar_t path[MAX_PATH]; wchar_t icon; float use
 static Node* g_root;
 static Arr<Pane*> g_panes;          // in layout order
 static Pane *g_focus, *g_prev;      // the active pane and the one before it
+static Pane* g_target;              // chosen as the target of copying and moving, or null
 static u32 g_next_id = 1;
 static Arr<Place> g_places;
 static Arr<wchar_t*> g_bookmarks, g_recent, g_closed;
@@ -69,6 +70,10 @@ static PaletteState g_pal;
 static Op g_op;
 static Arr<wchar_t> g_op_paths;
 static int g_op_count;
+static int g_ops_running;
+static Arr<UndoSet*> g_undo, g_redo;    // newest last
+static void PushUndo(Arr<UndoSet*>& to, UndoSet* s);
+static void ClearUndo(Arr<UndoSet*>& a);
 static wchar_t g_op_title[160], g_op_detail[kMaxPath + 32];
 
 static struct { Pane* from; int index; bool drop; } g_tabdrag;
@@ -91,7 +96,7 @@ template <int N, class... A> static Str Fmt(wchar_t (&buf)[N], const wchar_t* f,
 
 // ------------------------------------------------------------------ commands
 enum Cmd : u8 {
-    cNone, cPalette, cRename, cView, cEdit, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cQuit,
+    cNone, cPalette, cUndo, cRedo, cTarget, cRename, cView, cEdit, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cQuit,
     cOtherPane, cSplitRight, cSplitDown, cClosePane, cSwap, cMirror, cOpenOther, cCompare,
     cNewTab, cCloseTab, cReopen, cNextTab, cPrevTab,
     cGoTo, cGoLeft, cGoRight, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
@@ -112,9 +117,12 @@ static const CmdInfo kCmds[] = {
     {cMoveTo, icon::Forward, L"Move to other pane", L"F6", VK_F6, 0, FilesOnly},
     {cNewFolder, icon::NewFolder, L"New folder", L"F7", VK_F7, 0, FilesOnly},
     {cDelete, icon::Delete, L"Delete to Recycle Bin", L"F8|Del", VK_F8, 0, FilesOnly},
+    {cUndo, icon::Undo, L"Undo", L"Ctrl+Z", 'Z', ModCtrl, NotTyping},
+    {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y", 'Y', ModCtrl, NotTyping},
     {cContext, icon::More, L"Item menu", L"F9", VK_F9, 0, FilesOnly, VK_APPS},
     {cQuit, icon::Close, L"Quit", L"F10", VK_F10, 0, Always},
     {cOtherPane, icon::SplitRight, L"Switch pane", L"Tab", VK_TAB, 0, Always},
+    {cTarget, icon::Forward, L"Choose the target pane", L"Shift+Tab", VK_TAB, ModShift, Always},
     {cSplitRight, icon::SplitRight, L"Split right", L"Ctrl+Shift+Right", VK_RIGHT, ModCtrl | ModShift, NotTyping},
     {cSplitDown, icon::SplitDown, L"Split down", L"Ctrl+Shift+Down", VK_DOWN, ModCtrl | ModShift, NotTyping},
     {cClosePane, icon::Close, L"Close pane", L"Ctrl+Shift+W", 'W', ModCtrl | ModShift, Always},
@@ -183,7 +191,9 @@ static Tab& Cur(Pane* p = nullptr) { if (!p) p = g_focus; return *p->tabs[p->act
 static bool IsFiles(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files; }
 static Entry* At(Tab& t, int row) { return t.list && row >= 0 && row < t.view.n ? &t.list->items[t.view[row]] : nullptr; }
 
+// Where copying and moving go: the chosen pane, or else the one used last.
 static Pane* Other() {
+    if (g_target && g_target != g_focus) return g_target;
     if (g_prev && g_prev != g_focus) for (Pane* p : g_panes) if (p == g_prev) return p;
     for (Pane* p : g_panes) if (p != g_focus) return p;
     return nullptr;
@@ -485,6 +495,7 @@ static void PrunePanes(Ui& ui) {
         g_panes.Clear();
         CollectPanes(g_root);
         if (g_prev == p) g_prev = nullptr;
+        if (g_target == p || g_panes.n < 3) g_target = nullptr;
         if (g_focus == p) {
             g_focus = g_panes[0];
             for (Pane* q : g_panes) if (q == g_prev) g_focus = q;
@@ -660,13 +671,28 @@ static void OnPost(Ui& ui, void* msg) {
     case MsgKind::Search: OnSearch(ui, (SearchMsg*)m); break;
     case MsgKind::Done: {
         DoneMsg* d = (DoneMsg*)m;
-        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed"};
-        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename"};
-        wchar_t b[160];
+        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed", L"Created"};
+        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create"};
+        static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating"};
+        wchar_t b[200];
+        g_ops_running--;
+        int steps = d->back->steps.n, replaced = d->rest ? d->rest->replaced : 0;
+        if (d->turn == Turn::First && steps) ClearUndo(g_redo);
+        PushUndo(d->turn == Turn::Undo ? g_redo : g_undo, d->back);
+        d->back = nullptr;
+        if (d->rest) PushUndo(d->turn == Turn::Undo ? g_undo : g_redo, d->rest);    // what is left can be tried again
+        d->rest = nullptr;
         const wchar_t* noun = d->count == 1 ? L"item" : L"items";
-        if (FAILED(d->hr) && !d->aborted) ui.Toast(Fmt(b, L"Could not %s %d %s (error 0x%08X)", fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
+        if (d->turn != Turn::First && d->op == Op::NewFolder && d->hr == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY)) ui.Toast(L"The new folder is no longer empty, so it stays", icon::Info);
+        else if (FAILED(d->hr) && !d->aborted) ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s (error 0x%08X)" : L"Could not %s %d %s (error 0x%08X)", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
         else if (d->aborted) ui.Toast(L"Stopped before finishing", icon::Info);
-        else ui.Toast(Fmt(b, L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
+        else if (d->turn != Turn::First) {
+            const wchar_t* verb = d->turn == Turn::Undo ? L"Undid" : L"Redid";
+            if (!steps) ui.Toast(Fmt(b, L"Those files are no longer where they were, so there was nothing to %s", d->turn == Turn::Undo ? L"undo" : L"redo"), icon::Info);
+            else if (d->missing) ui.Toast(Fmt(b, L"%s %s %d %s, except %d that could not be found", verb, doing[(int)d->op], d->count, noun, d->missing), icon::Undo);
+            else if (replaced) ui.Toast(Fmt(b, L"%s %s %d %s. Files that were replaced can't be brought back", verb, doing[(int)d->op], d->count, noun), icon::Undo);
+            else ui.Toast(Fmt(b, L"%s %s %d %s", verb, doing[(int)d->op], d->count, noun), icon::Undo);
+        } else ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it" : L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files) t->changed_at = ui.time - 1;
         break;
     }
@@ -872,14 +898,32 @@ static void AskOp(Ui& ui, Tab& t, Op op) {
     }
     Pane* o = Other();
     Describe(op == Op::Copy ? L"Copy" : L"Move", g_op_count, g_op_paths.data);
-    wcscpy_s(g_op_detail, IsFiles(o) ? L"To the other pane:" : L"To this folder:");
+    wcscpy_s(g_op_detail, IsFiles(o) ? g_panes.n > 2 ? L"To the target pane:" : L"To the other pane:" : L"To this folder:");
     g_edit.Set(IsFiles(o) ? Cur(o).path : t.path);
     ui.OpenDialog(kConfirm, &g_edit);
 }
 
 static void GiveOp(Ui& ui, Op op, const wchar_t* arg) {     // hands g_op_paths to the worker
+    g_ops_running++;
     StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg);
     g_op_paths = {};
+}
+
+static void PushUndo(Arr<UndoSet*>& to, UndoSet* s) {
+    if (!s->steps.n) { FreeUndo(s); return; }
+    to.Push(s);
+    if (to.n > 50) { FreeUndo(to[0]); to.Remove(0); }
+}
+static void ClearUndo(Arr<UndoSet*>& a) { for (UndoSet* s : a) FreeUndo(s); a.Clear(); }
+
+static void Undo(Ui& ui, bool redo) {
+    Arr<UndoSet*>& from = redo ? g_redo : g_undo;
+    if (g_ops_running) { ui.Toast(L"Wait until the current file operation is done", icon::Info); return; }
+    if (!from.n) { ui.Toast(redo ? L"Nothing to redo" : L"Nothing to undo", icon::Info); return; }
+    UndoSet* s = from[from.n - 1];
+    from.Remove(from.n - 1);
+    g_ops_running++;
+    StartUndo(ui.hwnd, s, redo ? Turn::Redo : Turn::Undo);
 }
 
 static bool ValidName(Str s) {
@@ -961,6 +1005,15 @@ static void Exec(Ui& ui, Cmd c) {
         Vec2 at{g_focus->rect.x0 + 60, g_focus->rect.y0 + 110};
         if (t.zoom < 3 && t.cursor >= 0) at.y = g_focus->rect.y0 + 87 + (float)((t.cursor + 1) * (double)RowH(t) - t.scroll.pos);
         ui.OpenMenu(kContext, at);
+        break;
+    }
+    case cUndo: case cRedo: Undo(ui, c == cRedo); break;
+    case cTarget: {
+        if (g_panes.n < 3) { ui.Toast(L"With three or more panes, this chooses where F5 and F6 send files", icon::Info); break; }
+        int at = 0;
+        for (int i = 0; i < g_panes.n; i++) if (g_panes[i] == other) at = i;
+        do at = (at + 1) % g_panes.n; while (g_panes[at] == g_focus);
+        g_target = g_panes[at];
         break;
     }
     case cQuit: ui.Quit(); break;
@@ -1083,7 +1136,7 @@ static void Exec(Ui& ui, Cmd c) {
     case cPaste: {
         bool cut;
         g_op_paths.Clear();
-        if (ClipboardGetFiles(ui.hwnd, g_op_paths, g_op_count, cut)) GiveOp(ui, cut ? Op::Move : Op::Copy, t.path);
+        if (ClipboardGetFiles(ui.hwnd, g_op_paths, g_op_count, cut)) { GiveOp(ui, cut ? Op::Move : Op::Copy, t.path); if (cut) ClipboardClear(ui.hwnd); }
         else ui.Toast(L"The clipboard has no files", icon::Info);
         break;
     }
@@ -1851,7 +1904,12 @@ static void Popups(Ui& ui) {
         wchar_t p[kMaxPath];
         JoinPath(t.path, g_edit.View(), p);
         if (!ValidName(g_edit.View())) ui.Toast(L"A name can't be empty or contain \\ / : * ? \" < > |", icon::Info);
-        else if (CreateDirectoryW(p, nullptr)) { wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE); Load(ui, t); }
+        else if (CreateDirectoryW(p, nullptr)) {
+            UndoSet* u = NewUndo(Op::NewFolder, 1);
+            AddStep(u, UndoStep::RemoveFolder, p, nullptr);
+            PushUndo(g_undo, u);
+            ClearUndo(g_redo);
+            wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE); Load(ui, t); }
         else ui.Toast(GetLastError() == ERROR_ALREADY_EXISTS ? L"Something with that name already exists" : L"Windows wouldn't create a folder here", icon::Info);
     }
     if (ui.Dialog(kSelectMask, L"Mark by pattern", L"Use * and ? as wildcards. Adds to the current marks.", L"Mark", &g_edit) == 1) {
@@ -1973,8 +2031,19 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
         Tab& t = Cur(p);
         ui.PushId(t.id);
         ui.PushClip(r);
-        Rect nav = r.CutTop(30);
+        Rect nav = r.CutTop(30), line = nav;
+        if (g_panes.n > 2 && p == Other()) {        // with two panes there is nothing to choose
+            Rect c = nav.CutRight(nav.W() > 260 ? 62.0f : 24.0f);
+            c = c.Center(c.W() - 8, 18);
+            Id id = ui.MakeId(L"target");
+            Signal s = ui.Interact(id, c);
+            ui.Box(c, s.hot ? th.hover : th.selection, th.accent, 3);
+            if (c.W() > 30) ui.Text(c, L"Target", {Font::Text, 11}, th.text, Align::Center);
+            else ui.Icon(c, icon::Forward, 10, th.text);
+            ui.Tooltip(s, id, L"F5 and F6 send files here. Shift+Tab chooses another pane");
+        }
         NavBar(ui, nav, t);
+        nav = line;
         ui.Fill({nav.x0, nav.y1 - 1, nav.x1, nav.y1}, th.border);
         Rect foot = r.CutBottom(25);
         if (t.kind == Kind::Files) {
@@ -2231,7 +2300,10 @@ static void Frame(Ui& ui) {
 }
 
 // ------------------------------------------------------------------ settings
+static wchar_t g_settings[MAX_PATH];     // another file to use, for testing
+static bool g_settings_on;
 static bool SettingsPath(wchar_t (&out)[MAX_PATH]) {
+    if (g_settings[0]) { wcscpy_s(out, g_settings); return true; }
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, MAX_PATH);
     if (!n || n > MAX_PATH - 32) return false;
     wcscat_s(out, L"\\flint");
@@ -2240,6 +2312,92 @@ static bool SettingsPath(wchar_t (&out)[MAX_PATH]) {
     return true;
 }
 static int g_theme, g_scale = 100;
+
+// The layout, written from the top down: "s" splits, "p" starts a pane, and "a" is a tab in it.
+static Arr<wchar_t> g_session;      // as text; what will be restored, or was saved last
+static bool g_keep_session;         // started for particular folders: leave the saved layout alone
+
+template <class... A> static void Put(Arr<wchar_t>& out, const wchar_t* f, A... args) {
+    wchar_t b[kMaxPath + 64];
+    Str s = Fmt(b, f, args...);
+    memcpy(out.Grow((int)s.size()), s.data(), s.size() * sizeof(wchar_t));
+}
+static void PutNode(Arr<wchar_t>& out, Node* n) {
+    if (!n->pane) {
+        Put(out, L"s %d %d\n", (int)n->down, (int)(n->ratio * 1000));
+        PutNode(out, n->a);
+        PutNode(out, n->b);
+        return;
+    }
+    Pane* p = n->pane;
+    int active = 0, count = 0;
+    for (int i = 0; i < p->tabs.n; i++) if (p->tabs[i]->kind == Kind::Files) { if (i <= p->active) active = count; count++; }
+    Put(out, L"p %d %d\n", active, (int)(p == g_focus) | (p == g_prev) << 1 | (p == g_target) << 2);
+    for (Tab* t : p->tabs) if (t->kind == Kind::Files) Put(out, L"a %d %d %d %s\n", t->zoom, (int)t->sort, (int)t->asc, t->path);
+}
+
+static wchar_t* NextLine(wchar_t*& at) {
+    if (!*at) return nullptr;
+    wchar_t* line = at;
+    while (*at && *at != '\n') at++;
+    if (*at) *at++ = 0;
+    return line;
+}
+static void MakeNode(Ui& ui, Node* n, wchar_t*& at, int depth) {
+    wchar_t* line = NextLine(at);
+    if (line && line[0] == 's' && depth < 12) {
+        wchar_t* end;
+        bool down = wcstol(line + 1, &end, 10);
+        float ratio = Clamp((float)wcstol(end, &end, 10) / 1000, 0.05f, 0.95f);
+        SplitPane(n->pane, down);
+        n->ratio = ratio;
+        MakeNode(ui, n->a, at, depth + 1);
+        MakeNode(ui, n->b, at, depth + 1);
+        return;
+    }
+    Pane* p = n->pane;
+    int active = 0;
+    if (line && line[0] == 'p') {
+        wchar_t* end;
+        active = wcstol(line + 1, &end, 10);
+        int flags = wcstol(end, &end, 10);
+        if (flags & 1) g_focus = p;
+        if (flags & 2) g_prev = p;
+        if (flags & 4) g_target = p;
+        while (*at == 'a') {
+            line = NextLine(at);
+            int zoom = wcstol(line + 1, &end, 10), sort = wcstol(end, &end, 10), asc = wcstol(end, &end, 10);
+            if (*end != ' ' || !end[1] || wcslen(end + 1) >= kMaxPath) continue;
+            Tab& t = NewTab(ui, p, Kind::Files, end + 1);
+            t.zoom = Clamp(zoom, 0, kMaxZoom);
+            t.sort = (SortColumn)Clamp(sort, 0, (int)SortSize);
+            t.asc = asc;
+        }
+    }
+    if (!p->tabs.n) NewTab(ui, p, Kind::Files, g_places[0].path);
+    p->active = Clamp(active, 0, p->tabs.n - 1);
+}
+
+static void SaveSettings();
+// Saved shortly after a change as well as at the end, so it survives a restart of Windows.
+static void WatchSession(Ui& ui) {
+    static double next;
+    static bool first = true;
+    if (g_keep_session || !g_settings_on) return;
+    if (ui.time < next) { ui.WakeIn(next - ui.time + 0.01); return; }
+    Arr<wchar_t> now;
+    PutNode(now, g_root);
+    now.Push(0);
+    bool same = now.n == g_session.n && !memcmp(now.data, g_session.data, now.n * sizeof(wchar_t));
+    Arr<wchar_t> old = g_session;
+    g_session = now;
+    old.Free();
+    if (same) return;
+    next = ui.time + 2;
+    if (!first) SaveSettings();
+    first = false;
+}
+
 static void LoadSettings() {
     wchar_t p[MAX_PATH], line[kMaxPath + 8];
     FILE* f = nullptr;
@@ -2255,17 +2413,24 @@ static void LoadSettings() {
         case 'w': g_side_w = (float)Clamp(v, 150, 340); break;
         case 'f': g_side = v & 1; g_fbar = v & 2; g_hidden = v & 4; g_info = v & 8; g_ignored = v & 16; break;
         case 'b': g_bookmarks.Push(_wcsdup(line + 2)); break;
+        case 's': case 'p': case 'a': Put(g_session, L"%s\n", line); break;
         }
     }
     fclose(f);
+    if (g_session.n) g_session.Push(0);
 }
 static void SaveSettings() {
-    wchar_t p[MAX_PATH];
+    wchar_t p[MAX_PATH], fresh[MAX_PATH + 8];
     FILE* f = nullptr;
-    if (!SettingsPath(p) || _wfopen_s(&f, p, L"w, ccs=UTF-8") || !f) return;
+    if (!SettingsPath(p)) return;
+    // Written next to the old file and then swapped in, so a crash cannot leave half of it.
+    swprintf_s(fresh, L"%s.new", p);
+    if (_wfopen_s(&f, fresh, L"w, ccs=UTF-8") || !f) return;
     fwprintf(f, L"t %d\nz %d\nw %d\nf %d\n", g_theme, g_scale, (int)g_side_w, (int)g_side | g_fbar << 1 | g_hidden << 2 | g_info << 3 | g_ignored << 4);
     for (wchar_t* b : g_bookmarks) fwprintf(f, L"b %s\n", b);
-    fclose(f);
+    if (g_session.n) fputws(g_session.data, f);
+    bool bad = ferror(f);
+    if (!fclose(f) && !bad) MoveFileExW(fresh, p, MOVEFILE_REPLACE_EXISTING);
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
@@ -2282,10 +2447,13 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         else if (!wcscmp(argv[i], L"--million")) kind = Kind::Million;
         else if (!wcscmp(argv[i], L"--gallery")) kind = Kind::Gallery;
         else if (!wcscmp(argv[i], L"--plain")) plain = true;            // ignore saved settings and leave them alone
+        else if (!wcscmp(argv[i], L"--settings") && more) wcsncpy_s(g_settings, argv[++i], _TRUNCATE);
         else if (!wcscmp(argv[i], L"--theme") && more) theme = Clamp(_wtoi(argv[++i]), 0, (int)ThemeMode::Count - 1);
         else if (argv[i][0] != '-' && paths < 2) start[paths++] = argv[i];
     }
     if (!plain) LoadSettings();
+    g_settings_on = !plain;
+    g_keep_session = paths || kind != Kind::Files;
     if (theme >= 0) g_theme = theme;
     if (!start[0]) start[0] = g_places[0].path;
     if (!start[1]) start[1] = paths ? start[0] : g_places[Min(2, g_places.n - 1)].path;
@@ -2304,16 +2472,26 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             g_focus = g_root->pane;
             CollectPanes(g_root);
             if (kind != Kind::Files) NewTab(ui, g_focus, kind, nullptr);
+            else if (g_session.n && !g_keep_session) {
+                wchar_t* text = _wcsdup(g_session.data);
+                wchar_t* at = text;
+                MakeNode(ui, g_root, at, 0);
+                free(text);
+                if (g_prev == g_focus) g_prev = nullptr;
+                if (g_panes.n < 3) g_target = nullptr;
+            }
             else {
                 NewTab(ui, g_focus, Kind::Files, start[0]);
                 NewTab(ui, SplitPane(g_focus, false), Kind::Files, start[1]);
             }
         }
         Frame(ui);
+        if (g_focus && g_focus->tabs.n) WatchSession(ui);
         g_theme = (int)ui.GetTheme();
         g_scale = (int)(ui.GetZoom() * 100 + 0.5f);
     };
     int code = Run(app);
+    if (!g_keep_session && g_focus && g_focus->tabs.n) { g_session.Clear(); PutNode(g_session, g_root); g_session.Push(0); }
     if (!plain) SaveSettings();
     return code;
 }

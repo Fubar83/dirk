@@ -55,8 +55,16 @@ struct SearchMsg : Msg {
     bool skipped;               // something was left out because git ignores it
     float ms;
 };
-enum class Op : fl::u8 { Copy, Move, Delete, Rename };
-struct DoneMsg : Msg { Op op; int count; long hr; bool aborted; };
+enum class Op : fl::u8 { Copy, Move, Delete, Rename, NewFolder };
+// How to reverse one finished operation. Reversing it gives another set, which is how redo works.
+struct UndoStep {
+    enum Kind : fl::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
+    wchar_t *from, *to;             // Restore: from is null and id names the item in the Recycle Bin
+    struct _ITEMIDLIST* id;
+};
+struct UndoSet { Op op; int count; int replaced; fl::Arr<UndoStep> steps; };   // replaced: files overwritten for good
+enum class Turn : fl::u8 { First, Undo, Redo };
+struct DoneMsg : Msg { Op op; Turn turn; int count, missing; long hr; bool aborted; UndoSet *back, *rest; };   // rest: not reversed yet
 
 enum SortColumn { SortName, SortDate, SortType, SortSize };
 
@@ -123,6 +131,11 @@ void RequestImage(fl::u64 key, const wchar_t* path, int px, bool thumbnail);
 void LoadPreview(fl::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
 void StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg);
+void StartUndo(HWND__* owner, UndoSet* set, Turn turn);             // takes over set
+UndoSet* NewUndo(Op op, int count);
+void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id = nullptr);     // takes over id
+void FreeUndo(UndoSet* set);
+void ClipboardClear(HWND__* owner);
 void ClipboardPutFiles(HWND__* owner, const fl::Arr<wchar_t>& paths, bool cut);
 bool ClipboardGetFiles(HWND__* owner, fl::Arr<wchar_t>& paths, int& count, bool& cut);
 

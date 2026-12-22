@@ -165,6 +165,7 @@ void FreeMsg(Msg* m) {
     if (m->kind == MsgKind::Search) { ((SearchMsg*)m)->items.Free(); ((SearchMsg*)m)->names.Free(); }
     if (m->kind == MsgKind::Image) free(((ImageMsg*)m)->px);
     if (m->kind == MsgKind::Preview) { ((PreviewMsg*)m)->text.Free(); ((PreviewMsg*)m)->lines.Free(); }
+    if (m->kind == MsgKind::Done) { FreeUndo(((DoneMsg*)m)->back); FreeUndo(((DoneMsg*)m)->rest); }
     free(m);
 }
 
