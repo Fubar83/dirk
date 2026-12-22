@@ -64,7 +64,7 @@ struct UndoStep {
 };
 struct UndoSet { Op op; int count; int replaced; fl::Arr<UndoStep> steps; };   // replaced: files overwritten for good
 enum class Turn : fl::u8 { First, Undo, Redo };
-struct DoneMsg : Msg { Op op; Turn turn; int count, missing; long hr; bool aborted; UndoSet *back, *rest; };   // rest: not reversed yet
+struct DoneMsg : Msg { Op op; Turn turn; int count, missing; long hr; bool aborted; UndoSet *back, *rest; void* token; };   // rest: not reversed yet
 
 enum SortColumn { SortName, SortDate, SortType, SortSize };
 
@@ -130,7 +130,7 @@ void FillSizes(Listing& l, bool running);       // running: folders without a to
 void RequestImage(fl::u64 key, const wchar_t* path, int px, bool thumbnail);
 void LoadPreview(fl::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
-void StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg);
+void StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
 void StartUndo(HWND__* owner, UndoSet* set, Turn turn);             // takes over set
 UndoSet* NewUndo(Op op, int count);
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id = nullptr);     // takes over id
@@ -138,6 +138,16 @@ void FreeUndo(UndoSet* set);
 void ClipboardClear(HWND__* owner);
 void ClipboardPutFiles(HWND__* owner, const fl::Arr<wchar_t>& paths, bool cut);
 bool ClipboardGetFiles(HWND__* owner, fl::Arr<wchar_t>& paths, int& count, bool& cut);
+
+// Windows' own right-click menu, with everything other programs add to it. Paths are the items, all in one folder, or
+// empty for the menu of the folder itself. What to leave out is a list of ids: "{class id}" for an extension, which is
+// then never loaded, or "=verb" for a single entry.
+struct MenuExt { wchar_t id[96], name[80], from[64]; bool windows; };
+using IdList = fl::Arr<wchar_t*>;
+enum class MenuDo : fl::u8 { Nothing, Open, Rename, Delete, Copy, Cut, Paste };      // chosen, but better done by the app
+MenuDo ShowShellMenu(HWND__* owner, const wchar_t* folder, const wchar_t* paths, int x, int y, bool dark, const IdList& skip);
+void WarmShellMenu(const wchar_t* folder, const IdList& skip);      // loads extensions in the background, once
+void ListMenuExts(const wchar_t* folder, const wchar_t* item, fl::Arr<MenuExt>& out);
 
 fl::Str FormatSize(fl::u64 bytes, wchar_t (&buf)[32]);
 fl::Str FormatTime(fl::u64 filetime, wchar_t (&buf)[32]);

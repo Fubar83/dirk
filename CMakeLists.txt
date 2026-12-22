@@ -30,17 +30,17 @@ endforeach()
 add_library(flint STATIC
   include/flint.h src/internal.h
   src/gfx.cpp src/text.cpp src/ui.cpp src/widgets.cpp src/app.cpp
-  src/entry.cpp src/images.cpp src/popup.cpp src/tabs.cpp
+  src/entry.cpp src/drag.cpp src/images.cpp src/popup.cpp src/tabs.cpp
   ${GEN}/ui_vs.h ${GEN}/ui_ps.h)
 target_compile_features(flint PUBLIC cxx_std_20)
 target_include_directories(flint PUBLIC include PRIVATE src ${GEN})
 target_compile_definitions(flint PUBLIC UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN _HAS_EXCEPTIONS=0 _USE_STD_VECTOR_ALGORITHMS=0)
 target_compile_options(flint PUBLIC /W4 /utf-8 /GR- /EHs-c- /fp:fast
   $<$<CONFIG:Release>:/O1 /Ob1 /GL /Gy /Gw /GS- /Zc:inline /Zc:threadSafeInit->)
-target_link_libraries(flint PUBLIC d3d11 dxgi dcomp dwrite dwmapi user32 gdi32 imm32 advapi32)
+target_link_libraries(flint PUBLIC d3d11 dxgi dcomp dwrite dwmapi user32 gdi32 imm32 advapi32 ole32 shell32)
 # Hybrid CRT: static vcruntime, OS-provided ucrtbase.dll. No redistributable needed.
 target_link_options(flint PUBLIC
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /ENTRY:flint_entry /MERGE:.pdata=.rdata /MERGE:_RDATA=.rdata /MERGE:.CRT=.rdata /NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib /DEFAULTLIB:libvcruntime.lib /DEFAULTLIB:libcmt.lib>)
 
 add_executable(flint_demo WIN32 demo/main.cpp demo/files.cpp demo/search.cpp demo/ignore.cpp demo/shell.cpp demo/files.h demo/app.manifest)
-target_link_libraries(flint_demo PRIVATE flint shell32 ole32 psapi)
+target_link_libraries(flint_demo PRIVATE flint shell32 ole32 psapi version)

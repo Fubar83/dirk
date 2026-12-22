@@ -161,7 +161,7 @@ void LoadPreview(u32 gen, const wchar_t* path) {
 }
 
 // ----------------------------------------------------------- file operations
-struct OpJob { HWND owner; Op op; Arr<wchar_t> paths; int count; wchar_t arg[kMaxPath]; UndoSet* undo; Turn turn; };
+struct OpJob { HWND owner; Op op; Arr<wchar_t> paths; int count; wchar_t arg[kMaxPath]; UndoSet* undo; Turn turn; void* token; };
 
 UndoSet* NewUndo(Op op, int count) {
     UndoSet* s = (UndoSet*)calloc(1, sizeof(UndoSet));
@@ -417,6 +417,7 @@ static DWORD WINAPI OpThread(void* ctx) {
     rec.Done();
     CoUninitialize();
     m->rest = j->undo;
+    m->token = j->token;
     j->paths.Free();
     free(j);
     PostMsg(m);
@@ -425,12 +426,13 @@ static DWORD WINAPI OpThread(void* ctx) {
 
 static void StartJob(OpJob* j) { if (HANDLE t = CreateThread(nullptr, 0, OpThread, j, 0, nullptr)) CloseHandle(t); }
 
-void StartOp(HWND__* owner, Op op, Arr<wchar_t> paths, int count, const wchar_t* arg) {
+void StartOp(HWND__* owner, Op op, Arr<wchar_t> paths, int count, const wchar_t* arg, void* token) {
     OpJob* j = (OpJob*)calloc(1, sizeof(OpJob));
     if (!j) abort();
     j->owner = owner;
     j->op = op;
     j->paths = paths;
+    j->token = token;
     j->count = count;
     if (arg) wcscpy_s(j->arg, arg);
     StartJob(j);
@@ -487,4 +489,300 @@ bool ClipboardGetFiles(HWND__* owner, Arr<wchar_t>& paths, int& count, bool& cut
         if (DWORD* e = (DWORD*)GlobalLock(h)) { cut = *e & DROPEFFECT_MOVE; GlobalUnlock(h); }
     CloseClipboard();
     return count > 0;
+}
+
+// ------------------------------------------------------- Windows' own menu
+// Stands in for an extension that is to be left out. COM asks it before looking in the registry, so the extension's code
+// is not even loaded. This only holds for our own process.
+struct Refuse : IClassFactory {
+    STDMETHODIMP QueryInterface(REFIID r, void** p) override {
+        if (r == IID_IUnknown || r == IID_IClassFactory) { *p = this; return S_OK; }
+        *p = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return 2; }
+    STDMETHODIMP_(ULONG) Release() override { return 1; }
+    STDMETHODIMP CreateInstance(IUnknown*, REFIID, void** p) override { *p = nullptr; return E_ACCESSDENIED; }
+    STDMETHODIMP LockServer(BOOL) override { return S_OK; }
+};
+struct Blocked {
+    Arr<DWORD> cookies;
+    void Add(const wchar_t* id) {
+        static Refuse refuse;
+        CLSID c;
+        DWORD k;
+        if (id[0] == '{' && SUCCEEDED(CLSIDFromString(id, &c)) && SUCCEEDED(CoRegisterClassObject(c, &refuse, CLSCTX_INPROC_SERVER, REGCLS_MULTIPLEUSE, &k))) cookies.Push(k);
+    }
+    void Lift() { for (DWORD k : cookies) CoRevokeClassObject(k); cookies.Free(); }
+};
+
+static IContextMenu* MenuFor(HWND owner, const wchar_t* folder, const wchar_t* paths) {
+    IContextMenu* cm = nullptr;
+    if (paths[0]) {
+        Arr<_ITEMIDLIST*> ids;
+        IShellItemArray* items = nullptr;
+        PathsToIds(paths, ids);
+        if (ids.n && SUCCEEDED(SHCreateShellItemArrayFromIDLists(ids.n, (PCIDLIST_ABSOLUTE*)ids.data, &items))) {
+            items->BindToHandler(nullptr, BHID_SFUIObject, IID_PPV_ARGS(&cm));
+            items->Release();
+        }
+        for (auto id : ids) ILFree(id);
+        ids.Free();
+        return cm;
+    }
+    IShellItem* it = nullptr;
+    IShellFolder* sf = nullptr;
+    if (FAILED(SHCreateItemFromParsingName(folder, nullptr, IID_PPV_ARGS(&it)))) return nullptr;
+    if (SUCCEEDED(it->BindToHandler(nullptr, BHID_SFObject, IID_PPV_ARGS(&sf)))) { sf->CreateViewObject(owner, IID_PPV_ARGS(&cm)); sf->Release(); }
+    it->Release();
+    return cm;
+}
+
+constexpr UINT kFirst = 1, kLast = 0x7000;
+static volatile bool s_warm;        // the first menu in a process lacks what store apps add, because Windows is still finding it
+constexpr ULONGLONG kFinding = 800; // ms it takes, with some room
+
+static HMENU Fill(IContextMenu* cm, bool folder) {
+    UINT flags = CMF_EXPLORE | (folder ? CMF_NODEFAULT : CMF_CANRENAME);
+    if (!s_warm) {
+        ULONGLONG t = GetTickCount64();
+        HMENU m = CreatePopupMenu();
+        cm->QueryContextMenu(m, 0, kFirst, kLast, flags);
+        DestroyMenu(m);
+        while (!s_warm && GetTickCount64() - t < kFinding) Sleep(10);
+        s_warm = true;
+    }
+    HMENU m = CreatePopupMenu();
+    cm->QueryContextMenu(m, 0, kFirst, kLast, flags);
+    return m;
+}
+
+struct MenuEntry { UINT id; bool line; wchar_t text[80], verb[96]; };
+static MenuEntry EntryAt(IContextMenu* cm, HMENU m, int i) {
+    MenuEntry e{};
+    MENUITEMINFOW mi{sizeof mi};
+    mi.fMask = MIIM_ID | MIIM_STRING | MIIM_FTYPE;
+    mi.dwTypeData = e.text;
+    mi.cch = ARRAYSIZE(e.text);
+    GetMenuItemInfoW(m, i, TRUE, &mi);
+    e.id = mi.wID;
+    e.line = mi.fType & MFT_SEPARATOR;
+    if (!e.line && e.id >= kFirst && e.id < kLast && FAILED(cm->GetCommandString(e.id - kFirst, GCS_VERBW, nullptr, (LPSTR)e.verb, ARRAYSIZE(e.verb)))) e.verb[0] = 0;
+    return e;
+}
+
+static void Prune(IContextMenu* cm, HMENU m, const IdList& skip) {
+    for (int i = GetMenuItemCount(m); i--;) {
+        MenuEntry e = EntryAt(cm, m, i);
+        if (e.verb[0]) for (int k = 0; k < skip.n; k++) if (skip[k][0] == '=' && !_wcsicmp(skip[k] + 1, e.verb)) { DeleteMenu(m, i, MF_BYPOSITION); break; }
+    }
+    // Leaving entries out can put lines next to each other or at an end.
+    bool line = true;
+    for (int i = 0; i < GetMenuItemCount(m); i++) {
+        bool now = EntryAt(cm, m, i).line;
+        if (now && line) DeleteMenu(m, i--, MF_BYPOSITION);
+        line = now;
+    }
+    int n = GetMenuItemCount(m);
+    if (n && EntryAt(cm, m, n - 1).line) DeleteMenu(m, n - 1, MF_BYPOSITION);
+}
+
+// Submenus such as Send to and New are only filled while the menu is open, through messages to its owner.
+static IContextMenu2* s_cm2;
+static IContextMenu3* s_cm3;
+static WNDPROC s_proc;
+static LRESULT CALLBACK MenuProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (msg == WM_INITMENUPOPUP || msg == WM_DRAWITEM || msg == WM_MEASUREITEM || msg == WM_MENUCHAR) {
+        LRESULT r = 0;
+        if (s_cm3 && SUCCEEDED(s_cm3->HandleMenuMsg2(msg, wp, lp, &r))) return msg == WM_MENUCHAR ? r : msg == WM_INITMENUPOPUP ? 0 : TRUE;
+        if (!s_cm3 && s_cm2 && msg != WM_MENUCHAR && SUCCEEDED(s_cm2->HandleMenuMsg(msg, wp, lp))) return msg == WM_INITMENUPOPUP ? 0 : TRUE;
+    }
+    return CallWindowProcW(s_proc, h, msg, wp, lp);
+}
+
+// Classic menus are white unless asked. These entry points have no names, but have been there since Windows 10 1903.
+static void DarkMenus(bool dark) {
+    HMODULE ux = LoadLibraryExW(L"uxtheme.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    if (!ux) return;
+    auto mode = (int(WINAPI*)(int))GetProcAddress(ux, MAKEINTRESOURCEA(135));
+    auto flush = (void(WINAPI*)())GetProcAddress(ux, MAKEINTRESOURCEA(136));
+    if (mode && flush) { mode(dark ? 2 : 3); flush(); }
+}
+
+MenuDo ShowShellMenu(HWND__* owner, const wchar_t* folder, const wchar_t* paths, int x, int y, bool dark, const IdList& skip) {
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    Blocked block;
+    for (int i = 0; i < skip.n; i++) block.Add(skip[i]);
+    MenuDo out = MenuDo::Nothing;
+    if (IContextMenu* cm = MenuFor(owner, folder, paths)) {
+        HMENU m = Fill(cm, !paths[0]);
+        Prune(cm, m, skip);
+        cm->QueryInterface(IID_PPV_ARGS(&s_cm3));
+        cm->QueryInterface(IID_PPV_ARGS(&s_cm2));
+        DarkMenus(dark);
+        s_proc = (WNDPROC)SetWindowLongPtrW(owner, GWLP_WNDPROC, (LONG_PTR)MenuProc);
+        SetCursor(LoadCursorW(nullptr, IDC_ARROW));
+        UINT id = (UINT)TrackPopupMenuEx(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, owner, nullptr);
+        if (id >= kFirst && id < kLast) {
+            wchar_t verb[96] = L"";
+            if (FAILED(cm->GetCommandString(id - kFirst, GCS_VERBW, nullptr, (LPSTR)verb, ARRAYSIZE(verb)))) verb[0] = 0;
+            // Ours can be undone, and stay in this window.
+            static const struct { const wchar_t* verb; MenuDo what; } ours[] = {{L"rename", MenuDo::Rename}, {L"delete", MenuDo::Delete},
+                {L"copy", MenuDo::Copy}, {L"cut", MenuDo::Cut}, {L"open", MenuDo::Open}};
+            DWORD attr = GetFileAttributesW(paths);
+            bool one_folder = paths[0] && !paths[wcslen(paths) + 1] && attr != INVALID_FILE_ATTRIBUTES && attr & FILE_ATTRIBUTE_DIRECTORY;
+            if (paths[0]) for (auto& o : ours) if (!_wcsicmp(verb, o.verb) && (o.what != MenuDo::Open || one_folder)) out = o.what;
+            if (out == MenuDo::Nothing) {
+                CMINVOKECOMMANDINFOEX ci{sizeof ci};
+                ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
+                if (GetKeyState(VK_CONTROL) < 0) ci.fMask |= CMIC_MASK_CONTROL_DOWN;
+                if (GetKeyState(VK_SHIFT) < 0) ci.fMask |= CMIC_MASK_SHIFT_DOWN;
+                ci.hwnd = owner;
+                ci.lpVerb = MAKEINTRESOURCEA(id - kFirst);
+                ci.lpVerbW = MAKEINTRESOURCEW(id - kFirst);
+                ci.lpDirectoryW = folder;
+                ci.nShow = SW_SHOWNORMAL;
+                ci.ptInvoke = {x, y};
+                cm->InvokeCommand((CMINVOKECOMMANDINFO*)&ci);
+            }
+        }
+        SetWindowLongPtrW(owner, GWLP_WNDPROC, (LONG_PTR)s_proc);
+        if (s_cm3) s_cm3->Release();
+        if (s_cm2) s_cm2->Release();
+        s_cm3 = nullptr;
+        s_cm2 = nullptr;
+        DestroyMenu(m);
+        cm->Release();
+    }
+    block.Lift();
+    return out;
+}
+
+void WarmShellMenu(const wchar_t* folder, const IdList& skip) {
+    static bool started;
+    if (started || s_warm) return;
+    started = true;
+    struct Warm { wchar_t folder[kMaxPath]; Arr<wchar_t*> skip; };
+    Warm* w = (Warm*)calloc(1, sizeof(Warm));
+    if (!w) return;
+    wcscpy_s(w->folder, folder);
+    for (int i = 0; i < skip.n; i++) w->skip.Push(_wcsdup(skip[i]));
+    HANDLE t = CreateThread(nullptr, 0, [](void* p) -> DWORD {
+        Warm* w = (Warm*)p;
+        OleInitialize(nullptr);
+        Blocked block;
+        for (wchar_t* s : w->skip) block.Add(s);
+        wchar_t item[kMaxPath + 1] = {};        // a folder, seen from outside, brings in most of them
+        wcscpy_s(item, kMaxPath, w->folder);
+        if (IContextMenu* cm = MenuFor(nullptr, w->folder, item)) {
+            ULONGLONG t = GetTickCount64();
+            HMENU m = CreatePopupMenu();
+            cm->QueryContextMenu(m, 0, kFirst, kLast, CMF_EXPLORE);
+            if (GetTickCount64() - t < kFinding) Sleep(DWORD(kFinding - (GetTickCount64() - t)));
+            s_warm = true;
+            // Extensions stay loaded while this thread lives, and some finish their own start in the background.
+            Sleep(60000);
+            DestroyMenu(m);
+            cm->Release();
+        }
+        block.Lift();
+        for (wchar_t* s : w->skip) free(s);
+        w->skip.Free();
+        free(w);
+        OleUninitialize();
+        return 0;
+    }, w, 0, nullptr);
+    if (t) CloseHandle(t);
+}
+
+static bool RegText(const wchar_t* key, const wchar_t* value, wchar_t* out, DWORD chars) {
+    DWORD size = chars * sizeof(wchar_t);
+    out[0] = 0;
+    return !RegGetValueW(HKEY_CLASSES_ROOT, key, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, out, &size) && out[0];
+}
+
+// What a program file says about itself.
+static bool FileText(const wchar_t* file, const wchar_t* what, wchar_t* out, size_t chars) {
+    DWORD none, size = GetFileVersionInfoSizeW(file, &none);
+    void* v = size ? malloc(size) : nullptr;
+    bool ok = false;
+    struct { WORD lang, page; } *t = nullptr;
+    UINT n = 0;
+    if (v && GetFileVersionInfoW(file, 0, size, v) && VerQueryValueW(v, L"\\VarFileInfo\\Translation", (void**)&t, &n) && n >= 4) {
+        wchar_t q[80], *s = nullptr;
+        swprintf_s(q, L"\\StringFileInfo\\%04x%04x\\%s", t->lang, t->page, what);
+        if (VerQueryValueW(v, q, (void**)&s, &n) && n > 1) { wcsncpy_s(out, chars, s, _TRUNCATE); ok = true; }
+    }
+    free(v);
+    return ok;
+}
+
+static bool Listed(const Arr<MenuExt>& a, const wchar_t* id) { for (int i = 0; i < a.n; i++) if (!_wcsicmp(a[i].id, id)) return true; return false; }
+
+static void AddHandlers(const wchar_t* cls, Arr<MenuExt>& out) {
+    wchar_t path[300], sub[128], key[400], dll[MAX_PATH], full[MAX_PATH], sys[MAX_PATH];
+    HKEY k;
+    swprintf_s(path, L"%s\\shellex\\ContextMenuHandlers", cls);
+    if (RegOpenKeyExW(HKEY_CLASSES_ROOT, path, 0, KEY_READ, &k)) return;
+    UINT sn = GetSystemDirectoryW(sys, MAX_PATH);
+    for (DWORD i = 0, n = ARRAYSIZE(sub); !RegEnumKeyExW(k, i, sub, &n, nullptr, nullptr, nullptr, nullptr); i++, n = ARRAYSIZE(sub)) {
+        MenuExt x{};
+        CLSID c;
+        swprintf_s(key, L"%s\\%s", path, sub);
+        if (!(RegText(key, nullptr, x.id, ARRAYSIZE(x.id)) && x.id[0] == '{')) wcsncpy_s(x.id, sub, _TRUNCATE);
+        if (x.id[0] != '{' || FAILED(CLSIDFromString(x.id, &c)) || Listed(out, x.id)) continue;
+        swprintf_s(key, L"CLSID\\%s\\InprocServer32", x.id);
+        if (!RegText(key, nullptr, dll, ARRAYSIZE(dll))) continue;
+        if (!SearchPathW(nullptr, dll, nullptr, MAX_PATH, full, nullptr)) wcscpy_s(full, dll);
+        x.windows = !_wcsnicmp(full, sys, sn);
+        const wchar_t* file = wcsrchr(full, '\\');
+        if (x.windows && file && !_wcsicmp(file, L"\\shell32.dll")) continue;     // built in: Windows does not ask COM for these, so they are left out entry by entry
+        swprintf_s(key, L"CLSID\\%s", x.id);
+        if (!RegText(key, nullptr, x.name, ARRAYSIZE(x.name)) && !(!x.windows && FileText(full, L"FileDescription", x.name, ARRAYSIZE(x.name))))
+            wcsncpy_s(x.name, sub[0] == '{' ? wcsrchr(full, '\\') ? wcsrchr(full, '\\') + 1 : full : sub, _TRUNCATE);
+        if (x.windows) wcscpy_s(x.from, L"Windows");
+        else if (!FileText(full, L"ProductName", x.from, ARRAYSIZE(x.from))) wcscpy_s(x.from, L"Extension");
+        out.Push(x);
+    }
+    RegCloseKey(k);
+}
+
+static void AddEntries(const wchar_t* folder, const wchar_t* path, Arr<MenuExt>& out) {
+    wchar_t list[kMaxPath + 1] = {};
+    wcscpy_s(list, kMaxPath, path);
+    IContextMenu* cm = MenuFor(nullptr, folder, list);
+    if (!cm) return;
+    HMENU m = Fill(cm, !path[0]);
+    static const wchar_t* keep[] = {L"open", L"cut", L"copy", L"paste", L"link", L"delete", L"rename", L"properties", L"New"};
+    for (int i = 0; i < GetMenuItemCount(m); i++) {
+        MenuEntry e = EntryAt(cm, m, i);
+        MenuExt x{};
+        bool basic = e.line || !e.verb[0] || !e.text[0];
+        for (const wchar_t* k : keep) basic |= !_wcsicmp(e.verb, k);
+        swprintf_s(x.id, L"=%.90s", e.verb);
+        if (basic || Listed(out, x.id)) continue;
+        int n = 0;
+        for (const wchar_t* c = e.text; *c && *c != '\t'; c++) if (*c != '&' || c[1] == '&') x.name[n++] = *c;
+        wcscpy_s(x.from, L"Menu entry");
+        out.Push(x);
+    }
+    DestroyMenu(m);
+    cm->Release();
+}
+
+void ListMenuExts(const wchar_t* folder, const wchar_t* item, Arr<MenuExt>& out) {
+    out.Clear();
+    SetCursor(LoadCursorW(nullptr, IDC_WAIT));
+    for (const wchar_t* c : {L"*", L"AllFilesystemObjects", L"Directory", L"Folder", L"Directory\\Background", L"Drive"}) AddHandlers(c, out);
+    wchar_t type[128];
+    const wchar_t* ext = wcsrchr(item, '.');
+    if (ext && !wcschr(ext, '\\') && RegText(ext, nullptr, type, ARRAYSIZE(type))) AddHandlers(type, out);
+    // With every extension held back, what is left are entries that come without one.
+    Blocked block;
+    for (MenuExt& x : out) block.Add(x.id);
+    if (item[0]) AddEntries(folder, item, out);
+    AddEntries(folder, folder, out);
+    AddEntries(folder, L"", out);
+    block.Lift();
+    Sort(out.data, out.n, [](const MenuExt& a, const MenuExt& b) { return a.windows != b.windows ? b.windows : _wcsicmp(a.name, b.name) < 0; });
 }

@@ -58,6 +58,7 @@ under the cursor if nothing is marked.
 | Tab, Ctrl+U, Ctrl+E | Switch pane, swap panes, show this folder in the other pane |
 | Shift+Tab | With three or more panes: choose the target pane, where F5 and F6 send files |
 | Ctrl+Z, Ctrl+Y | Undo and redo copying, moving, renaming, deleting and new folders |
+| F9, Shift+F9 | Quick menu, Windows' own menu. With the mouse: right-click, Shift+right-click |
 | F2, F3, F4 | Rename, inspector, edit |
 | F5, F6, F7, F8 | Copy or move to the other pane, new folder, delete to the Recycle Bin |
 | Space, Ctrl+A, Num +, Num * | Mark, mark all, mark by pattern, invert |
@@ -103,6 +104,16 @@ Undo covers the last 50 operations until the app closes. Undoing a copy moves th
 replaced by a copy or move cannot be brought back. Moves within a drive are done directly, and everything else goes through
 Windows, which asks about conflicts and missing rights.
 
+Files can be dragged to and from other programs. As in Explorer, a drop from outside moves within a drive and copies to another
+one; Ctrl copies and Shift moves. A plain drag inside the window, or one with the right button, asks first. Holding files
+over a tab opens it, and near the top or bottom of a list scrolls. Things that are no files yet, such as mail attachments, are
+handed to Windows, and those cannot be undone here.
+
+The Windows menu has everything other programs add to it. Right-clicking empty space opens the one for the folder, with New.
+It works on items from one folder at a time. Copy, cut, rename and delete go through this app, so they can be undone; what other
+entries do cannot. "Choose what the Windows menu shows" in the command list leaves out entries for this app only. Extensions
+that are left out are not loaded at all, which helps if one is slow or crashes: they run inside this program, as they do in Explorer.
+
 Tabs and panes come back at the next start, saved about two seconds after a change. Starting with folders on the command line
 opens those instead and leaves the saved layout alone. With several windows open, the last one to change wins.
 
@@ -122,16 +133,17 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `src/ui.cpp` | Ids, input, focus, animation, themes |
 | `src/widgets.cpp`, `src/tabs.cpp` | Widgets, tab strip |
 | `src/popup.cpp` | Menus, palette, dialogs, toasts, fuzzy matching |
+| `src/drag.cpp` | Drag and drop with other programs |
 | `src/app.cpp`, `src/entry.cpp` | Window, message loop, frame scheduling; startup |
 | `demo/files.cpp` | Listing, sorting, folder sizes, previews |
 | `demo/search.cpp` | Query language, searching subfolders |
 | `demo/ignore.cpp` | Git's ignore rules |
-| `demo/shell.cpp` | Icons, thumbnails, file operations, clipboard |
+| `demo/shell.cpp` | Icons, thumbnails, file operations, clipboard, Windows menu |
 | `demo/main.cpp` | Panes, tabs, commands |
 
 ## Not done yet
 
 - UI Automation (screen readers cannot see the controls)
 - Complex text shaping (Arabic, Indic scripts, ligatures) and colour emoji
-- Multi-line text editing, multiple windows, drag and drop with other apps
+- Multi-line text editing, multiple windows
 - Batch rename, searching inside files

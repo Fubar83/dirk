@@ -64,6 +64,9 @@ static bool g_side = true, g_info, g_hidden, g_ignored, g_fbar = true, g_perf;  
 static bool g_open_marks = true, g_open_drives = true, g_open_places = true;
 static u64 g_million = 1000000;
 
+static wchar_t g_settings[MAX_PATH];     // another file to use, for testing
+static bool g_settings_on;
+static void SaveSettings();
 static wchar_t g_edit_text[kMaxPath];       // shared by path editing, renaming and dialogs: only one is active at a time
 static TextBuf g_edit{g_edit_text, kMaxPath};
 static PaletteState g_pal;
@@ -77,14 +80,18 @@ static void ClearUndo(Arr<UndoSet*>& a);
 static wchar_t g_op_title[160], g_op_detail[kMaxPath + 32];
 
 static struct { Pane* from; int index; bool drop; } g_tabdrag;
-static struct { bool on, drop; Tab* from; wchar_t target[kMaxPath]; Rect hl; } g_drag;
+static struct { Tab* from; wchar_t target[kMaxPath]; Rect hl; } g_drag;      // from: where files dragged by us come from, or null
+static bool g_dropping;             // files are over the window, ours or another program's
+static IdList g_skip;               // what to leave out of the Windows menu
+static struct { bool folder; int x, y; } g_menu;       // for the Windows menu about to open
+static Arr<MenuExt> g_exts;
 
 // Benchmark: flint_demo.exe --bench results.txt
 static wchar_t g_bench[MAX_PATH];
 static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
-             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5;
+             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
 static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
@@ -96,14 +103,14 @@ template <int N, class... A> static Str Fmt(wchar_t (&buf)[N], const wchar_t* f,
 
 // ------------------------------------------------------------------ commands
 enum Cmd : u8 {
-    cNone, cPalette, cUndo, cRedo, cTarget, cRename, cView, cEdit, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cQuit,
+    cNone, cPalette, cUndo, cRedo, cTarget, cRename, cView, cEdit, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cWinMenu, cQuit,
     cOtherPane, cSplitRight, cSplitDown, cClosePane, cSwap, cMirror, cOpenOther, cCompare,
     cNewTab, cCloseTab, cReopen, cNextTab, cPrevTab,
     cGoTo, cGoLeft, cGoRight, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
     cMark, cMarkAll, cInvert, cSameType, cCopy, cCut, cPaste, cDeleteKey, cCopyPath,
     cOpen, cOpenTab, cExplorer, cTerminal, cProperties,
     cFlat, cSizes, cHidden, cIgnored, cGrid, cBigger, cSmaller, cSidebar, cFBar, cPerf, cAnim,
-    cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent,
+    cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts,
     cMillion, cGallery, cCount
 };
 enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2 };
@@ -120,6 +127,7 @@ static const CmdInfo kCmds[] = {
     {cUndo, icon::Undo, L"Undo", L"Ctrl+Z", 'Z', ModCtrl, NotTyping},
     {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y", 'Y', ModCtrl, NotTyping},
     {cContext, icon::More, L"Item menu", L"F9", VK_F9, 0, FilesOnly, VK_APPS},
+    {cWinMenu, icon::More, L"Windows menu", L"Shift+F9", VK_F9, ModShift, FilesOnly, VK_APPS},
     {cQuit, icon::Close, L"Quit", L"F10", VK_F10, 0, Always},
     {cOtherPane, icon::SplitRight, L"Switch pane", L"Tab", VK_TAB, 0, Always},
     {cTarget, icon::Forward, L"Choose the target pane", L"Shift+Tab", VK_TAB, ModShift, Always},
@@ -180,6 +188,7 @@ static const CmdInfo kCmds[] = {
     {cThemeMidnight, icon::Palette, L"Theme: Midnight", nullptr, 0, 0, Always},
     {cThemeEmber, icon::Palette, L"Theme: Ember", nullptr, 0, 0, Always},
     {cWinAccent, icon::Palette, L"Toggle Windows accent colour", nullptr, 0, 0, Always},
+    {cMenuExts, icon::Check, L"Choose what the Windows menu shows", nullptr, 0, 0, FilesOnly},
     {cMillion, icon::Speed, L"Open million-row table", nullptr, 0, 0, Always},
     {cGallery, icon::Palette, L"Open component gallery", nullptr, 0, 0, Always},
 };
@@ -676,6 +685,7 @@ static void OnPost(Ui& ui, void* msg) {
         static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating"};
         wchar_t b[200];
         g_ops_running--;
+        ui.DropDone(d->token, SUCCEEDED(d->hr) && !d->aborted);
         int steps = d->back->steps.n, replaced = d->rest ? d->rest->replaced : 0;
         if (d->turn == Turn::First && steps) ClearUndo(g_redo);
         PushUndo(d->turn == Turn::Undo ? g_redo : g_undo, d->back);
@@ -903,9 +913,9 @@ static void AskOp(Ui& ui, Tab& t, Op op) {
     ui.OpenDialog(kConfirm, &g_edit);
 }
 
-static void GiveOp(Ui& ui, Op op, const wchar_t* arg) {     // hands g_op_paths to the worker
+static void GiveOp(Ui& ui, Op op, const wchar_t* arg, void* token = nullptr) {     // hands g_op_paths to the worker
     g_ops_running++;
-    StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg);
+    StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg, token);
     g_op_paths = {};
 }
 
@@ -961,6 +971,42 @@ static void SetZoom(Ui& ui, Tab& t, int z) {
     t.scroll.pos = t.scroll.target;
 }
 
+static Vec2 CursorPlace(const Tab& t) {      // where a menu for the item under the cursor belongs
+    Vec2 at{g_focus->rect.x0 + 60, g_focus->rect.y0 + 110};
+    if (t.zoom < 3 && t.cursor >= 0) at.y = g_focus->rect.y0 + 87 + (float)((t.cursor + 1) * (double)RowH(t) - t.scroll.pos);
+    return at;
+}
+
+// Windows' menu for the marked items, or for the folder.
+static void WindowsMenu(Ui& ui, bool folder, Vec2 at) {
+    POINT p{(LONG)(at.x * ui.scale), (LONG)(at.y * ui.scale)};
+    ClientToScreen(ui.hwnd, &p);
+    g_menu = {folder, p.x, p.y};
+    ui.Later([](Ui& ui) {
+        if (!IsFiles(g_focus)) return;
+        Tab& t = Cur();
+        Arr<wchar_t> paths;
+        if (g_menu.folder || !Targets(t, paths)) { paths.Clear(); paths.Push(0); }
+        size_t dir = 0;
+        for (const wchar_t* p = paths.data; *p; p += wcslen(p) + 1) {
+            size_t n = wcsrchr(p, L'\\') - p;
+            if (!dir) dir = n;
+            if (n != dir || _wcsnicmp(p, paths.data, n)) {
+                ui.Toast(L"The Windows menu only works for items from one folder", icon::Info);
+                paths.Free();
+                return;
+            }
+        }
+        MenuDo d = ShowShellMenu(ui.hwnd, t.path, paths.data, g_menu.x, g_menu.y, ui.theme.dark, g_skip);
+        paths.Free();
+        static const Cmd cmds[] = {cNone, cOpen, cRename, cDelete, cCopy, cCut, cPaste};
+        if (d != MenuDo::Nothing) Exec(ui, cmds[(int)d]);
+        ui.Redraw();
+    });
+}
+
+static bool Skipped(const wchar_t* id) { for (wchar_t* s : g_skip) if (!_wcsicmp(s, id)) return true; return false; }
+
 static void Exec(Ui& ui, Cmd c) {
     if (!g_focus->tabs.n) return;
     Tab& t = Cur();
@@ -1002,11 +1048,21 @@ static void Exec(Ui& ui, Cmd c) {
     case cDelete: case cDeleteKey: AskOp(ui, t, Op::Delete); break;
     case cNewFolder: g_edit.Set(L"New folder"); ui.OpenDialog(kNewFolder, &g_edit); break;
     case cContext: {
-        Vec2 at{g_focus->rect.x0 + 60, g_focus->rect.y0 + 110};
-        if (t.zoom < 3 && t.cursor >= 0) at.y = g_focus->rect.y0 + 87 + (float)((t.cursor + 1) * (double)RowH(t) - t.scroll.pos);
-        ui.OpenMenu(kContext, at);
+        ui.OpenMenu(kContext, CursorPlace(t));
+        WarmShellMenu(t.path, g_skip);
         break;
     }
+    case cWinMenu: WindowsMenu(ui, !e, CursorPlace(t)); break;
+    case cMenuExts:
+        ui.Later([](Ui& ui) {
+            Tab& t = Cur();
+            wchar_t p[kMaxPath] = L"";
+            if (Entry* e = At(t, t.cursor)) JoinPath(t.path, t.list->Name(*e), p);
+            ListMenuExts(t.path, p, g_exts);
+            ui.OpenPalette(kMenuExts, g_pal);
+            g_pal.stay = true;
+        });
+        break;
     case cUndo: case cRedo: Undo(ui, c == cRedo); break;
     case cTarget: {
         if (g_panes.n < 3) { ui.Toast(L"With three or more panes, this chooses where F5 and F6 send files", icon::Info); break; }
@@ -1292,7 +1348,7 @@ static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_
     bool here = t.kind == Kind::Files && !_wcsicmp(t.path, path);
     if (here) ui.Fill(row, th.selection);
     else if (s.hot) ui.Fill(row, s.held ? th.press : th.hover);
-    if (g_drag.on && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
+    if (g_dropping && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
     Rect in = row;
     in.CutLeft(26);
     in.CutRight(8);
@@ -1397,16 +1453,17 @@ static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
         }
         if (s.double_clicked && !mods) { ClearMarks(t); Open(ui, t, i); return true; }
     }
-    if (s.held && !g_drag.on && !mods && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
-        g_drag.on = true;
-        g_drag.from = &t;
+    if (s.held && !g_drag.from && !mods && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
+        Arr<wchar_t> paths;
+        if (Targets(t, paths)) { g_drag.from = &t; ui.DragFiles(paths); }
+        else paths.Free();
     }
-    if (s.released && g_drag.on && g_drag.from == &t) g_drag.drop = true;
-    else if (s.clicked && !mods && t.marked) ClearMarks(t);
+    if (s.clicked && !mods && t.marked) ClearMarks(t);
     if (s.right_clicked) {
         if (!e.marked) ClearMarks(t);
         t.cursor = t.anchor = i;
-        ui.OpenMenu(kContext, ui.mouse);
+        if (mods & ModShift) WindowsMenu(ui, false, ui.mouse);
+        else { ui.OpenMenu(kContext, ui.mouse); WarmShellMenu(t.path, g_skip); }
     }
     if (s.middle_clicked && e.dir) {
         wchar_t p[kMaxPath];
@@ -1414,7 +1471,7 @@ static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
         NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1);
         return true;
     }
-    if (g_drag.on && e.dir && !e.marked && !(g_drag.from == &t && t.cursor == i) && r.Contains(ui.mouse)) {
+    if (g_dropping && e.dir && !(g_drag.from == &t && (e.marked || t.cursor == i)) && r.Contains(ui.mouse)) {
         JoinPath(t.path, t.list->Name(e), g_drag.target);
         g_drag.hl = r;
     }
@@ -1573,6 +1630,7 @@ static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
 
         // Dragging from empty space draws a selection box.
         Signal bg = ui.Interact(id ^ 0x80, r);
+        if (bg.right_clicked) WindowsMenu(ui, true, ui.mouse);
         Vec2 at{ui.mouse.x - r.x0, ui.mouse.y - r.y0 + (float)t.scroll.pos};
         if (bg.pressed) { t.lasso = at; if (!(ui.ModsDown() & ModCtrl)) ClearMarks(t); }
         if (bg.held && fabsf(at.x - t.lasso.x) + fabsf(at.y - t.lasso.y) > 5) {
@@ -1781,7 +1839,6 @@ static void Shortcuts(Ui& ui) {
     if (ui.MouseButton(3)) Exec(ui, cBack);
     if (ui.MouseButton(4)) Exec(ui, cForward);
     bool typing = ui.Typing();
-    if (g_drag.on && ui.Key(VK_ESCAPE)) g_drag = {};
     bool numpad = false;
     for (const CmdInfo& c : kCmds) {
         if (!c.vk || (typing && c.when & NotTyping)) continue;
@@ -1806,7 +1863,7 @@ static void Popups(Ui& ui) {
         Entry* e = At(t, t.cursor);
         bool dir = e && e->dir;
         static const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cEdit, cNone, cCopyTo, cMoveTo, cCopy, cCut, cPaste, cNone, cRename, cDelete,
-                                   cNewFolder, cNone, cCopyPath, cExplorer, cTerminal, cProperties};
+                                   cNewFolder, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone, cWinMenu};
         MenuItem items[ARRAYSIZE(cmds)];
         for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
             const CmdInfo& c = *FindCmd(cmds[i]);
@@ -1837,6 +1894,34 @@ static void Popups(Ui& ui) {
         }
         int pick = ui.Palette(kCmdPalette, g_pal, L"Run a command", items, n);
         if (pick >= 0) { Exec(ui, kCmds[hits[pick].at].id); return; }
+    }
+
+    if (ui.IsOpen(kMenuExts)) {
+        struct Hit { int score, at; u64 marks; };
+        static Arr<Hit> hits;
+        static Arr<PaletteItem> items;
+        hits.Clear();
+        items.Clear();
+        for (int i = 0; i < g_exts.n; i++) {
+            u64 m;
+            int s = FuzzyMatch(g_exts[i].name, g_pal.query.View(), &m);
+            if (s >= 0) hits.Push({s, i, m});
+        }
+        Sort(hits.data, hits.n, [](const Hit& a, const Hit& b) { return a.score != b.score ? a.score > b.score : a.at < b.at; });
+        for (Hit& h : hits) {
+            MenuExt& x = g_exts[h.at];
+            bool off = Skipped(x.id);
+            items.Push({off ? (wchar_t)0 : icon::Check, 0, x.name, off ? Str{L"Left out"} : Str{x.from}, {}, h.marks});
+        }
+        int pick = ui.Palette(kMenuExts, g_pal, L"Enter shows an entry or leaves it out", items.data, items.n);
+        if (pick >= 0) {
+            const wchar_t* id = g_exts[hits[pick].at].id;
+            bool was = false;
+            for (int i = g_skip.n; i--;) if (!_wcsicmp(g_skip[i], id)) { free(g_skip[i]); g_skip.Remove(i); was = true; }
+            if (!was) g_skip.Push(_wcsdup(id));
+            if (g_settings_on) SaveSettings();
+            ui.Redraw();
+        }
     }
 
     if (ui.IsOpen(kGoTo)) {
@@ -1989,7 +2074,7 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     p->rect = r;
     if (!p->tabs.n) return;
     if (ui.Pressed(r)) SetFocus(ui, p);
-    if (g_drag.on && r.Contains(ui.mouse) && IsFiles(p) && !(g_drag.from == &Cur(p))) {
+    if (g_dropping && r.Contains(ui.mouse) && IsFiles(p) && !(g_drag.from == &Cur(p))) {
         wcscpy_s(g_drag.target, Cur(p).path);       // rows drawn below may narrow this to a folder
         g_drag.hl = r;
     }
@@ -2049,6 +2134,13 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
         if (t.kind == Kind::Files) {
             if (ui.ModsDown() & ModCtrl) if (float w = ui.Wheel(r)) SetZoom(ui, t, t.zoom + (w > 0 ? 1 : -1));
             FilesView(ui, r, t, p == g_focus);
+            // What the rows did not take is the folder itself.
+            if (p->tabs.n && &Cur(p) == &t && ui.Interact(ui.MakeId(L"rest"), r).right_clicked) { SetFocus(ui, p); WindowsMenu(ui, true, ui.mouse); }
+            // Holding files near the top or bottom scrolls.
+            if (g_dropping && r.Contains(ui.mouse)) {
+                float edge = ui.mouse.y < r.y0 + 44 ? -1.0f : ui.mouse.y > r.y1 - 24 ? 1.0f : 0.0f;
+                if (edge != 0) { t.scroll.target += edge * 500 * ui.dt; ui.Redraw(); }
+            }
         } else if (t.kind == Kind::Million) MillionView(ui, r, t, p == g_focus);
         else GalleryView(ui, r, t);
         if (&Cur(p) == &t) {
@@ -2119,29 +2211,46 @@ static void DockTabs(Ui& ui) {
     ui.Redraw();
 }
 
-static void DragFiles(Ui& ui) {
-    if (!g_drag.on) return;
-    Tab& t = *g_drag.from;
-    int n = t.marked ? t.marked : 1;
-    if (g_drag.drop) {
-        g_op_paths.Clear();
-        g_op_count = Targets(t, g_op_paths);
-        if (g_drag.target[0] && g_op_count) ui.OpenMenu(kDropMenu, ui.mouse);
-        g_drag.on = g_drag.drop = false;
-        g_drag.from = nullptr;
-        return;     // target stays valid for the menu
+// Whether files may be put in a folder: not into themselves, and moving them to where they are makes no sense.
+static bool CanDrop(const wchar_t* paths, const wchar_t* to, bool move) {
+    size_t n = wcslen(to);
+    if (n && to[n - 1] == '\\') n--;
+    for (const wchar_t* p = paths; *p; p += wcslen(p) + 1) {
+        if (Inside(p, to)) return false;
+        const wchar_t* leaf = wcsrchr(p, L'\\');
+        if (move && leaf && (size_t)(leaf - p) == n && !_wcsnicmp(p, to, n)) return false;
     }
+    return true;
+}
+
+static void DropFiles(Ui& ui) {
+    FileDrop& d = ui.Drop();
+    if (!d.over || !g_drag.target[0]) return;
+    // Windows' rules: a move within a drive, a copy to another one. Ctrl copies and Shift moves.
+    bool move = d.mods & ModCtrl ? false : d.mods & ModShift ? true : d.preferred != Effect::None ? d.preferred == Effect::Move :
+                !_wcsnicmp(d.paths, g_drag.target, 3);
+    if (!d.count) move = false;
+    if (move ? !d.move_ok : !d.copy_ok) move = !move;
+    if (move ? !d.move_ok : !d.copy_ok) return;
+    if (d.count && !CanDrop(d.paths, g_drag.target, move)) return;
+    d.effect = move ? Effect::Move : Effect::Copy;
+    wcscpy_s(d.folder, g_drag.target);
     ui.BeginOverlay();
-    if (g_drag.target[0]) ui.Box(g_drag.hl, Fade(ui.theme.accent, 0.10f), ui.theme.accent, 3);
-    wchar_t b[160];
-    Entry* e = At(t, t.cursor);
-    Str s = n == 1 && e ? t.list->Name(*e) : Fmt(b, L"%d items", n);
-    float w = Min(240.0f, ui.TextWidth(s) + 24);
-    Rect g{ui.mouse.x + 12, ui.mouse.y + 8, ui.mouse.x + 12 + w, ui.mouse.y + 34};
-    ui.Shadow(g.Offset(0, 3), 4, 10, ui.theme.shadow);
-    ui.Box(g, ui.theme.raised, ui.theme.accent, 4);
-    ui.Text(g.Inset(12, 0), s, {}, ui.theme.text);
+    ui.Box(g_drag.hl, Fade(ui.theme.accent, 0.10f), ui.theme.accent, 3);
     ui.EndOverlay();
+    if (!d.dropped) return;
+
+    if (!d.count) { ui.DropInto(g_drag.target); return; }
+    g_op_paths.Clear();
+    for (const wchar_t* p = d.paths; *p; p += wcslen(p) + 1) {
+        int n = (int)wcslen(p) + 1;
+        memcpy(g_op_paths.Grow(n), p, n * sizeof(wchar_t));
+    }
+    g_op_paths.Push(0);
+    g_op_count = d.count;
+    // Within the app a plain drop asks, as does the right button. The target stays valid for the menu.
+    if (d.right || (d.own && !(d.mods & (ModCtrl | ModShift)))) ui.OpenMenu(kDropMenu, ui.mouse);
+    else GiveOp(ui, move ? Op::Move : Op::Copy, g_drag.target, d.own ? nullptr : ui.TakeDrop());
 }
 
 // ----------------------------------------------------------------- inspector
@@ -2268,8 +2377,9 @@ static void Frame(Ui& ui) {
     if (!g_focus || !g_focus->tabs.n) return;
     if (g_bench[0]) BenchStep(ui);
     ui.CaptionArea({0, 0, ui.window.x1, 32});
-    if (!g_drag.on && !ui.IsOpen(kDropMenu)) g_drag.target[0] = 0;
-    if (g_drag.on) g_drag.target[0] = 0;
+    g_dropping = ui.Drop().over;
+    if (!ui.Drop().own) g_drag.from = nullptr;
+    if (g_dropping || !ui.IsOpen(kDropMenu)) g_drag.target[0] = 0;
     Shortcuts(ui);
     PrunePanes(ui);
     if (!g_focus->tabs.n) return;
@@ -2294,14 +2404,12 @@ static void Frame(Ui& ui) {
     }
     Layout(ui, all, g_root);
     DockTabs(ui);
-    DragFiles(ui);
+    DropFiles(ui);
     Popups(ui);
     PrunePanes(ui);
 }
 
 // ------------------------------------------------------------------ settings
-static wchar_t g_settings[MAX_PATH];     // another file to use, for testing
-static bool g_settings_on;
 static bool SettingsPath(wchar_t (&out)[MAX_PATH]) {
     if (g_settings[0]) { wcscpy_s(out, g_settings); return true; }
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, MAX_PATH);
@@ -2378,7 +2486,6 @@ static void MakeNode(Ui& ui, Node* n, wchar_t*& at, int depth) {
     p->active = Clamp(active, 0, p->tabs.n - 1);
 }
 
-static void SaveSettings();
 // Saved shortly after a change as well as at the end, so it survives a restart of Windows.
 static void WatchSession(Ui& ui) {
     static double next;
@@ -2412,6 +2519,7 @@ static void LoadSettings() {
         case 'z': g_scale = Clamp(v, 60, 250); break;
         case 'w': g_side_w = (float)Clamp(v, 150, 340); break;
         case 'f': g_side = v & 1; g_fbar = v & 2; g_hidden = v & 4; g_info = v & 8; g_ignored = v & 16; break;
+        case 'x': g_skip.Push(_wcsdup(line + 2)); break;
         case 'b': g_bookmarks.Push(_wcsdup(line + 2)); break;
         case 's': case 'p': case 'a': Put(g_session, L"%s\n", line); break;
         }
@@ -2428,6 +2536,7 @@ static void SaveSettings() {
     if (_wfopen_s(&f, fresh, L"w, ccs=UTF-8") || !f) return;
     fwprintf(f, L"t %d\nz %d\nw %d\nf %d\n", g_theme, g_scale, (int)g_side_w, (int)g_side | g_fbar << 1 | g_hidden << 2 | g_info << 3 | g_ignored << 4);
     for (wchar_t* b : g_bookmarks) fwprintf(f, L"b %s\n", b);
+    for (wchar_t* x : g_skip) fwprintf(f, L"x %s\n", x);
     if (g_session.n) fputws(g_session.data, f);
     bool bad = ferror(f);
     if (!fclose(f) && !bad) MoveFileExW(fresh, p, MOVEFILE_REPLACE_EXISTING);
