@@ -44,7 +44,7 @@ with `atexit` are not run. Global constructors are.
 flint_demo.exe [folder] [folder] [--theme 0-4] [--plain] [--million] [--gallery] [--bench results.txt]
 ```
 
-`--plain` neither reads nor writes the settings in `%LOCALAPPDATA%\flint\demo.txt`. `--bench` scrolls the
+`--plain` neither reads nor writes the settings in `%LOCALAPPDATA%\flint\demo.txt`; `--settings <file>` uses another file. `--bench` scrolls the
 million-row table and records CPU time per frame.
 
 Everything is on the keyboard. F1 lists and searches every command. Operations act on the marked items, or on the item
@@ -56,6 +56,8 @@ under the cursor if nothing is marked.
 | Ctrl+Shift+F | Search subfolders |
 | Left, Right | Up, and into a folder. Going up remembers the way back down, over any number of levels |
 | Tab, Ctrl+U, Ctrl+E | Switch pane, swap panes, show this folder in the other pane |
+| Shift+Tab | With three or more panes: choose the target pane, where F5 and F6 send files |
+| Ctrl+Z, Ctrl+Y | Undo and redo copying, moving, renaming, deleting and new folders |
 | F2, F3, F4 | Rename, inspector, edit |
 | F5, F6, F7, F8 | Copy or move to the other pane, new folder, delete to the Recycle Bin |
 | Space, Ctrl+A, Num +, Num * | Mark, mark all, mark by pattern, invert |
@@ -93,6 +95,16 @@ them, dimmed. The rules are git's own: `.gitignore` at every level, `.git/info/e
 and tracked files always show. `.git` itself counts as ignored. A folder that is ignored as a whole shows everything once you open it. A list notices
 changes in its own folder; after editing a `.gitignore` further up, reload with Ctrl+R. Folder sizes and file operations on a
 folder include what is ignored.
+
+The target pane is the one you used last, unless you choose one; it then stays the target. With two panes it is simply the
+other one.
+
+Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that were
+replaced by a copy or move cannot be brought back. Moves within a drive are done directly, and everything else goes through
+Windows, which asks about conflicts and missing rights.
+
+Tabs and panes come back at the next start, saved about two seconds after a change. Starting with folders on the command line
+opens those instead and leaves the saved layout alone. With several windows open, the last one to change wins.
 
 Folder sizes are only calculated when asked for. One request covers the whole tree, so subfolders show their sizes as
 soon as they are opened. Sizes are a snapshot: a folder's size disappears when its own contents change, but a change
