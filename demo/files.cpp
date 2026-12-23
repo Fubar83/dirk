@@ -107,8 +107,15 @@ static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
     LARGE_INTEGER f, t0, t1;
     QueryPerformanceFrequency(&f);
     QueryPerformanceCounter(&t0);
+    if (IsBin(l->path)) {
+        ListBin(l);
+        QueryPerformanceCounter(&t1);
+        l->ms = float(t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart;
+        PostMsg(l);
+        return;
+    }
     // Watch before reading, so nothing that changes in between is missed.
-    if (l->tab) {
+    if (l->tab && !IsLoose(l->path)) {
         HANDLE w = FindFirstChangeNotificationW(l->path, l->flat, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                                                 FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES);
         l->watch = w == INVALID_HANDLE_VALUE ? nullptr : w;
@@ -160,6 +167,7 @@ void FreeMsg(Msg* m) {
         Listing* l = (Listing*)m;
         l->items.Free();
         l->names.Free();
+        l->real.Free();
         if (l->watch) FindCloseChangeNotification(l->watch);
     }
     if (m->kind == MsgKind::Search) { ((SearchMsg*)m)->items.Free(); ((SearchMsg*)m)->names.Free(); }
@@ -178,7 +186,7 @@ void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn
         l.ignored = 0;
         for (int i = 0; i < l.items.n; i++) {
             Entry& e = l.items[i];
-            if ((e.hidden && !hidden) || (l.flat && !l.search && e.dir)) continue;
+            if ((e.hidden && !hidden) || (l.flat && !l.search && !l.bin && e.dir)) continue;
             if (e.ignored && !ignored) { l.ignored++; continue; }
             e.rank = 0;
             if (!all) {

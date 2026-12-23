@@ -478,8 +478,7 @@ static void Work(Copier& c) {
 }
 
 // -------------------------------------------------------------------- moving
-// Deletes for good, never following a link.
-static bool EraseTree(const wchar_t* p) {
+bool EraseTree(const wchar_t* p) {
     WIN32_FIND_DATAW d;
     if (!Probe(p, d)) return !Taken(p);
     bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, ok = true;
@@ -492,6 +491,11 @@ static bool EraseTree(const wchar_t* p) {
     return Erase(p, dir) && ok;
 }
 
+static bool SameLetter(const wchar_t* a, const wchar_t* b) {
+    if (!wcsncmp(a, L"\\\\?\\", 4)) a += 4;
+    if (!wcsncmp(b, L"\\\\?\\", 4)) b += 4;
+    return FoldCase(a[0]) == FoldCase(b[0]);
+}
 static bool Slide(const wchar_t* from, const wchar_t* to) { return MoveFileExW(from, to, 0); }
 
 // Within a drive a move is only a change of name. Takes over the paths.
@@ -499,7 +503,9 @@ static void MoveTree(Copier& c, CopyTask t) {
     if (!Taken(t.to)) {
         if (Slide(t.from, t.to)) { Step(c, UndoStep::Move, t.to, t.from); FreeTask(t); return; }
         DWORD err = GetLastError();
-        if (err != ERROR_NOT_SAME_DEVICE) { Lock(c); c.failed.Push(t); Unlock(c); return; }     // in use, or not allowed: Windows can ask
+        // A write-protected disc says that before it says that it is another drive. What is on it can still be copied.
+        bool guarded = (err == ERROR_WRITE_PROTECT || err == ERROR_ACCESS_DENIED) && !SameLetter(t.from, t.to);
+        if (err != ERROR_NOT_SAME_DEVICE && !guarded) { Lock(c); c.failed.Push(t); Unlock(c); return; }     // in use, or not allowed: Windows can ask
         c.crossed = true;
         if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
         else { c.work.Push(t); if (t.kind == CopyTask::File) { c.total += t.size; c.of++; } }

@@ -52,21 +52,22 @@ under the cursor if nothing is marked.
 
 | Keys | |
 |---|---|
-| type | Filter the folder. Ctrl+F, or the Subfolders button, extends it to everything below |
+| type | Filter the folder; Up or Down goes on to the list. Ctrl+F, F3, or the Subfolders button, extends it to everything below |
 | Ctrl+Shift+F | Search subfolders |
 | Left, Right | Up, and into a folder. Going up remembers the way back down, over any number of levels |
-| Tab, Ctrl+U, Ctrl+E | Switch pane, swap panes, show this folder in the other pane |
-| Shift+Tab | With three or more panes: choose the target pane, where F5 and F6 send files |
+| Ctrl+Right, Ctrl+Left | Copy to the right or left pane |
+| Ctrl+Shift+Right, Ctrl+Shift+Left | Move to the right or left pane |
+| Tab, Ctrl+U, Ctrl+Shift+E | Switch pane (also F6), swap panes, show this folder in the other pane |
 | Ctrl+Z, Ctrl+Y | Undo and redo copying, moving, renaming, deleting and new folders |
-| F9, Shift+F9 | Quick menu, Windows' own menu. With the mouse: right-click, Shift+right-click |
-| F2, F3, F4 | Rename, inspector, edit |
-| F5, F6, F7, F8 | Copy or move to the other pane, new folder, delete to the Recycle Bin |
-| Space, Ctrl+A, Num +, Num * | Mark, mark all, mark by pattern, invert |
+| F10, Shift+F10 | Quick menu, Windows' own menu. With the mouse: right-click, Shift+right-click |
+| F2, F5, Del | Rename, refresh (also Ctrl+R), delete to the Recycle Bin |
+| Ctrl+Shift+N, Ctrl+E, Alt+P | New folder, edit, inspector |
+| Space, Ctrl+A, Ctrl+Shift+A, Num + | Mark, mark all, invert, mark by pattern |
 | Ctrl+M | Mark what is new or changed compared with the other pane |
 | Ctrl+Shift+S | Add up folder sizes: the marked folders, or all of them |
-| Ctrl+P, Ctrl+L, Alt+F1, Alt+F2 | Go to a folder, edit the path, choose a folder for the first or second pane |
+| Ctrl+P, Ctrl+L | Go to a folder, edit the path (also F4, Alt+D) |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab | New, close, reopen, next tab |
-| Ctrl+Shift+Right, Ctrl+Shift+Down, Ctrl+Shift+W | Split right, split down, close pane |
+| Ctrl+\\, Ctrl+Shift+W | Open a second pane, close this one |
 | Ctrl+G, Alt+G | Flatten subfolders, thumbnails |
 | Ctrl+H, Ctrl+I | Show hidden files, show files ignored by git |
 | Ctrl+Up, Ctrl+Down, Ctrl +, Ctrl - | Item size, interface size |
@@ -94,11 +95,20 @@ skips hidden folders unless Ctrl+H is on.
 Files that git ignores are left out of lists, flattened folders and searches, and the footer says how many. Ctrl+I shows
 them, dimmed. The rules are git's own: `.gitignore` at every level, `.git/info/exclude` and your global excludes file,
 and tracked files always show. `.git` itself counts as ignored. A folder that is ignored as a whole shows everything once you open it. A list notices
-changes in its own folder; after editing a `.gitignore` further up, reload with Ctrl+R. Folder sizes and file operations on a
+changes in its own folder; after editing a `.gitignore` further up, reload with F5. Folder sizes and file operations on a
 folder include what is ignored.
 
-The target pane is the one you used last, unless you choose one; it then stays the target. With two panes it is simply the
-other one.
+There are one or two panes, side by side. Copying and moving across starts at once, since it can be undone; the only question
+is about names that are already taken. With a single pane it asks for a folder. "Copy to a folder" and "Move to a folder" in the
+command list always do.
+
+Drives come and go in the sidebar by themselves. Those that can be taken out have an eject button, which lets go of everything
+this app has open there first. They are not watched for changes, since that would keep other programs from ejecting them; they
+are read again when you come back to the window, or with F5. A mounted disc image is detached.
+
+The Recycle Bin is a place like any other: it lists what was deleted, latest first, with the folder it came from, and can be
+filtered, sorted and marked. Enter restores, Del deletes for good after asking, and the button at the top right empties it. Only bins
+on fixed drives are shown.
 
 Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that were
 replaced by a copy or move cannot be brought back.
@@ -149,6 +159,7 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `demo/search.cpp` | Query language, searching subfolders |
 | `demo/ignore.cpp` | Git's ignore rules |
 | `demo/copy.cpp` | Copying and moving, links |
+| `demo/drives.cpp` | Drives, eject, Recycle Bin |
 | `demo/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
 | `demo/main.cpp` | Panes, tabs, commands |
 

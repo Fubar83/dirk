@@ -20,7 +20,8 @@ struct Tab {
     Arr<int> view;                  // sorted and filtered indices into list->items
     Scroll scroll;
     int cursor, anchor;             // rows in view. The cursor is separate from the marks, as in Norton Commander.
-    SortColumn sort;
+    SortColumn sort, old_sort;      // old: what it was before the Recycle Bin was opened
+    bool old_asc;
     bool asc, loading, flat, editing_path;
     int zoom;                       // 0-2 rows, 3+ thumbnails
     int cols;                       // columns in the thumbnail grid, for the arrow keys
@@ -49,13 +50,11 @@ struct Tab {
 };
 
 struct Pane { u32 id; Arr<Tab*> tabs; int active; Rect rect; };
-struct Node { Node *a, *b, *up; bool down; float ratio; Pane* pane; };
-struct Place { wchar_t name[64]; wchar_t path[MAX_PATH]; wchar_t icon; float used; u64 free_bytes; bool drive; };
+struct Place { wchar_t name[64]; wchar_t path[MAX_PATH]; wchar_t icon; float used; u64 free_bytes, total; bool drive, loose; };
 
-static Node* g_root;
-static Arr<Pane*> g_panes;          // in layout order
-static Pane *g_focus, *g_prev;      // the active pane and the one before it
-static Pane* g_target;              // chosen as the target of copying and moving, or null
+static Arr<Pane*> g_panes;          // one, or two side by side
+static Pane* g_focus;               // the active one
+static float g_split = 0.5f;        // how much of the width the left one gets
 static u32 g_next_id = 1;
 static Arr<Place> g_places;
 static Arr<wchar_t*> g_bookmarks, g_recent, g_closed;
@@ -106,39 +105,42 @@ template <int N, class... A> static Str Fmt(wchar_t (&buf)[N], const wchar_t* f,
 
 // ------------------------------------------------------------------ commands
 enum Cmd : u8 {
-    cNone, cPalette, cUndo, cRedo, cTarget, cRename, cView, cEdit, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cWinMenu, cQuit,
-    cOtherPane, cSplitRight, cSplitDown, cClosePane, cSwap, cMirror, cOpenOther, cCompare,
+    cNone, cPalette, cUndo, cRedo, cRename, cView, cEdit, cCopyRight, cCopyLeft, cMoveRight, cMoveLeft, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cWinMenu, cQuit,
+    cOtherPane, cSplit, cClosePane, cSwap, cMirror, cOpenOther, cCompare,
     cNewTab, cCloseTab, cReopen, cNextTab, cPrevTab,
-    cGoTo, cGoLeft, cGoRight, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
-    cMark, cMarkAll, cInvert, cSameType, cCopy, cCut, cPaste, cDeleteKey, cCopyPath,
+    cGoTo, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
+    cMark, cMarkAll, cInvert, cSameType, cCopy, cCut, cPaste, cCopyPath,
     cOpen, cOpenTab, cExplorer, cTerminal, cProperties,
     cFlat, cSizes, cHidden, cIgnored, cGrid, cBigger, cSmaller, cSidebar, cFBar, cPerf, cAnim,
     cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts,
+    cBin, cRestore, cEmptyBin, cEject,
     cMillion, cGallery, cCount
 };
-enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2 };
+enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8 };     // InBin: a FilesOnly command that also works in the Recycle Bin
 struct CmdInfo { Cmd id; wchar_t icon; const wchar_t* name; const wchar_t* keys; int vk; u32 mods; u8 when; int vk2 = 0; };
 static const CmdInfo kCmds[] = {
     {cPalette, icon::Bolt, L"Show all commands", L"F1|Ctrl+Shift+P", VK_F1, 0, Always},
     {cRename, icon::Rename, L"Rename", L"F2", VK_F2, 0, FilesOnly},
-    {cView, icon::Eye, L"Toggle inspector", L"F3", VK_F3, 0, Always},
-    {cEdit, icon::Code, L"Edit file", L"F4", VK_F4, 0, FilesOnly},
-    {cCopyTo, icon::Copy, L"Copy to other pane", L"F5", VK_F5, 0, FilesOnly},
-    {cMoveTo, icon::Forward, L"Move to other pane", L"F6", VK_F6, 0, FilesOnly},
-    {cNewFolder, icon::NewFolder, L"New folder", L"F7", VK_F7, 0, FilesOnly},
-    {cDelete, icon::Delete, L"Delete to Recycle Bin", L"F8|Del", VK_F8, 0, FilesOnly},
+    {cView, icon::Eye, L"Toggle inspector", L"Alt+P", 'P', ModAlt, Always},
+    {cEdit, icon::Code, L"Edit file", L"Ctrl+E", 'E', ModCtrl, FilesOnly},
+    {cCopyRight, icon::Copy, L"Copy to the right pane", L"Ctrl+Right", VK_RIGHT, ModCtrl, NotTyping | FilesOnly},
+    {cCopyLeft, icon::Copy, L"Copy to the left pane", L"Ctrl+Left", VK_LEFT, ModCtrl, NotTyping | FilesOnly},
+    {cMoveRight, icon::Forward, L"Move to the right pane", L"Ctrl+Shift+Right", VK_RIGHT, ModCtrl | ModShift, NotTyping | FilesOnly},
+    {cMoveLeft, icon::Back, L"Move to the left pane", L"Ctrl+Shift+Left", VK_LEFT, ModCtrl | ModShift, NotTyping | FilesOnly},
+    {cCopyTo, icon::Copy, L"Copy to a folder\u2026", nullptr, 0, 0, FilesOnly},
+    {cMoveTo, icon::Forward, L"Move to a folder\u2026", nullptr, 0, 0, FilesOnly},
+    {cNewFolder, icon::NewFolder, L"New folder", L"Ctrl+Shift+N", 'N', ModCtrl | ModShift, FilesOnly},
+    {cDelete, icon::Delete, L"Delete to Recycle Bin", L"Del", VK_DELETE, 0, NotTyping | FilesOnly | InBin},
     {cUndo, icon::Undo, L"Undo", L"Ctrl+Z", 'Z', ModCtrl, NotTyping},
-    {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y", 'Y', ModCtrl, NotTyping},
-    {cContext, icon::More, L"Item menu", L"F9", VK_F9, 0, FilesOnly, VK_APPS},
-    {cWinMenu, icon::More, L"Windows menu", L"Shift+F9", VK_F9, ModShift, FilesOnly, VK_APPS},
-    {cQuit, icon::Close, L"Quit", L"F10", VK_F10, 0, Always},
-    {cOtherPane, icon::SplitRight, L"Switch pane", L"Tab", VK_TAB, 0, Always},
-    {cTarget, icon::Forward, L"Choose the target pane", L"Shift+Tab", VK_TAB, ModShift, Always},
-    {cSplitRight, icon::SplitRight, L"Split right", L"Ctrl+Shift+Right", VK_RIGHT, ModCtrl | ModShift, NotTyping},
-    {cSplitDown, icon::SplitDown, L"Split down", L"Ctrl+Shift+Down", VK_DOWN, ModCtrl | ModShift, NotTyping},
+    {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y|Ctrl+Shift+Z", 'Y', ModCtrl, NotTyping},
+    {cContext, icon::More, L"Item menu", L"F10", VK_F10, 0, FilesOnly | InBin, VK_APPS},
+    {cWinMenu, icon::More, L"Windows menu", L"Shift+F10", VK_F10, ModShift, FilesOnly, VK_APPS},
+    {cQuit, icon::Close, L"Quit", L"Ctrl+Q", 'Q', ModCtrl, Always},
+    {cOtherPane, icon::SplitRight, L"Switch pane", L"Tab|F6", VK_TAB, 0, Always},
+    {cSplit, icon::SplitRight, L"Open a second pane", L"Ctrl+\\", VK_OEM_5, ModCtrl, Always, VK_OEM_102},
     {cClosePane, icon::Close, L"Close pane", L"Ctrl+Shift+W", 'W', ModCtrl | ModShift, Always},
     {cSwap, icon::Refresh, L"Swap panes", L"Ctrl+U", 'U', ModCtrl, Always},
-    {cMirror, icon::Copy, L"Show this folder in other pane", L"Ctrl+E", 'E', ModCtrl, FilesOnly},
+    {cMirror, icon::Copy, L"Show this folder in other pane", L"Ctrl+Shift+E", 'E', ModCtrl | ModShift, FilesOnly},
     {cOpenOther, icon::OpenNew, L"Open folder in other pane", L"Ctrl+Enter", VK_RETURN, ModCtrl, FilesOnly},
     {cCompare, icon::Check, L"Compare panes: mark new and changed files", L"Ctrl+M", 'M', ModCtrl, FilesOnly},
     {cNewTab, icon::Add, L"New tab", L"Ctrl+T", 'T', ModCtrl, Always},
@@ -147,25 +149,22 @@ static const CmdInfo kCmds[] = {
     {cNextTab, icon::Forward, L"Next tab", L"Ctrl+Tab", VK_TAB, ModCtrl, Always},
     {cPrevTab, icon::Back, L"Previous tab", L"Ctrl+Shift+Tab", VK_TAB, ModCtrl | ModShift, Always},
     {cGoTo, icon::Search, L"Go to folder", L"Ctrl+P", 'P', ModCtrl, Always},
-    {cGoLeft, icon::Drive, L"Choose folder for first pane", L"Alt+F1", VK_F1, ModAlt, Always},
-    {cGoRight, icon::Drive, L"Choose folder for second pane", L"Alt+F2", VK_F2, ModAlt, Always},
-    {cPath, icon::Rename, L"Edit path", L"Ctrl+L", 'L', ModCtrl, FilesOnly},
-    {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly},
-    {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly},
+    {cPath, icon::Rename, L"Edit path", L"Ctrl+L|F4", 'L', ModCtrl, FilesOnly | InBin},
+    {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly | InBin},
+    {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly | InBin},
     {cUp, icon::Up, L"Up one folder", L"Left|Backspace", VK_UP, ModAlt, FilesOnly},
-    {cRefresh, icon::Refresh, L"Refresh", L"Ctrl+R", 'R', ModCtrl, FilesOnly},
-    {cBookmark, icon::Star, L"Bookmark this folder", L"Ctrl+D", 'D', ModCtrl, FilesOnly},
-    {cFilter, icon::Filter, L"Filter; press again to include subfolders", L"Ctrl+F", 'F', ModCtrl, FilesOnly},
+    {cRefresh, icon::Refresh, L"Refresh", L"F5|Ctrl+R", VK_F5, 0, FilesOnly | InBin},
+    {cBookmark, icon::Star, L"Bookmark this folder", L"Ctrl+D", 'D', ModCtrl, FilesOnly | InBin},
+    {cFilter, icon::Filter, L"Filter; press again to include subfolders", L"Ctrl+F|F3", 'F', ModCtrl, FilesOnly | InBin},
     {cSearch, icon::Search, L"Search subfolders", L"Ctrl+Shift+F", 'F', ModCtrl | ModShift, FilesOnly},
-    {cMark, icon::Check, L"Mark and move down", L"Ins|Space", VK_INSERT, 0, FilesOnly},
-    {cMarkAll, icon::Check, L"Mark all", L"Ctrl+A", 'A', ModCtrl, NotTyping | FilesOnly},
-    {cInvert, icon::Check, L"Invert marks", L"Num *", VK_MULTIPLY, 0, NotTyping | FilesOnly},
-    {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly},
+    {cMark, icon::Check, L"Mark and move down", L"Ins|Space", VK_INSERT, 0, FilesOnly | InBin},
+    {cMarkAll, icon::Check, L"Mark all", L"Ctrl+A", 'A', ModCtrl, NotTyping | FilesOnly | InBin},
+    {cInvert, icon::Check, L"Invert marks", L"Ctrl+Shift+A", 'A', ModCtrl | ModShift, NotTyping | FilesOnly | InBin, 0},
+    {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly | InBin},
     {cCopy, icon::Copy, L"Copy", L"Ctrl+C", 'C', ModCtrl, NotTyping | FilesOnly},
     {cCut, icon::Cut, L"Cut", L"Ctrl+X", 'X', ModCtrl, NotTyping | FilesOnly},
     {cPaste, icon::Paste, L"Paste", L"Ctrl+V", 'V', ModCtrl, NotTyping | FilesOnly},
-    {cDeleteKey, 0, nullptr, nullptr, VK_DELETE, 0, NotTyping | FilesOnly},
-    {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly},
+    {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly | InBin},
     {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly},
     {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly},
     {cExplorer, icon::Folder, L"Show in File Explorer", nullptr, 0, 0, FilesOnly},
@@ -175,11 +174,11 @@ static const CmdInfo kCmds[] = {
     {cSizes, icon::Speed, L"Calculate folder sizes", L"Ctrl+Shift+S", 'S', ModCtrl | ModShift, FilesOnly},
     {cHidden, icon::Eye, L"Show hidden files", L"Ctrl+H", 'H', ModCtrl, Always},
     {cIgnored, icon::Eye, L"Show files ignored by git", L"Ctrl+I", 'I', ModCtrl, Always},
-    {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly},
-    {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly},
-    {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly},
+    {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly | InBin},
+    {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly | InBin},
+    {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly | InBin},
     {cSidebar, icon::Sidebar, L"Toggle sidebar", L"Ctrl+B", 'B', ModCtrl, Always},
-    {cFBar, icon::List, L"Toggle function key bar", nullptr, 0, 0, Always},
+    {cFBar, icon::List, L"Toggle shortcut bar", nullptr, 0, 0, Always},
     {cPerf, icon::Speed, L"Toggle performance readout", L"Ctrl+Shift+I", 'I', ModCtrl | ModShift, Always},
     {cAnim, icon::Bolt, L"Toggle animations", nullptr, 0, 0, Always},
     {cUiBigger, icon::FontSize, L"Larger interface", L"Ctrl +", VK_OEM_PLUS, ModCtrl, Always, VK_ADD},
@@ -192,27 +191,41 @@ static const CmdInfo kCmds[] = {
     {cThemeEmber, icon::Palette, L"Theme: Ember", nullptr, 0, 0, Always},
     {cWinAccent, icon::Palette, L"Toggle Windows accent colour", nullptr, 0, 0, Always},
     {cMenuExts, icon::Check, L"Choose what the Windows menu shows", nullptr, 0, 0, FilesOnly},
+    {cBin, icon::Delete, L"Open the Recycle Bin", nullptr, 0, 0, Always},
+    {cRestore, icon::Undo, L"Restore from the Recycle Bin", L"Enter", 0, 0, BinOnly},
+    {cEmptyBin, icon::Delete, L"Empty the Recycle Bin", nullptr, 0, 0, BinOnly},
+    {cEject, icon::Eject, L"Eject this drive", nullptr, 0, 0, FilesOnly},
     {cMillion, icon::Speed, L"Open million-row table", nullptr, 0, 0, Always},
     {cGallery, icon::Palette, L"Open component gallery", nullptr, 0, 0, Always},
 };
+// Other keys for the same.
+static const struct { Cmd c; int vk; u32 mods; } kMoreKeys[] = {
+    {cPalette, 'P', ModCtrl | ModShift}, {cRedo, 'Z', ModCtrl | ModShift}, {cOtherPane, VK_F6, 0}, {cPath, VK_F4, 0}, {cPath, 'D', ModAlt},
+    {cRefresh, 'R', ModCtrl}, {cFilter, VK_F3, 0}, {cInvert, VK_MULTIPLY, 0}};
 static const CmdInfo* FindCmd(Cmd c) { for (auto& i : kCmds) if (i.id == c) return &i; return kCmds; }
 static void Exec(Ui& ui, Cmd c);
 
 // ---------------------------------------------------------------------- tabs
 static Tab& Cur(Pane* p = nullptr) { if (!p) p = g_focus; return *p->tabs[p->active]; }
-static bool IsFiles(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files; }
+static bool InBinTab(const Tab& t) { return t.kind == Kind::Files && IsBin(t.path); }
+static bool IsFiles(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files && !InBinTab(Cur(p)); }
+static bool Allowed(const CmdInfo& c, const Tab& t) {
+    bool bin = InBinTab(t);
+    if (c.when & BinOnly) return bin;
+    if (c.id == cEject && !IsLoose(t.path)) return false;
+    return !(c.when & FilesOnly) || (t.kind == Kind::Files && (!bin || c.when & InBin));
+}
 static Entry* At(Tab& t, int row) { return t.list && row >= 0 && row < t.view.n ? &t.list->items[t.view[row]] : nullptr; }
 
-// Where copying and moving go: the chosen pane, or else the one used last.
-static Pane* Other() {
-    if (g_target && g_target != g_focus) return g_target;
-    if (g_prev && g_prev != g_focus) for (Pane* p : g_panes) if (p == g_prev) return p;
-    for (Pane* p : g_panes) if (p != g_focus) return p;
-    return nullptr;
+static Pane* Other() { return g_panes.n < 2 ? nullptr : g_panes[g_panes[0] == g_focus]; }
+// Copying and moving to the other pane, whichever side that is on, or to a folder to be asked for.
+static Cmd Across(bool move) {
+    if (!Other()) return move ? cMoveTo : cCopyTo;
+    bool right = g_focus == g_panes[0];
+    return move ? right ? cMoveRight : cMoveLeft : right ? cCopyRight : cCopyLeft;
 }
 static void SetFocus(Ui& ui, Pane* p) {
     if (!p || p == g_focus) return;
-    g_prev = g_focus;
     g_focus = p;
     ui.Focus(0);
 }
@@ -364,6 +377,11 @@ static void Go(Ui& ui, Tab& t, const wchar_t* path) {
     wchar_t p[kMaxPath];
     wcsncpy_s(p, path, _TRUNCATE);      // path may point into t
     FollowTrail(t, p);
+    // The Recycle Bin starts with what was deleted last.
+    if (bool in = IsBin(p); in != InBinTab(t)) {
+        if (in) { t.old_sort = t.sort; t.old_asc = t.asc; t.sort = SortDate; t.asc = false; }
+        else { t.sort = t.old_sort; t.asc = t.old_asc; }
+    }
     wcscpy_s(t.path, p);
     t.kind = Kind::Files;
     t.scroll = {};
@@ -453,67 +471,25 @@ static void CloseTab(Ui& ui, Pane* p, int i) {
 }
 
 // --------------------------------------------------------------------- panes
-static Node* LeafOf(Node* n, Pane* p) {
-    if (n->pane) return n->pane == p ? n : nullptr;
-    Node* l = LeafOf(n->a, p);
-    return l ? l : LeafOf(n->b, p);
+static Pane* NewPane(bool before = false) {
+    Pane* p = (Pane*)calloc(1, sizeof(Pane));
+    if (!p) abort();
+    p->id = g_next_id++;
+    g_panes.Insert(before ? 0 : g_panes.n, p);
+    return p;
 }
-static void CollectPanes(Node* n) {
-    if (n->pane) g_panes.Push(n->pane);
-    else { CollectPanes(n->a); CollectPanes(n->b); }
-}
-static Node* NewLeaf(Node* up) {
-    Node* n = (Node*)calloc(1, sizeof(Node));
-    if (!n) abort();
-    n->pane = (Pane*)calloc(1, sizeof(Pane));
-    if (!n->pane) abort();
-    n->pane->id = g_next_id++;
-    n->up = up;
-    return n;
-}
-static Pane* SplitPane(Pane* p, bool down, bool before = false) {
-    Node* leaf = LeafOf(g_root, p);
-    Node* keep = (Node*)calloc(1, sizeof(Node));
-    if (!keep) abort();
-    keep->pane = p;
-    keep->up = leaf;
-    Node* fresh = NewLeaf(leaf);
-    leaf->pane = nullptr;
-    leaf->down = down;
-    leaf->ratio = 0.5f;
-    leaf->a = before ? fresh : keep;
-    leaf->b = before ? keep : fresh;
-    g_panes.Clear();
-    CollectPanes(g_root);
-    return fresh->pane;
-}
-// Removes panes whose last tab was closed; the neighbour takes over the space.
+// Removes a pane whose last tab was closed; the other one takes over the space.
 static void PrunePanes(Ui& ui) {
-    for (int i = 0; i < g_panes.n; i++) {
+    for (int i = g_panes.n; i--;) {
         Pane* p = g_panes[i];
         if (p->tabs.n) continue;
-        Node* leaf = LeafOf(g_root, p);
-        if (!leaf->up) { ui.Quit(); return; }
-        Node* up = leaf->up;
-        Node* rest = up->a == leaf ? up->b : up->a;
-        Node* above = up->up;
-        *up = *rest;
-        up->up = above;
-        if (up->a) { up->a->up = up; up->b->up = up; }
-        free(rest);
-        free(leaf);
+        if (g_panes.n == 1) { ui.Quit(); return; }
+        g_panes.Remove(i);
+        if (g_focus == p) g_focus = g_panes[0];
         p->tabs.Free();
         free(p);
-        g_panes.Clear();
-        CollectPanes(g_root);
-        if (g_prev == p) g_prev = nullptr;
-        if (g_target == p || g_panes.n < 3) g_target = nullptr;
-        if (g_focus == p) {
-            g_focus = g_panes[0];
-            for (Pane* q : g_panes) if (q == g_prev) g_focus = q;
-        }
+        g_split = 0.5f;
         ui.Redraw();
-        i = -1;
     }
 }
 
@@ -536,6 +512,18 @@ static u64 HashName(Str s) {
     for (wchar_t c : s) h = (h ^ FoldCase(c)) * 0x100000001b3ull;
     return h;
 }
+
+// Where an item really is: for something in the Recycle Bin, not the path it is shown with.
+static void RealPath(const Listing& l, const Entry& e, wchar_t (&out)[kMaxPath]) {
+    if (l.bin) wcscpy_s(out, l.names.data + l.real[int(&e - l.items.data)]);
+    else {
+        size_t n = wcslen(l.path);
+        Str name = l.Name(e);
+        _snwprintf_s(out, _TRUNCATE, L"%s%s%.*s", l.path, n && l.path[n - 1] == '\\' ? L"" : L"\\", (int)name.size(), name.data());
+    }
+}
+// The same path may be in the bin several times.
+static u64 HashItem(const Listing& l, const Entry& e) { return HashName(l.bin ? Str{l.names.data + l.real[int(&e - l.items.data)]} : l.Name(e)); }
 
 static bool HasHash(const Arr<u64>& sorted, u64 h) {
     int lo = 0, hi = sorted.n;
@@ -571,11 +559,11 @@ static void OnListing(Ui& ui, Listing* l) {
     int row = t->cursor;
     bool same = t->list && !wcscmp(t->list->path, l->path) && t->list->flat == l->flat;
     if (same) {
-        for (Entry& e : t->list->items) if (e.marked) marks.Push(HashName(t->list->Name(e)));
-        if (Entry* e = At(*t, t->cursor)) at = HashName(t->list->Name(*e));
+        for (Entry& e : t->list->items) if (e.marked) marks.Push(HashItem(*t->list, e));
+        if (Entry* e = At(*t, t->cursor)) at = HashItem(*t->list, *e);
     }
     Sort(marks.data, marks.n, [](auto a, auto b) { return a < b; });
-    if (marks.n) for (Entry& e : l->items) e.marked = HasHash(marks, HashName(l->Name(e))) && (g_ignored || !e.ignored);
+    if (marks.n) for (Entry& e : l->items) e.marked = HasHash(marks, HashItem(*l, e)) && (g_ignored || !e.ignored);
     marks.Free();
     if (!l->flat) FillSizes(*l, t->batch != nullptr);
     FreeMsg(t->list);
@@ -587,7 +575,7 @@ static void OnListing(Ui& ui, Listing* l) {
     if (same) t->cursor = Clamp(row, t->view.n ? 0 : -1, t->view.n - 1);
     if (at || t->reselect[0]) for (int i = 0; i < t->view.n; i++) {
         Str n = l->Name(l->items[t->view[i]]);
-        if (t->reselect[0] ? n.size() == wcslen(t->reselect) && !_wcsnicmp(n.data(), t->reselect, n.size()) : HashName(n) == at) { t->cursor = i; break; }
+        if (t->reselect[0] ? n.size() == wcslen(t->reselect) && !_wcsnicmp(n.data(), t->reselect, n.size()) : HashItem(*l, l->items[t->view[i]]) == at) { t->cursor = i; break; }
     }
     if (same && renaming >= 0) t->renaming = t->cursor;
     t->anchor = t->cursor;
@@ -648,6 +636,9 @@ static void OnSearch(Ui& ui, SearchMsg* m) {
     if (l.truncated && !Narrows(t->base, q)) SyncSearch(ui, *t);
 }
 
+static void SetDrives(const DriveInfo* d, int n);
+static u32 DriveMask() { u32 m = 0; for (Place& p : g_places) if (p.drive) m |= 1u << (FoldCase(p.path[0]) - 'a'); return m; }
+
 static void OnPost(Ui& ui, void* msg) {
     Msg* m = (Msg*)msg;
     switch (m->kind) {
@@ -681,11 +672,27 @@ static void OnPost(Ui& ui, void* msg) {
         if (((PreviewMsg*)m)->gen == g_preview_gen) { FreeMsg(g_preview); g_preview = (PreviewMsg*)m; return; }
         break;
     case MsgKind::Search: OnSearch(ui, (SearchMsg*)m); break;
+    case MsgKind::Drives: {
+        u32 was = DriveMask();
+        SetDrives(((DrivesMsg*)m)->drives, ((DrivesMsg*)m)->n);
+        // Tabs on a drive that came or went look again.
+        u32 changed = was ^ DriveMask();
+        for (Pane* p : g_panes) for (Tab* t : p->tabs)
+            if (t->kind == Kind::Files && t->path[1] == ':' && changed >> ((FoldCase(t->path[0]) - 'a') & 31) & 1) { EndBatch(*t); t->changed_at = ui.time - 1; }
+        break;
+    }
+    case MsgKind::Eject: {
+        EjectMsg* x = (EjectMsg*)m;
+        wchar_t b[120];
+        ui.Toast(Fmt(b, x->ok ? L"Drive %c: can be taken out now" : x->busy ? L"Drive %c: is still being used by a program, so it was not ejected" : L"Windows could not eject drive %c:", x->letter), x->ok ? icon::Eject : icon::Info);
+        ReadDrives(true);
+        break;
+    }
     case MsgKind::Done: {
         DoneMsg* d = (DoneMsg*)m;
-        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed", L"Created"};
-        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create"};
-        static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating"};
+        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed", L"Created", L"Restored", L"Deleted"};
+        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create", L"restore", L"delete"};
+        static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating", L"restoring", L"deleting"};
         wchar_t b[200];
         if (d->clashes) { g_clashes.Push(d); return; }
         g_ops_running--;
@@ -705,7 +712,7 @@ static void OnPost(Ui& ui, void* msg) {
         else if (d->aborted) ui.Toast(steps ? L"Stopped before finishing. Ctrl+Z undoes what was done" : L"Stopped, and nothing was changed", icon::Info);
         else if (d->inside) ui.Toast(L"A folder can't go inside itself", icon::Info);
         else if (d->lost) ui.Toast(Fmt(b, L"%s %d %s, but %d %s inside could not be kept", d->turn == Turn::First ? done[(int)d->op] : L"Finished", d->count, noun, d->lost, d->lost == 1 ? L"link" : L"links"), icon::Info);
-        else if (d->kept) ui.Toast(Fmt(b, L"%d %s could not be %s completely, so the originals are still there", d->kept, d->kept == 1 ? L"item" : L"items", d->op == Op::Move ? L"moved" : L"replaced"), icon::Info);
+        else if (d->kept) ui.Toast(Fmt(b, L"%d %s could not be %s", d->kept, d->kept == 1 ? L"item" : L"items", d->op == Op::Move ? L"moved completely, so the originals are still there" : d->op == Op::Erase ? L"deleted" : d->op == Op::Restore ? L"restored" : L"replaced"), icon::Info);
         else if (d->turn == Turn::First && d->gone) ui.Toast(Fmt(b, L"%d %s no longer there", d->gone, d->gone == 1 ? L"item was" : L"items were"), icon::Info);
         else if (d->here && !steps) ui.Toast(L"Already in that folder", icon::Info);
         else if (d->turn == Turn::First && !steps && !d->hr && (d->op == Op::Copy || d->op == Op::Move) && !replaced) ui.Toast(L"Nothing was changed", icon::Info);
@@ -717,6 +724,7 @@ static void OnPost(Ui& ui, void* msg) {
             else ui.Toast(Fmt(b, L"%s %s %d %s", verb, doing[(int)d->op], d->count, noun), icon::Undo);
         } else ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it" : L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files) t->changed_at = ui.time - 1;
+        ReadDrives(false);      // for the free space
         break;
     }
     }
@@ -736,6 +744,25 @@ static void AddPlace(const wchar_t* name, const KNOWNFOLDERID& id, wchar_t icon)
     CoTaskMemFree(p);
 }
 
+static void SetDrives(const DriveInfo* d, int n) {
+    int keep = 0;
+    for (Place& p : g_places) if (!p.drive) g_places[keep++] = p;
+    g_places.n = keep;
+    for (int i = 0; i < n; i++) {
+        Place p{};
+        if (d[i].loose && d[i].label[0]) Fmt(p.name, L"%c: %s", d[i].letter, d[i].label);       // the letter first: long names are cut off
+        else Fmt(p.name, L"Drive %c:", d[i].letter);
+        Fmt(p.path, L"%c:\\", d[i].letter);
+        p.icon = icon::Drive;
+        p.used = d[i].used;
+        p.free_bytes = d[i].free;
+        p.total = d[i].total;
+        p.drive = true;
+        p.loose = d[i].loose;
+        g_places.Push(p);
+    }
+}
+
 static void FindPlaces() {
     AddPlace(L"Home", FOLDERID_Profile, icon::Home);
     AddPlace(L"Desktop", FOLDERID_Desktop, icon::Desktop);
@@ -744,22 +771,13 @@ static void FindPlaces() {
     AddPlace(L"Pictures", FOLDERID_Pictures, icon::Photo);
     AddPlace(L"Music", FOLDERID_Music, icon::Music);
     AddPlace(L"Videos", FOLDERID_Videos, icon::Video);
-    DWORD mask = GetLogicalDrives();
-    for (int i = 0; i < 26; i++) {
-        if (!(mask >> i & 1)) continue;
-        wchar_t root[] = {wchar_t('A' + i), ':', '\\', 0};
-        if (GetDriveTypeW(root) != DRIVE_FIXED) continue;      // never block the UI on network or removable media
-        ULARGE_INTEGER avail, total, free_all;
-        if (!GetDiskFreeSpaceExW(root, &avail, &total, &free_all) || !total.QuadPart) continue;
-        Place p{};
-        swprintf_s(p.name, L"Drive %c:", 'A' + i);
-        wcscpy_s(p.path, root);
-        p.icon = icon::Drive;
-        p.used = 1 - (float)((double)free_all.QuadPart / total.QuadPart);
-        p.free_bytes = avail.QuadPart;
-        p.drive = true;
-        g_places.Push(p);
-    }
+    Place bin{};
+    wcscpy_s(bin.name, kBin);
+    wcscpy_s(bin.path, kBin);
+    bin.icon = icon::Delete;
+    g_places.Push(bin);
+    DriveInfo d[26];
+    SetDrives(d, FixedDrives(d));       // the others follow from another thread: they may take a while to answer
 }
 
 // --------------------------------------------------------------------- icons
@@ -818,7 +836,7 @@ static void FileIcon(Ui& ui, Rect r, const Listing& l, const Entry& e, int size,
     Img s = ui.Image(r, key, 0, alpha);
     if (s == Img::Missing) {
         wchar_t p[kMaxPath];
-        JoinPath(l.path, l.Name(e), p);
+        RealPath(l, e, p);
         RequestImage(key, p, px, false);
     }
     if (s != Img::Ready) {
@@ -840,7 +858,7 @@ static bool Thumb(Ui& ui, Rect r, const Listing& l, const Entry& e, int size, fl
     Img s = ui.Image(r, key, 2, alpha);
     if (s == Img::Missing) {
         wchar_t p[kMaxPath];
-        JoinPath(l.path, l.Name(e), p);
+        RealPath(l, e, p);
         RequestImage(key, p, px, true);
     }
     return s == Img::Ready;
@@ -860,6 +878,7 @@ static bool DrawPathIcon(Ui& ui, Rect r, const wchar_t* path) {
 static void Open(Ui& ui, Tab& t, int row) {
     Entry* e = At(t, row);
     if (!e) return;
+    if (t.list->bin) { Exec(ui, cRestore); return; }
     wchar_t p[kMaxPath];
     JoinPath(t.path, t.list->Name(*e), p);
     if (e->dir) Navigate(ui, t, p);
@@ -902,6 +921,26 @@ static int Targets(Tab& t, Arr<wchar_t>& out) {
     return n;
 }
 
+// The same for the Recycle Bin, as pairs of the present and the original path.
+static int BinTargets(Tab& t, Arr<wchar_t>& out, bool all) {
+    int n = 0;
+    auto add = [&](Entry& e) {
+        wchar_t p[kMaxPath];
+        RealPath(*t.list, e, p);
+        int len = (int)wcslen(p) + 1;
+        memcpy(out.Grow(len), p, len * sizeof(wchar_t));
+        Str was = t.list->Name(e);
+        memcpy(out.Grow((int)was.size()), was.data(), was.size() * sizeof(wchar_t));
+        out.Push(0);
+        n++;
+    };
+    if (!t.list || !t.list->bin) return 0;
+    if (all || t.marked) { for (Entry& e : t.list->items) if (all || e.marked) add(e); }
+    else if (Entry* e = At(t, t.cursor)) add(*e);
+    out.Push(0);
+    return n;
+}
+
 static void Describe(const wchar_t* verb, int n, const wchar_t* paths) {
     const wchar_t* name = wcsrchr(paths, L'\\');
     if (n == 1) Fmt(g_op_title, L"%s \u201C%.90s\u201D", verb, name ? name + 1 : paths);
@@ -921,9 +960,20 @@ static void AskOp(Ui& ui, Tab& t, Op op) {
     }
     Pane* o = Other();
     Describe(op == Op::Copy ? L"Copy" : L"Move", g_op_count, g_op_paths.data);
-    wcscpy_s(g_op_detail, IsFiles(o) ? g_panes.n > 2 ? L"To the target pane:" : L"To the other pane:" : L"To this folder:");
+    wcscpy_s(g_op_detail, L"To this folder:");
     g_edit.Set(IsFiles(o) ? Cur(o).path : t.path);
     ui.OpenDialog(kConfirm, &g_edit);
+}
+
+static void AskErase(Ui& ui, Tab& t, bool all) {
+    g_op_paths.Clear();
+    g_op_count = BinTargets(t, g_op_paths, all);
+    if (!g_op_count) { if (all) ui.Toast(L"The Recycle Bin is empty", icon::Info); return; }
+    g_op = Op::Erase;
+    if (all) Fmt(g_op_title, g_op_count == 1 ? L"Empty the Recycle Bin: %d item" : L"Empty the Recycle Bin: %d items", g_op_count);
+    else Describe(L"Permanently delete", g_op_count, g_op_count == 1 ? g_op_paths.data + wcslen(g_op_paths.data) + 1 : g_op_paths.data);
+    wcscpy_s(g_op_detail, L"This can't be undone.");
+    ui.OpenDialog(kConfirm);
 }
 
 static void GiveOp(Ui& ui, Op op, const wchar_t* arg, void* token = nullptr) {     // hands g_op_paths to the worker
@@ -1020,20 +1070,31 @@ static void WindowsMenu(Ui& ui, bool folder, Vec2 at) {
 
 static bool Skipped(const wchar_t* id) { for (wchar_t* s : g_skip) if (!_wcsicmp(s, id)) return true; return false; }
 
+static void Eject(Ui& ui, wchar_t letter) {
+    if (g_ops_running) { ui.Toast(L"Wait until the current file operation is done", icon::Info); return; }
+    // Nothing of ours may still be reading there.
+    for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && FoldCase(t->path[0]) == FoldCase(letter) && t->path[1] == ':') { EndBatch(*t); EndJob(*t); Unwatch(*t); }
+    wchar_t b[64];
+    ui.Toast(Fmt(b, L"Ejecting drive %c:\u2026", letter), icon::Eject);
+    EjectDrive(letter);
+}
+
 static void Exec(Ui& ui, Cmd c) {
     if (!g_focus->tabs.n) return;
     Tab& t = Cur();
-    const CmdInfo& info = *FindCmd(c == cDeleteKey ? cDelete : c);
-    if (info.when & FilesOnly && t.kind != Kind::Files) return;
+    const CmdInfo& info = *FindCmd(c);
+    if (!Allowed(info, t)) return;
+    bool bin = InBinTab(t);
+    if (bin && (!t.list || !t.list->bin) && c != cBack && c != cForward && info.when & (FilesOnly | BinOnly)) return;      // still loading
     Entry* e = At(t, t.cursor);
     Pane* other = Other();
     wchar_t p[kMaxPath];
-    if (e) JoinPath(t.path, t.list->Name(*e), p);
+    if (e && bin) Fmt(p, L"%.*s", (int)e->len, t.list->Name(*e).data());
+    else if (e) JoinPath(t.path, t.list->Name(*e), p);
     const wchar_t* here = t.path[0] ? t.path : g_places[0].path;
 
     switch (c) {
     case cPalette: ui.OpenPalette(kCmdPalette, g_pal); break;
-    case cGoLeft: case cGoRight: SetFocus(ui, g_panes[c == cGoLeft ? 0 : Min(1, g_panes.n - 1)]); [[fallthrough]];
     case cGoTo: ui.OpenPalette(kGoTo, g_pal); break;
     case cRename:
         if (!e) break;
@@ -1056,13 +1117,34 @@ static void Exec(Ui& ui, Cmd c) {
             ShellExecuteW(ui.hwnd, nullptr, L"notepad.exe", q, t.path, SW_SHOWNORMAL);
         }
         break;
+    case cCopyRight: case cCopyLeft: case cMoveRight: case cMoveLeft: {
+        bool right = c == cCopyRight || c == cMoveRight, move = c == cMoveRight || c == cMoveLeft;
+        if (!other) { AskOp(ui, t, move ? Op::Move : Op::Copy); break; }
+        const wchar_t *side = right ? L"right" : L"left", *arrow = right ? L"Left" : L"Right";
+        wchar_t b[120];
+        if (c != Across(move)) { ui.Toast(Fmt(b, L"These are on the %s already. Use the %s key instead", side, arrow), icon::Info); break; }
+        if (!IsFiles(other)) { ui.Toast(Fmt(b, L"Open a folder on the %s first", side), icon::Info); break; }
+        if (!_wcsicmp(t.path, Cur(other).path)) { ui.Toast(L"Both panes show the same folder", icon::Info); break; }
+        g_op_paths.Clear();
+        if ((g_op_count = Targets(t, g_op_paths)) == 0) break;
+        GiveOp(ui, move ? Op::Move : Op::Copy, Cur(other).path);        // at once: it can be undone
+        ClearMarks(t);
+        break;
+    }
     case cCopyTo: AskOp(ui, t, Op::Copy); break;
     case cMoveTo: AskOp(ui, t, Op::Move); break;
-    case cDelete: case cDeleteKey: AskOp(ui, t, Op::Delete); break;
+    case cDelete: if (bin) AskErase(ui, t, false); else AskOp(ui, t, Op::Delete); break;
+    case cBin: if (t.kind == Kind::Files) { if (!bin) Navigate(ui, t, kBin); } else NewTab(ui, g_focus, Kind::Files, kBin); break;
+    case cRestore:
+        g_op_paths.Clear();
+        if ((g_op_count = BinTargets(t, g_op_paths, false)) != 0) { GiveOp(ui, Op::Restore, nullptr); ClearMarks(t); }
+        break;
+    case cEmptyBin: AskErase(ui, t, true); break;
+    case cEject: Eject(ui, t.path[0]); break;
     case cNewFolder: g_edit.Set(L"New folder"); ui.OpenDialog(kNewFolder, &g_edit); break;
     case cContext: {
         ui.OpenMenu(kContext, CursorPlace(t));
-        WarmShellMenu(t.path, g_skip);
+        if (!bin) WarmShellMenu(t.path, g_skip);
         break;
     }
     case cWinMenu: WindowsMenu(ui, !e, CursorPlace(t)); break;
@@ -1077,20 +1159,11 @@ static void Exec(Ui& ui, Cmd c) {
         });
         break;
     case cUndo: case cRedo: Undo(ui, c == cRedo); break;
-    case cTarget: {
-        if (g_panes.n < 3) { ui.Toast(L"With three or more panes, this chooses where F5 and F6 send files", icon::Info); break; }
-        int at = 0;
-        for (int i = 0; i < g_panes.n; i++) if (g_panes[i] == other) at = i;
-        do at = (at + 1) % g_panes.n; while (g_panes[at] == g_focus);
-        g_target = g_panes[at];
-        break;
-    }
     case cQuit: ui.Quit(); break;
-    case cOtherPane:
-        for (int i = 0; i < g_panes.n; i++) if (g_panes[i] == g_focus) { SetFocus(ui, g_panes[(i + 1) % g_panes.n]); break; }
-        break;
-    case cSplitRight: case cSplitDown: {
-        Pane* n = SplitPane(g_focus, c == cSplitDown);
+    case cOtherPane: SetFocus(ui, other); break;
+    case cSplit: {
+        if (other) { ui.Toast(L"There are two panes already. Ctrl+Shift+W closes this one", icon::Info); break; }
+        Pane* n = NewPane();
         NewTab(ui, n, Kind::Files, here);
         SetFocus(ui, n);
         break;
@@ -1110,8 +1183,7 @@ static void Exec(Ui& ui, Cmd c) {
     case cMirror: case cOpenOther: {
         const wchar_t* dir = c == cOpenOther && e && e->dir ? p : t.path;
         if (!other) {
-            Pane* n = SplitPane(g_focus, false);
-            NewTab(ui, n, Kind::Files, dir);
+            NewTab(ui, NewPane(), Kind::Files, dir);
         } else if (IsFiles(other)) Navigate(ui, Cur(other), dir);
         else NewTab(ui, other, Kind::Files, dir);
         break;
@@ -1169,7 +1241,7 @@ static void Exec(Ui& ui, Cmd c) {
         }
         break;
     case cFilter:
-        if (!ui.IsFocused(FilterId(t))) { ui.Focus(FilterId(t)); break; }
+        if (!ui.IsFocused(FilterId(t)) || bin) { ui.Focus(FilterId(t)); break; }
         [[fallthrough]];
     case cSearch:
         t.search = !t.search || (c == cSearch && !ui.IsFocused(FilterId(t)));
@@ -1284,7 +1356,11 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     bool star = IsBookmark(t.path);
     if (ui.IconButton(r.CutLeft(26), star ? icon::StarFill : icon::Star, star ? L"Remove bookmark (Ctrl+D)" : L"Bookmark this folder (Ctrl+D)", true, 12)) Exec(ui, cBookmark);
     r.CutLeft(4);
-    if (ui.IconButton(r.CutRight(26), icon::More, L"Item menu (F9)", true, 12)) ui.OpenMenu(kContext, {r.x1 + 26, r.y1 + 4});
+    if (InBinTab(t)) {
+        if (ui.IconButton(r.CutRight(26), icon::Delete, L"Empty the Recycle Bin", t.list && t.list->bin && t.list->items.n, 12)) Exec(ui, cEmptyBin);
+        if (ui.IconButton(r.CutRight(26), icon::Undo, L"Restore (Enter)", t.cursor >= 0, 12)) Exec(ui, cRestore);
+    }
+    if (ui.IconButton(r.CutRight(26), icon::More, L"Item menu (F10)", true, 12)) ui.OpenMenu(kContext, {r.x1 + 26, r.y1 + 4});
     if (ui.IconButton(r.CutRight(26), t.zoom < 3 ? icon::Grid : icon::List, t.zoom < 3 ? L"Thumbnails (Alt+G)" : L"Details (Alt+G)", true, 12)) Exec(ui, cGrid);
     r.CutRight(4);
 
@@ -1354,27 +1430,46 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     }
 }
 
+static void Eject(Ui& ui, wchar_t letter);
 static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_t* path, wchar_t glyph, const Place* drive) {
     const Theme& th = ui.theme;
     Tab& t = Cur();
+    // The button lies on the row, so it has to ask for the mouse first.
+    bool loose = drive && drive->loose, eject = false;
+    Rect button = Rect{row.x1 - 28, row.y0, row.x1 - 4, row.y1}.Center(24, 24);
+    if (loose) eject = ui.Interact(ui.MakeId(id + 0x10000), button).clicked;
     Signal s = ui.Interact(ui.MakeId(id), row);
     bool here = t.kind == Kind::Files && !_wcsicmp(t.path, path);
     if (here) ui.Fill(row, th.selection);
     else if (s.hot) ui.Fill(row, s.held ? th.press : th.hover);
     if (g_dropping && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
+    if (loose) {
+        bool over = button.Contains(ui.mouse);
+        wchar_t tip[40];
+        if (over) ui.Fill(button, th.press, 3);
+        ui.Icon(button, icon::Eject, 12, over ? th.text : th.muted);
+        Signal hint{};
+        hint.hot = over;
+        ui.Tooltip(hint, 0, Fmt(tip, L"Eject drive %c:", path[0]));
+        if (eject) Eject(ui, path[0]);
+    }
     Rect in = row;
     in.CutLeft(26);
-    in.CutRight(8);
+    in.CutRight(loose ? 4.0f : 8.0f);
+    if (loose) in.CutRight(28);
     Rect ic = in.CutLeft(16);
     in.CutLeft(8);
     if (!DrawPathIcon(ui, ic, path)) ui.Icon(ic, glyph, 13, th.muted);
     if (drive) {
         wchar_t sz[32], txt[48];
-        Str f = FormatSize(drive->free_bytes, sz);
+        bool full = loose && !drive->free_bytes;        // a disc: nothing is ever free, so that says little
+        Str f = FormatSize(full ? drive->total : drive->free_bytes, sz);
         Rect top{in.x0, row.y0 + 2, in.x1, row.y1 - 8};
-        ui.Text(top, Fmt(txt, L"%.*s free", (int)f.size(), f.data()), {Font::Text, 11}, th.faint, Align::Right);
+        Str space = Fmt(txt, full ? L"%.*s" : L"%.*s free", (int)f.size(), f.data());
+        ui.Text(top, space, {Font::Text, 11}, th.faint, Align::Right);
+        top.CutRight(ui.TextWidth(space, {Font::Text, 11}) + 6);
         ui.Text(top, name, {Font::Text, 12}, th.text);
-        ui.Progress({in.x0, row.y1 - 8, in.x1, row.y1 - 5}, drive->used, drive->used > 0.9f ? th.danger : th.accent);
+        ui.Progress({in.x0, row.y1 - 8, in.x1, row.y1 - 5}, drive->used, full ? th.faint : drive->used > 0.9f ? th.danger : th.accent);
     } else ui.Text(in, name, {Font::Text, 12}, here || s.hot ? th.text : Mix(th.muted, th.text, 0.5f));
     if (s.clicked) {
         if (t.kind == Kind::Files) { if (!here) Navigate(ui, t, path); }
@@ -1466,7 +1561,7 @@ static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
         }
         if (s.double_clicked && !mods) { ClearMarks(t); Open(ui, t, i); return true; }
     }
-    if (s.held && !g_drag.from && !mods && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
+    if (s.held && !t.list->bin && !g_drag.from && !mods && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
         Arr<wchar_t> paths;
         if (Targets(t, paths)) { g_drag.from = &t; ui.DragFiles(paths); }
         else paths.Free();
@@ -1476,8 +1571,9 @@ static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
         if (!e.marked) ClearMarks(t);
         t.cursor = t.anchor = i;
         if (mods & ModShift) WindowsMenu(ui, false, ui.mouse);
-        else { ui.OpenMenu(kContext, ui.mouse); WarmShellMenu(t.path, g_skip); }
+        else { ui.OpenMenu(kContext, ui.mouse); if (!t.list->bin) WarmShellMenu(t.path, g_skip); }
     }
+    if (t.list->bin) return false;
     if (s.middle_clicked && e.dir) {
         wchar_t p[kMaxPath];
         JoinPath(t.path, t.list->Name(e), p);
@@ -1542,6 +1638,7 @@ static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
                                     {{L"Name", 0, 120}, {L"Modified", 122, 70}, {L"Size", 68, 50, Align::Right}},
                                     {{L"Name", 0, 100}, {L"Size", 68, 50, Align::Right}}};
         static const u8 kinds[3][4] = {{SortName, SortDate, SortType, SortSize}, {SortName, SortDate, SortSize}, {SortName, SortSize}};
+        for (auto& c : cols) c[1].title = &c == &cols[2] ? c[1].title : t.list && t.list->bin ? L"Deleted" : L"Modified";
         int set = r.W() > 520 ? 0 : r.W() > 380 ? 1 : 2, count = 4 - set, at = -1;
         for (int i = 0; i < count; i++) if (kinds[set][i] == t.sort) at = i;
         Rect head = r.CutTop(24);
@@ -1666,16 +1763,23 @@ message:
         if (ui.time - t.load_started > 0.15) EmptyState(ui, r, icon::Folder, L"Loading\u2026", t.path);
         else ui.WakeIn(0.16);
     } else if (t.list->error) {
+        if (t.path[1] == ':' && !(DriveMask() >> ((FoldCase(t.path[0]) - 'a') & 31) & 1)) {
+            wchar_t b[64];
+            EmptyState(ui, r, icon::Drive, Fmt(b, L"Drive %c: is not connected", t.path[0]), L"This folder comes back when the drive does.");
+            return;
+        }
         bool denied = t.list->error == ERROR_ACCESS_DENIED;
         EmptyState(ui, r, denied ? icon::Lock : icon::Folder, denied ? L"You don't have access to this folder" : L"This folder can't be opened",
                    denied ? L"Run as an administrator, or pick another folder." : L"It may have been moved, renamed or deleted.");
-    } else if (t.job || t.unsorted) EmptyState(ui, r, icon::Search, L"Searching\u2026", t.path);
+    } else if (t.list->bin && !t.filter.len) EmptyState(ui, r, icon::Delete, L"The Recycle Bin is empty", L"What you delete can be restored from here.");
+    else if (t.list->bin) EmptyState(ui, r, icon::Search, L"No matches", L"Press Esc to show everything in the Recycle Bin.");
+    else if (t.job || t.unsorted) EmptyState(ui, r, icon::Search, L"Searching\u2026", t.path);
     else if (t.filter.len && t.search) EmptyState(ui, r, icon::Search, L"No matches",
         t.list->skipped ? g_hidden ? L"Files ignored by git were skipped. Ctrl+I includes them." : L"Hidden and git-ignored files were skipped. Ctrl+H and Ctrl+I include them." :
         g_hidden ? L"Press Esc to leave the search." : L"Hidden folders were skipped. Ctrl+H includes them.");
     else if (t.filter.len) EmptyState(ui, r, icon::Search, L"No matches in this folder", L"Press Ctrl+F to search subfolders too.");
     else if (t.list->ignored) EmptyState(ui, r, icon::Folder, L"Git ignores everything in this folder", L"Press Ctrl+I to show it.");
-    else EmptyState(ui, r, icon::Folder, L"This folder is empty", L"Press F7 to create a folder in it.");
+    else EmptyState(ui, r, icon::Folder, L"This folder is empty", L"Press Ctrl+Shift+N to create a folder in it.");
 }
 
 static constexpr float kRow = 24;
@@ -1817,7 +1921,11 @@ static void ListKeys(Ui& ui, Tab& t) {
             if (ui.Key(VK_HOME, m)) by = -t.view.n;
             if (ui.Key(VK_END, m)) by = t.view.n;
         }
-        if (by) MoveCursor(ui, t, t.cursor < 0 ? 0 : t.cursor + by, m);
+        if (by) {
+            // From the filter into the list, where keys act on files. Typing on goes back to the filter.
+            if (filtering) { ui.Focus(0); filtering = false; }
+            MoveCursor(ui, t, t.cursor < 0 ? 0 : t.cursor + by, m);
+        }
     }
     if (ui.Key(VK_RETURN)) {
         if (filtering) ui.Focus(0);
@@ -1840,7 +1948,7 @@ static void ListKeys(Ui& ui, Tab& t) {
     if (!grid) {
         Entry* e = At(t, t.cursor);
         if (ui.Key(VK_LEFT)) { Exec(ui, cUp); return; }
-        if (ui.Key(VK_RIGHT) && e && e->dir) { Open(ui, t, t.cursor); return; }
+        if (ui.Key(VK_RIGHT) && e && e->dir && !t.list->bin) { Open(ui, t, t.cursor); return; }
     }
     if (ui.Key(VK_SPACE)) { Exec(ui, cMark); return; }
     // Typing anywhere starts filtering; the field picks the characters up when it is drawn this frame.
@@ -1855,13 +1963,19 @@ static void Shortcuts(Ui& ui) {
     bool numpad = false;
     for (const CmdInfo& c : kCmds) {
         if (!c.vk || (typing && c.when & NotTyping)) continue;
-        if (c.when & FilesOnly && Cur().kind != Kind::Files) continue;
+        if (!Allowed(c, Cur())) continue;
         if (!ui.Key(c.vk, c.mods) && !(c.vk2 && ui.Key(c.vk2, c.mods))) continue;
-        numpad |= c.vk == VK_ADD || c.vk == VK_MULTIPLY;
+        numpad |= c.vk == VK_ADD;
         Exec(ui, c.id);
         if (!g_focus->tabs.n) return;
     }
-    if (ui.Key('P', ModCtrl | ModShift)) Exec(ui, cPalette);
+    for (auto& k : kMoreKeys) {
+        const CmdInfo& c = *FindCmd(k.c);
+        if ((typing && c.when & NotTyping) || !Allowed(c, Cur()) || !ui.Key(k.vk, k.mods)) continue;
+        numpad |= k.vk == VK_MULTIPLY;
+        Exec(ui, k.c);
+        if (!g_focus->tabs.n) return;
+    }
     if (!typing) for (int i = 0; i < 9; i++) if (ui.Key('1' + i, ModCtrl)) g_focus->active = i == 8 ? g_focus->tabs.n - 1 : Min(i, g_focus->tabs.n - 1);
     if (Cur().kind == Kind::Files && !numpad) ListKeys(ui, Cur());
 }
@@ -1872,10 +1986,17 @@ static void Popups(Ui& ui) {
     Tab& t = Cur();
 
     // Context menu: the same commands as everywhere else, with their keys beside them.
-    if (ui.IsOpen(kContext)) {
+    if (ui.IsOpen(kContext) && InBinTab(t)) {
+        bool e = At(t, t.cursor);
+        MenuItem items[] = {{icon::Undo, L"Restore", L"Enter", false, !e}, {icon::Delete, L"Delete permanently", L"Del", false, !e}, {icon::Copy, L"Copy original path", L"Ctrl+Shift+C", false, !e},
+                            {0, {}, {}, true}, {icon::Delete, L"Empty the Recycle Bin", {}, false, !t.list || !t.list->items.n}};
+        static const Cmd cmds[] = {cRestore, cDelete, cCopyPath, cNone, cEmptyBin};
+        int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
+        if (pick >= 0) { Exec(ui, cmds[pick]); return; }
+    } else if (ui.IsOpen(kContext)) {
         Entry* e = At(t, t.cursor);
         bool dir = e && e->dir;
-        static const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cEdit, cNone, cCopyTo, cMoveTo, cCopy, cCut, cPaste, cNone, cRename, cDelete,
+        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cEdit, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
                                    cNewFolder, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone, cWinMenu};
         MenuItem items[ARRAYSIZE(cmds)];
         for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
@@ -1895,7 +2016,8 @@ static void Popups(Ui& ui) {
         PaletteItem items[ARRAYSIZE(kCmds)];
         int n = 0;
         for (int i = 0; i < (int)ARRAYSIZE(kCmds); i++) {
-            if (!kCmds[i].name || kCmds[i].id == cPalette || (kCmds[i].when & FilesOnly && t.kind != Kind::Files)) continue;
+            if (!kCmds[i].name || kCmds[i].id == cPalette || !Allowed(kCmds[i], t)) continue;
+            if (Cmd c = kCmds[i].id; c >= cCopyRight && c <= cMoveLeft && c != Across(false) && c != Across(true)) continue;
             u64 m;
             int s = FuzzyMatch(kCmds[i].name, g_pal.query.View(), &m);
             if (s >= 0) hits[n++] = {s, i, m};
@@ -1994,7 +2116,7 @@ static void Popups(Ui& ui) {
         }
     }
 
-    bool del = g_op == Op::Delete;
+    bool del = g_op == Op::Delete || g_op == Op::Erase;
     int r = ui.Dialog(kConfirm, g_op_title, g_op_detail, del ? L"Delete" : g_op == Op::Copy ? L"Copy" : L"Move", del ? nullptr : &g_edit, del);
     if (r == 1) { GiveOp(ui, g_op, del ? nullptr : g_edit.data); ClearMarks(t); }
 
@@ -2058,7 +2180,7 @@ static void Footer(Ui& ui, Rect r, Tab& t) {
         Rebuild(t);
         SyncSearch(ui, t);
     }
-    if (active && r.W() > 100) {
+    if (active && r.W() > 100 && !InBinTab(t)) {
         Rect c = r.CutLeft(84).Center(76, 17);
         Signal s = ui.Interact(FilterId(t) + 7, c);
         if (t.search || s.hot) ui.Fill(c, t.search ? th.selection : th.hover, 3);
@@ -2087,6 +2209,11 @@ static void Footer(Ui& ui, Rect r, Tab& t) {
         }
         if (r.W() < 230) ui.Text(r, Fmt(b, L"%s%.*s found", t.list->truncated ? L"First " : L"", (int)n.size(), n.data()), ts, th.faint, Align::Right);
         else ui.Text(r, Fmt(b, L"%s%.*s of %.*s in %.0f ms", t.list->truncated ? L"First " : L"", (int)n.size(), n.data(), (int)z.size(), z.data(), t.list->ms), ts, th.faint, Align::Right);
+    } else if (t.list->bin) {
+        u64 sum = 0;
+        for (int i : t.view) sum += t.list->items[i].size;
+        Str z = FormatSize(sum, y);
+        ui.Text(r, Fmt(b, L"%.*s %s, %.*s", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items", (int)z.size(), z.data()), ts, th.faint, Align::Right);
     } else if (r.W() < 130) ui.Text(r, Fmt(b, L"%.*s %s", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items"), ts, th.faint, Align::Right);
     else if (t.loading && ui.time - t.load_started > 0.15) ui.Text(r, L"Reading\u2026", ts, th.muted, Align::Right);
     else if (t.batch) ui.Text(r, L"Adding up folders\u2026", ts, th.muted, Align::Right);
@@ -2105,7 +2232,7 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     p->rect = r;
     if (!p->tabs.n) return;
     if (ui.Pressed(r)) SetFocus(ui, p);
-    if (g_dropping && r.Contains(ui.mouse) && IsFiles(p) && !(g_drag.from == &Cur(p))) {
+    if (g_dropping && r.Contains(ui.mouse) && (IsFiles(p) || InBinTab(Cur(p))) && !(g_drag.from == &Cur(p))) {
         wcscpy_s(g_drag.target, Cur(p).path);       // rows drawn below may narrow this to a folder
         g_drag.hl = r;
     }
@@ -2148,16 +2275,6 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
         ui.PushId(t.id);
         ui.PushClip(r);
         Rect nav = r.CutTop(30), line = nav;
-        if (g_panes.n > 2 && p == Other()) {        // with two panes there is nothing to choose
-            Rect c = nav.CutRight(nav.W() > 260 ? 62.0f : 24.0f);
-            c = c.Center(c.W() - 8, 18);
-            Id id = ui.MakeId(L"target");
-            Signal s = ui.Interact(id, c);
-            ui.Box(c, s.hot ? th.hover : th.selection, th.accent, 3);
-            if (c.W() > 30) ui.Text(c, L"Target", {Font::Text, 11}, th.text, Align::Center);
-            else ui.Icon(c, icon::Forward, 10, th.text);
-            ui.Tooltip(s, id, L"F5 and F6 send files here. Shift+Tab chooses another pane");
-        }
         NavBar(ui, nav, t);
         nav = line;
         ui.Fill({nav.x0, nav.y1 - 1, nav.x1, nav.y1}, th.border);
@@ -2184,23 +2301,20 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     ui.PopId();
 }
 
-static void Layout(Ui& ui, Rect r, Node* n) {
-    if (n->pane) { PaneView(ui, r, n->pane); return; }
-    float size = n->down ? r.H() : r.W(), lo = n->down ? 140.0f : 170.0f;
-    float at = Clamp(size * n->ratio, Min(lo, size * 0.5f), Max(size - lo, size * 0.5f));
-    at = floorf(at * ui.scale) / ui.scale;
-    Rect a = n->down ? r.CutTop(at) : r.CutLeft(at);
-    Rect line = n->down ? r.CutTop(1) : r.CutLeft(1);
-    ui.Fill(line, ui.theme.dark ? Rgb(0x000000, 0.6f) : ui.theme.border);
+static void Layout(Ui& ui, Rect r) {
+    Pane *a = g_panes[0], *b = g_panes.n > 1 ? g_panes[1] : nullptr;
+    if (!b) { PaneView(ui, r, a); return; }
+    float size = r.W(), lo = Min(170.0f, size * 0.5f), hi = Max(size - 170, size * 0.5f);
+    float at = floorf(Clamp(size * g_split, lo, hi) * ui.scale) / ui.scale;
+    Rect left = r.CutLeft(at), line = r.CutLeft(1);
     ui.Fill(line, ui.theme.border);
     // The grab area overlaps both panes, and comes first so that it wins.
-    Rect grip = n->down ? Rect{line.x0, line.y0 - 3, line.x1, line.y1 + 3} : Rect{line.x0 - 3, line.y0, line.x1 + 3, line.y1};
-    if (ui.Splitter(grip, ui.MakeId((u64)(size_t)n), at, Min(lo, size * 0.5f), Max(size - lo, size * 0.5f), n->down)) n->ratio = at / size;
-    Layout(ui, a, n->a);
-    Layout(ui, r, n->b);
+    if (ui.Splitter({line.x0 - 3, line.y0, line.x1 + 3, line.y1}, ui.MakeId(L"split"), at, lo, hi)) g_split = at / size;
+    PaneView(ui, left, a);
+    PaneView(ui, r, b);
 }
 
-// Dropping a tab on a pane's edge splits it; anywhere else moves the tab there.
+// Dropping a tab on another pane moves it there. With a single pane, its left and right edges open a second one.
 static void DockTabs(Ui& ui) {
     if (!g_tabdrag.from) return;
     auto d = g_tabdrag;
@@ -2209,16 +2323,10 @@ static void DockTabs(Ui& ui) {
     for (Pane* p : g_panes) if (p->rect.Contains(ui.mouse)) to = p;
     if (!to || d.index >= d.from->tabs.n) return;
     Rect r = to->rect, z = r;
-    float fx = (ui.mouse.x - r.x0) / r.W(), fy = (ui.mouse.y - r.y0) / r.H();
-    int side = 0;       // 1 left, 2 right, 3 top, 4 bottom
-    if (ui.mouse.y > r.y0 + 62) {
-        float m = Min(Min(fx, 1 - fx), Min(fy, 1 - fy));
-        if (m < 0.28f) side = m == fx ? 1 : m == 1 - fx ? 2 : m == fy ? 3 : 4;
-    }
+    float fx = (ui.mouse.x - r.x0) / r.W();
+    int side = g_panes.n > 1 || ui.mouse.y < r.y0 + 62 ? 0 : fx < 0.28f ? 1 : fx > 0.72f ? 2 : 0;      // 1 left, 2 right
     if (side == 1) z.x1 = r.x0 + r.W() / 2;
     if (side == 2) z.x0 = r.x0 + r.W() / 2;
-    if (side == 3) z.y1 = r.y0 + r.H() / 2;
-    if (side == 4) z.y0 = r.y0 + r.H() / 2;
     bool noop = to == d.from && (!side || d.from->tabs.n == 1);
     Tab* t = d.from->tabs[d.index];
     if (!d.drop) {
@@ -2233,7 +2341,7 @@ static void DockTabs(Ui& ui) {
         return;
     }
     if (noop) return;
-    if (side) to = SplitPane(to, side >= 3, side == 1 || side == 3);
+    if (side) to = NewPane(side == 1);
     d.from->tabs.Remove(d.index);
     if (d.from->active >= d.from->tabs.n) d.from->active = Max(0, d.from->tabs.n - 1);
     to->tabs.Push(t);
@@ -2257,14 +2365,19 @@ static bool CanDrop(const wchar_t* paths, const wchar_t* to, bool move) {
 static void DropFiles(Ui& ui) {
     FileDrop& d = ui.Drop();
     if (!d.over || !g_drag.target[0]) return;
+    if (IsBin(g_drag.target)) {     // only from here: other programs would not expect their files to go there
+        if (!d.own || !d.count || !d.move_ok) return;
+        d.effect = Effect::Move;
+        wcscpy_s(d.folder, kBin);
+    }
     // Windows' rules: a move within a drive, a copy to another one. Ctrl copies and Shift moves.
     bool move = d.mods & ModCtrl ? false : d.mods & ModShift ? true : d.preferred != Effect::None ? d.preferred == Effect::Move :
                 !_wcsnicmp(d.paths, g_drag.target, 3);
     if (!d.count) move = false;
     if (move ? !d.move_ok : !d.copy_ok) move = !move;
     if (move ? !d.move_ok : !d.copy_ok) return;
-    if (d.count && !CanDrop(d.paths, g_drag.target, move)) return;
-    d.effect = move ? Effect::Move : Effect::Copy;
+    if (d.count && !IsBin(g_drag.target) && !CanDrop(d.paths, g_drag.target, move)) return;
+    d.effect = move || IsBin(g_drag.target) ? Effect::Move : Effect::Copy;
     wcscpy_s(d.folder, g_drag.target);
     ui.BeginOverlay();
     ui.Box(g_drag.hl, Fade(ui.theme.accent, 0.10f), ui.theme.accent, 3);
@@ -2279,6 +2392,7 @@ static void DropFiles(Ui& ui) {
     }
     g_op_paths.Push(0);
     g_op_count = d.count;
+    if (IsBin(g_drag.target)) { GiveOp(ui, Op::Delete, nullptr); return; }
     // Within the app a plain drop asks, as does the right button. The target stays valid for the menu.
     if (d.right || (d.own && !(d.mods & (ModCtrl | ModShift)))) ui.OpenMenu(kDropMenu, ui.mouse);
     else GiveOp(ui, move ? Op::Move : Op::Copy, g_drag.target, d.own ? nullptr : ui.TakeDrop());
@@ -2300,7 +2414,7 @@ static void Inspector(Ui& ui, Rect r) {
 
     Str name = t.list->Name(*e);
     bool pic = HasThumb(*t.list, *e) && LookFor(*t.list, *e).icon != icon::Document;
-    u64 key = (HashName(t.path) * 31 + HashName(name) + e->time) | 1;
+    u64 key = (HashName(t.path) * 31 + HashItem(*t.list, *e) + e->time) | 1;
     if (key != g_preview_key) {
         g_preview_key = key;
         g_preview_gen = (g_preview_gen + 1) & 0x7FFFFFFF;
@@ -2308,7 +2422,7 @@ static void Inspector(Ui& ui, Rect r) {
         FreeMsg(g_preview); g_preview = nullptr;
         FreeMsg(g_peek); g_peek = nullptr;
         wchar_t p[kMaxPath];
-        JoinPath(t.path, name, p);
+        RealPath(*t.list, *e, p);
         if (e->dir) LoadListing(0, g_preview_gen | 0x80000000, p);
         else if (!pic && !e->cloud) LoadPreview(g_preview_gen, p);
     }
@@ -2358,29 +2472,40 @@ static void Inspector(Ui& ui, Rect r) {
     ui.PopId();
 }
 
-static void FunctionKeys(Ui& ui, Rect r) {
+// The keys used most. They leave from the right when it gets narrow.
+static void ShortcutBar(Ui& ui, Rect r) {
     const Theme& th = ui.theme;
     ui.Fill(r, th.window);
     ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
-    static const struct { Cmd c; const wchar_t* label; } keys[] = {
-        {cPalette, L"Commands"}, {cRename, L"Rename"}, {cView, L"View"}, {cEdit, L"Edit"}, {cCopyTo, L"Copy"},
-        {cMoveTo, L"Move"}, {cNewFolder, L"New folder"}, {cDelete, L"Delete"}, {cContext, L"Menu"}, {cQuit, L"Quit"}};
-    float w = r.W() / ARRAYSIZE(keys);
+    bool right = Across(false) != cCopyLeft;
+    const struct { Cmd c; const wchar_t *key, *label; } keys[] = {
+        {cPalette, L"F1", L"Commands"}, {Across(false), right ? L"Ctrl \u2192" : L"Ctrl \u2190", L"Copy"}, {Across(true), right ? L"Ctrl Shift \u2192" : L"Ctrl Shift \u2190", L"Move"},
+        {cOtherPane, L"Tab", L"Other pane"}, {cDelete, L"Del", L"Delete"}, {cRename, L"F2", L"Rename"}, {cRefresh, L"F5", L"Refresh"},
+        {cNewFolder, L"Ctrl Shift N", L"New folder"}, {cContext, L"F10", L"Menu"}};
+    constexpr int kKeys = (int)ARRAYSIZE(keys);
+    TextStyle ts{Font::Text, 12}, ks{Font::Semibold, 11};
+    float cap[kKeys], w[kKeys], sum = 0;
+    int n = 0;
+    for (; n < kKeys; n++) {
+        cap[n] = Max(27.0f, ui.TextWidth(keys[n].key, ks) + 12);
+        w[n] = cap[n] + 6 + ui.TextWidth(keys[n].label, ts) + 12;
+        if (sum + w[n] > r.W()) break;
+        sum += w[n];
+    }
+    float extra = n ? (r.W() - sum) / n : 0;
     ui.PushId(0xF0F0);
-    for (int i = 0; i < (int)ARRAYSIZE(keys); i++) {
-        Rect c = r.CutLeft(w);
+    for (int i = 0; i < n; i++) {
+        Rect c = r.CutLeft(w[i] + extra);
         Signal s = ui.Interact(ui.MakeId((u64)i), c);
         if (s.hot) ui.Fill(c, s.held ? th.press : th.hover);
-        wchar_t b[8];
-        TextStyle ts{Font::Text, 12};
-        bool off = FindCmd(keys[i].c)->when & FilesOnly && Cur().kind != Kind::Files;
-        Rect in = c.Center(Min(ui.TextWidth(keys[i].label, ts) + 34, c.W() - 8), c.H());
-        Rect cap = in.CutLeft(27).Center(27, 17);
-        ui.Fill(cap, th.press, 3);
-        ui.Text(cap, Fmt(b, L"F%d", i + 1), {Font::Semibold, 11}, off ? th.faint : th.accent, Align::Center);
+        bool off = !Allowed(*FindCmd(keys[i].c), Cur()) || (keys[i].c == cOtherPane && g_panes.n < 2);
+        Rect in = c.Center(w[i] - 12, c.H());
+        Rect k = in.CutLeft(cap[i]).Center(cap[i], 17);
+        ui.Fill(k, th.press, 3);
+        ui.Text(k, keys[i].key, ks, off ? th.faint : th.accent, Align::Center);
         in.CutLeft(6);
-        ui.Text(in, keys[i].label, ts, off ? th.faint : s.hot ? th.text : th.muted);
-        if (s.clicked) Exec(ui, keys[i].c);
+        ui.Text({in.x0, in.y0, in.x1 + 4, in.y1}, keys[i].label, ts, off ? th.faint : s.hot ? th.text : th.muted);
+        if (s.clicked && !off) Exec(ui, keys[i].c);
     }
     ui.PopId();
 }
@@ -2406,10 +2531,11 @@ static void OpBars(Ui& ui, Rect& all) {
             int sec = (int)(s.seconds * (1 - t) / t) + 1;
             if (sec < 60) Fmt(left, L"   %d s left", sec); else Fmt(left, L"   %d min left", (sec + 59) / 60);
         }
-        Str head = s.stopping ? Str{L"Stopping"} : !s.of ? Str{L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.op == Op::Move ? L"Moving" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
+        Str head = s.stopping ? Str{L"Stopping"} : !s.of ? Str{L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.op == Op::Move ? L"Moving" : s.op == Op::Restore ? L"Restoring" : s.op == Op::Erase ? L"Deleting" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
         in.CutRight(8);
         ui.Text(in.CutLeft(Min(230.0f, in.W() * 0.4f)), head, {}, th.text);
-        if (s.of) {
+        if (s.op == Op::Erase) ui.Progress(in.Center(in.W(), 4), t, th.accent);
+        else if (s.of) {
             wchar_t c[200];
             Str tail = Fmt(c, L"%s of %s   %s/s%s", FormatSize(s.bytes, a3).data(), FormatSize(s.total, a4).data(), FormatSize((u64)(s.bytes / Max(s.seconds, 0.1f)), a5).data(), left);
             if (in.W() > 380) ui.Text(in.CutRight(290), tail, {}, th.muted, Align::Right);
@@ -2452,7 +2578,7 @@ static void Frame(Ui& ui) {
 
     Rect all = ui.window;
     ui.Fill(all, ui.theme.panel);
-    if (g_fbar) FunctionKeys(ui, all.CutBottom(26));
+    if (g_fbar) ShortcutBar(ui, all.CutBottom(26));
     OpBars(ui, all);
     if (g_side && all.W() > 620) {
         Rect s = all.CutLeft(g_side_w);
@@ -2469,7 +2595,7 @@ static void Frame(Ui& ui) {
         Inspector(ui, s);
         ui.Fill(line, ui.theme.border);
     }
-    Layout(ui, all, g_root);
+    Layout(ui, all);
     DockTabs(ui);
     DropFiles(ui);
     Popups(ui);
@@ -2488,7 +2614,7 @@ static bool SettingsPath(wchar_t (&out)[MAX_PATH]) {
 }
 static int g_theme, g_scale = 100;
 
-// The layout, written from the top down: "s" splits, "p" starts a pane, and "a" is a tab in it.
+// The layout: "s" says how two panes share the width, "p" starts a pane, and "a" is a tab in it.
 static Arr<wchar_t> g_session;      // as text; what will be restored, or was saved last
 static bool g_keep_session;         // started for particular folders: leave the saved layout alone
 
@@ -2497,18 +2623,14 @@ template <class... A> static void Put(Arr<wchar_t>& out, const wchar_t* f, A... 
     Str s = Fmt(b, f, args...);
     memcpy(out.Grow((int)s.size()), s.data(), s.size() * sizeof(wchar_t));
 }
-static void PutNode(Arr<wchar_t>& out, Node* n) {
-    if (!n->pane) {
-        Put(out, L"s %d %d\n", (int)n->down, (int)(n->ratio * 1000));
-        PutNode(out, n->a);
-        PutNode(out, n->b);
-        return;
+static void PutPanes(Arr<wchar_t>& out) {
+    if (g_panes.n > 1) Put(out, L"s 0 %d\n", (int)(g_split * 1000));
+    for (Pane* p : g_panes) {
+        int active = 0, count = 0;
+        for (int i = 0; i < p->tabs.n; i++) if (p->tabs[i]->kind == Kind::Files) { if (i <= p->active) active = count; count++; }
+        Put(out, L"p %d %d\n", active, (int)(p == g_focus));
+        for (Tab* t : p->tabs) if (t->kind == Kind::Files) Put(out, L"a %d %d %d %s\n", t->zoom, (int)t->sort, (int)t->asc, t->path);
     }
-    Pane* p = n->pane;
-    int active = 0, count = 0;
-    for (int i = 0; i < p->tabs.n; i++) if (p->tabs[i]->kind == Kind::Files) { if (i <= p->active) active = count; count++; }
-    Put(out, L"p %d %d\n", active, (int)(p == g_focus) | (p == g_prev) << 1 | (p == g_target) << 2);
-    for (Tab* t : p->tabs) if (t->kind == Kind::Files) Put(out, L"a %d %d %d %s\n", t->zoom, (int)t->sort, (int)t->asc, t->path);
 }
 
 static wchar_t* NextLine(wchar_t*& at) {
@@ -2518,39 +2640,37 @@ static wchar_t* NextLine(wchar_t*& at) {
     if (*at) *at++ = 0;
     return line;
 }
-static void MakeNode(Ui& ui, Node* n, wchar_t*& at, int depth) {
-    wchar_t* line = NextLine(at);
-    if (line && line[0] == 's' && depth < 12) {
+// Older versions had any number of panes, also above each other: tabs of a third one and so on go to the second.
+static void MakePanes(Ui& ui, wchar_t* at) {
+    Pane* p = g_focus;
+    int active = 0, seen = 0;
+    auto finish = [&] {
+        if (!p->tabs.n) NewTab(ui, p, Kind::Files, g_places[0].path);
+        p->active = Clamp(active, 0, p->tabs.n - 1);
+    };
+    bool shared = false;
+    while (wchar_t* line = NextLine(at)) {
         wchar_t* end;
-        bool down = wcstol(line + 1, &end, 10);
-        float ratio = Clamp((float)wcstol(end, &end, 10) / 1000, 0.05f, 0.95f);
-        SplitPane(n->pane, down);
-        n->ratio = ratio;
-        MakeNode(ui, n->a, at, depth + 1);
-        MakeNode(ui, n->b, at, depth + 1);
-        return;
-    }
-    Pane* p = n->pane;
-    int active = 0;
-    if (line && line[0] == 'p') {
-        wchar_t* end;
-        active = wcstol(line + 1, &end, 10);
-        int flags = wcstol(end, &end, 10);
-        if (flags & 1) g_focus = p;
-        if (flags & 2) g_prev = p;
-        if (flags & 4) g_target = p;
-        while (*at == 'a') {
-            line = NextLine(at);
-            int zoom = wcstol(line + 1, &end, 10), sort = wcstol(end, &end, 10), asc = wcstol(end, &end, 10);
+        int v = wcstol(line + 1, &end, 10);
+        if (line[0] == 's' && !shared) {
+            shared = true;
+            if (!v) g_split = Clamp((float)wcstol(end, &end, 10) / 1000, 0.05f, 0.95f);
+        } else if (line[0] == 'p') {
+            if (seen) finish();
+            if (seen == 1) p = NewPane();
+            if (seen < 2) active = v;
+            seen++;
+            if (wcstol(end, &end, 10) & 1) g_focus = p;
+        } else if (line[0] == 'a') {
+            int sort = wcstol(end, &end, 10), asc = wcstol(end, &end, 10);
             if (*end != ' ' || !end[1] || wcslen(end + 1) >= kMaxPath) continue;
             Tab& t = NewTab(ui, p, Kind::Files, end + 1);
-            t.zoom = Clamp(zoom, 0, kMaxZoom);
+            t.zoom = Clamp(v, 0, kMaxZoom);
             t.sort = (SortColumn)Clamp(sort, 0, (int)SortSize);
             t.asc = asc;
         }
     }
-    if (!p->tabs.n) NewTab(ui, p, Kind::Files, g_places[0].path);
-    p->active = Clamp(active, 0, p->tabs.n - 1);
+    finish();
 }
 
 // Saved shortly after a change as well as at the end, so it survives a restart of Windows.
@@ -2560,7 +2680,7 @@ static void WatchSession(Ui& ui) {
     if (g_keep_session || !g_settings_on) return;
     if (ui.time < next) { ui.WakeIn(next - ui.time + 0.01); return; }
     Arr<wchar_t> now;
-    PutNode(now, g_root);
+    PutPanes(now);
     now.Push(0);
     bool same = now.n == g_session.n && !memcmp(now.data, g_session.data, now.n * sizeof(wchar_t));
     Arr<wchar_t> old = g_session;
@@ -2638,27 +2758,28 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app.title = L"Flint";
     app.width = 1240;
     app.on_post = OnPost;
+    app.on_drives = [](Ui&) { ReadDrives(true); };
+    app.on_activate = [](Ui& ui) {
+        ReadDrives(false);
+        for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && IsLoose(t->path)) t->changed_at = ui.time - 1;     // these are not watched
+    };
     app.frame = [](Ui& ui) {
         static bool init;
         if (!init) {
             init = true;
+            ReadDrives(true);
             ui.SetTheme((ThemeMode)g_theme);
             ui.SetZoom(g_scale / 100.0f);
-            g_root = NewLeaf(nullptr);
-            g_focus = g_root->pane;
-            CollectPanes(g_root);
+            g_focus = NewPane();
             if (kind != Kind::Files) NewTab(ui, g_focus, kind, nullptr);
             else if (g_session.n && !g_keep_session) {
                 wchar_t* text = _wcsdup(g_session.data);
-                wchar_t* at = text;
-                MakeNode(ui, g_root, at, 0);
+                MakePanes(ui, text);
                 free(text);
-                if (g_prev == g_focus) g_prev = nullptr;
-                if (g_panes.n < 3) g_target = nullptr;
             }
             else {
                 NewTab(ui, g_focus, Kind::Files, start[0]);
-                NewTab(ui, SplitPane(g_focus, false), Kind::Files, start[1]);
+                NewTab(ui, NewPane(), Kind::Files, start[1]);
             }
         }
         Frame(ui);
@@ -2667,7 +2788,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         g_scale = (int)(ui.GetZoom() * 100 + 0.5f);
     };
     int code = Run(app);
-    if (!g_keep_session && g_focus && g_focus->tabs.n) { g_session.Clear(); PutNode(g_session, g_root); g_session.Push(0); }
+    if (!g_keep_session && g_focus && g_focus->tabs.n) { g_session.Clear(); PutPanes(g_session); g_session.Push(0); }
     if (!plain) SaveSettings();
     FinishOps();
     return code;

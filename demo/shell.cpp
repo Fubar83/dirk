@@ -19,7 +19,7 @@ static int s_threads, s_idle;
 static void Extract(const Job& j, ImageMsg* m) {
     IShellItemImageFactory* f = nullptr;
     HBITMAP bmp = nullptr;
-    if (FAILED(SHCreateItemFromParsingName(j.path, nullptr, IID_PPV_ARGS(&f)))) return;
+    if (FAILED(SHCreateItemFromParsingName(IsBin(j.path) ? L"shell:RecycleBinFolder" : j.path, nullptr, IID_PPV_ARGS(&f)))) return;
     // The shell answers E_PENDING while it is still working an icon out.
     for (int tries = 0; tries < 60 && f->GetImage({j.px, j.px}, j.thumb ? SIIGBF_RESIZETOFIT : SIIGBF_ICONONLY, &bmp) == E_PENDING; tries++) Sleep(20);
     f->Release();
@@ -339,9 +339,59 @@ static HRESULT Leftovers(Copier& c, IFileOperation* op, int& queued) {
     return hr;
 }
 
+// Out of the Recycle Bin: back to where things were, or gone for good.
+static HRESULT FromBin(OpJob* j) {
+    Copier& c = j->copy;
+    c.move = true;
+    wchar_t record[kMaxPath];
+    if (j->op == Op::Erase) {
+        j->since = GetTickCount64();
+        c.of = j->count;
+        j->own = true;
+    }
+    if (!j->asked) for (const wchar_t* p = j->paths.data; *p && !c.stop;) {
+        const wchar_t* to = p + wcslen(p) + 1;
+        if (!BinRecord(p, record)) c.gone++;            // nothing but the contents of the bin is ever touched
+        else if (j->op == Op::Restore) {
+            wchar_t up[kMaxPath];
+            wcscpy_s(up, to);
+            if (wchar_t* slash = wcsrchr(up, L'\\')) *slash = 0;
+            if (!Exists(up)) SHCreateDirectoryExW(nullptr, up, nullptr);
+            AddCopy(c, p, to);
+        } else {
+            wchar_t deep[kMaxPath + 8];
+            swprintf_s(deep, L"\\\\?\\%s", p);
+            if (!Exists(p)) c.gone++;
+            else if (!EraseTree(deep)) c.kept++;
+            InterlockedIncrement64(&c.files);
+        }
+        p = to + wcslen(to) + 1;
+    }
+    if (j->op == Op::Erase) j->own = false;
+    else RunOwn(j);
+    return c.hr;
+}
+// A record goes once what it describes has gone.
+static void TidyBin(OpJob* j) {
+    wchar_t record[kMaxPath];
+    for (const wchar_t* p = j->paths.data; *p;) {
+        if (BinRecord(p, record) && !Exists(p)) DeleteFileW(record);
+        p += wcslen(p) + 1;
+        p += wcslen(p) + 1;
+    }
+    // Undoing a restore puts things into the bin again, instead of back under their old names there.
+    Arr<UndoStep>& steps = j->set->steps;
+    int keep = 0;
+    for (UndoStep& s : steps) {
+        if (s.kind == UndoStep::Move) { s.kind = UndoStep::Recycle; free(s.to); s.to = nullptr; }
+        if (s.kind == UndoStep::MakeFolder) FreeStep(s); else steps[keep++] = s;
+    }
+    steps.n = keep;
+}
+
 static HRESULT Perform(OpJob* j, Recorder& rec, bool& aborted) {
-    bool own = j->op == Op::Copy || j->op == Op::Move;
-    HRESULT hr = own ? Transfer(j) : S_OK;
+    bool bin = j->op == Op::Restore || j->op == Op::Erase, own = bin || j->op == Op::Copy || j->op == Op::Move;
+    HRESULT hr = bin ? FromBin(j) : own ? Transfer(j) : S_OK;
     aborted = j->copy.stop && SUCCEEDED(hr);
     if (FAILED(hr) || aborted || (own && (!j->copy.failed.n || s_closing))) return hr;
     IFileOperation* op = nullptr;
@@ -477,6 +527,7 @@ static DWORD WINAPI OpThread(void* ctx) {
     c.failed.Clear();
     if (!j->undo && SUCCEEDED(m->hr) && !m->aborted) m->clashes = c.clash.n;
     if (!m->clashes) {
+        if (!j->undo && (j->op == Op::Restore || j->op == Op::Erase)) TidyBin(j);
         // Links into a folder that was moved or renamed would lead nowhere now.
         if (!c.crossed) for (UndoStep& s : j->set->steps) if (s.kind == UndoStep::Move) AddRelink(c, s.to, s.from);
         j->asked = false;

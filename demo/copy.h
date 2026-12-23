@@ -43,6 +43,7 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to);    // for a mov
 void RunCopy(Copier& c);
 void ResolveCopy(Copier& c, Clash how);
 void AddRelink(Copier& c, const wchar_t* was, const wchar_t* now);  // repairs links into a folder that has moved
+bool EraseTree(const wchar_t* path);     // deletes for good, never following a link
 int CountLinks(const wchar_t* folder);
 void FreeCopy(Copier& c);
 bool UniqueName(const wchar_t* path, bool copy, wchar_t (&out)[kMaxPath]);     // "a - Copy.txt" or "a (2).txt"

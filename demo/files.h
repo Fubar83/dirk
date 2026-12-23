@@ -4,7 +4,7 @@
 
 constexpr int kMaxPath = 1024;
 
-enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search };
+enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject };
 struct Msg { MsgKind kind; };
 
 struct Entry {
@@ -33,6 +33,8 @@ struct Listing : Msg {
     int ignored;        // left out of the last view because git ignores them
     bool search;        // the results of a search; then flat is set as well
     bool skipped;       // that search left out what git ignores
+    bool bin;           // the Recycle Bin: names are the paths things had, and times when they were deleted
+    fl::Arr<fl::u32> real;      // for each item there, where in names its present path starts, ending with a null
     void* watch;        // change notification handle, owned by the receiver
     fl::Str Name(const Entry& e) const { return {names.data + e.name, e.len}; }
     fl::Str Ext(const Entry& e) const { return Name(e).substr(e.ext); }
@@ -55,7 +57,10 @@ struct SearchMsg : Msg {
     bool skipped;               // something was left out because git ignores it
     float ms;
 };
-enum class Op : fl::u8 { Copy, Move, Delete, Rename, NewFolder };
+struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; fl::u64 total, free; float used; };    // loose: can be ejected
+struct DrivesMsg : Msg { int n; DriveInfo drives[26]; };
+struct EjectMsg : Msg { wchar_t letter; bool ok, busy; };
+enum class Op : fl::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase };
 // How to reverse one finished operation. Reversing it gives another set, which is how redo works.
 struct UndoStep {
     enum Kind : fl::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
@@ -138,6 +143,18 @@ struct SizeBatch;
 SizeBatch* StartSizes(const Listing& l, const fl::Arr<int>& items, fl::u32 id);
 void EndSizes(SizeBatch* b);                    // cancels it if it is still running
 void FillSizes(Listing& l, bool running);       // running: folders without a total yet are still being added up
+
+// Drives. A loose one is never watched for changes, since that would keep it from being ejected, by us or anyone.
+int FixedDrives(DriveInfo (&out)[26]);
+void ReadDrives(bool changed);                  // posts a DrivesMsg
+bool IsLoose(const wchar_t* path);
+void EjectDrive(wchar_t letter);                // posts an EjectMsg
+
+// The Recycle Bin is a folder with this path. Restore and Erase take pairs of paths: the present one, then the original.
+constexpr const wchar_t* kBin = L"Recycle Bin";
+bool IsBin(const wchar_t* path);
+void ListBin(Listing* l);
+bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]);      // the file that describes it; false if real is not in the bin
 
 void RequestImage(fl::u64 key, const wchar_t* path, int px, bool thumbnail);
 void LoadPreview(fl::u32 gen, const wchar_t* path);
