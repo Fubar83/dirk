@@ -59,6 +59,7 @@ under the cursor if nothing is marked.
 | F2, F5, Del | Rename, refresh (also Ctrl+R), delete to the Recycle Bin |
 | Ctrl+Shift+N, Ctrl+E, Alt+P | New folder, edit, inspector |
 | Space, Ctrl+A, Ctrl+Shift+A, Num + | Mark, mark all, invert, mark by pattern |
+| Ctrl+Enter | Open the folder in the other pane and go there |
 | Ctrl+M, Ctrl+Shift+M | Mark what is new or changed compared with the other pane; sync the two panes |
 | Ctrl+Shift+R, or F2 with several marked | Rename them together |
 | Ctrl+Shift+D | Find duplicates in this folder and below |

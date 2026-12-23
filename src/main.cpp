@@ -1572,9 +1572,11 @@ static void Exec(Ui& ui, Cmd c) {
     case cMirror: case cOpenOther: {
         const wchar_t* dir = c == cOpenOther && e && Enterable(*t.list, *e, true) ? p : t.path;
         if (!other) {
-            NewTab(ui, NewPane(), Kind::Files, dir);
+            other = NewPane();
+            NewTab(ui, other, Kind::Files, dir);
         } else if (IsList(other)) Navigate(ui, Cur(other), dir);
         else NewTab(ui, other, Kind::Files, dir);
+        if (c == cOpenOther) SetFocus(ui, other);       // opening goes there, showing stays here
         break;
     }
     case cCompare: {
