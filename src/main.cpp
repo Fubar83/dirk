@@ -104,7 +104,8 @@ static wchar_t g_bench[MAX_PATH];
 static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
-             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF, kPack = 0xD1A106F1, kPackWord = 0xD1A106F3;
+             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF, kPack = 0xD1A106F1, kPackWord = 0xD1A106F3,
+             kNewFile = 0xD1A106F5;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
 static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
@@ -116,7 +117,7 @@ template <int N, class... A> static Str Fmt(wchar_t (&buf)[N], const wchar_t* f,
 
 // ------------------------------------------------------------------ commands
 enum Cmd : u8 {
-    cNone, cPalette, cUndo, cRedo, cRename, cView, cEdit, cCopyRight, cCopyLeft, cMoveRight, cMoveLeft, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cWinMenu, cQuit,
+    cNone, cPalette, cUndo, cRedo, cRename, cView, cEdit, cCopyRight, cCopyLeft, cMoveRight, cMoveLeft, cCopyTo, cMoveTo, cNewFolder, cNewFile, cDelete, cContext, cWinMenu, cQuit,
     cOtherPane, cSplit, cClosePane, cSwap, cMirror, cOpenOther, cCompare,
     cNewTab, cCloseTab, cReopen, cNextTab, cPrevTab,
     cGoTo, cGoMarks, cGoDrives, cGoPlaces, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
@@ -143,6 +144,7 @@ static const CmdInfo kCmds[] = {
     {cCopyTo, icon::Copy, L"Copy to a folder\u2026", nullptr, 0, 0, FilesOnly | InArc},
     {cMoveTo, icon::Forward, L"Move to a folder\u2026", nullptr, 0, 0, FilesOnly},
     {cNewFolder, icon::NewFolder, L"New folder", L"Ctrl+Shift+N", 'N', ModCtrl | ModShift, FilesOnly},
+    {cNewFile, icon::Page, L"New file", L"Ctrl+N", 'N', ModCtrl, FilesOnly},
     {cDelete, icon::Delete, L"Delete to Recycle Bin", L"Del", VK_DELETE, 0, NotTyping | FilesOnly | InBin},
     {cUndo, icon::Undo, L"Undo", L"Ctrl+Z", 'Z', ModCtrl, NotTyping},
     {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y|Ctrl+Shift+Z", 'Y', ModCtrl, NotTyping},
@@ -1560,6 +1562,7 @@ static void Exec(Ui& ui, Cmd c) {
     case cEmptyBin: AskErase(ui, t, true); break;
     case cEject: Eject(ui, t.path[0]); break;
     case cNewFolder: g_edit.Set(L"New folder"); ui.OpenDialog(kNewFolder, &g_edit); break;
+    case cNewFile: g_edit.Set(L"New file.txt"); ui.OpenDialog(kNewFile, &g_edit); break;
     case cContext: {
         ui.OpenMenu(kContext, CursorPlace(t));
         if (!bin && !t.arc) WarmShellMenu(t.path, g_skip);
@@ -2543,12 +2546,12 @@ static void Popups(Ui& ui) {
         Entry* e = At(t, t.cursor);
         bool dir = e && e->dir, arc = e && !dir && IsArchive(t.list->Name(*e), true);
         const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, arc ? cUnpack : cEdit, cPack, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
-                                   cNewFolder, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone, cWinMenu};
+                                   cNewFolder, cNewFile, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone, cWinMenu};
         MenuItem items[ARRAYSIZE(cmds)];
         for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
             const CmdInfo& c = *FindCmd(cmds[i]);
             if (!cmds[i]) { items[i] = {0, {}, {}, true}; continue; }
-            bool off = (!e && cmds[i] != cPaste && cmds[i] != cNewFolder && cmds[i] != cTerminal && cmds[i] != cExplorer && cmds[i] != cProperties && cmds[i] != cCopyPath) ||
+            bool off = (!e && cmds[i] != cPaste && cmds[i] != cNewFolder && cmds[i] != cNewFile && cmds[i] != cTerminal && cmds[i] != cExplorer && cmds[i] != cProperties && cmds[i] != cCopyPath) ||
                        ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !dir && !arc) || (cmds[i] == cEdit && dir);
             items[i] = {c.icon, c.name, c.keys ? Str{c.keys} : Str{}, false, off};
         }
@@ -2755,6 +2758,23 @@ static void Popups(Ui& ui) {
             ClearUndo(g_redo);
             wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE); Load(ui, t); }
         else ui.Toast(GetLastError() == ERROR_ALREADY_EXISTS ? L"Something with that name already exists" : L"Windows wouldn't create a folder here", icon::Info);
+    }
+    if (ui.Dialog(kNewFile, L"New file", t.path, L"Create", &g_edit) == 1) {
+        wchar_t p[kMaxPath];
+        JoinPath(t.path, g_edit.View(), p);
+        HANDLE h = INVALID_HANDLE_VALUE;
+        if (!ValidName(g_edit.View())) ui.Toast(L"A name can't be empty or contain \\ / : * ? \" < > |", icon::Info);
+        else if ((h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE || GetFileType(h) != FILE_TYPE_DISK)      // NUL and the like are devices
+            ui.Toast(h == INVALID_HANDLE_VALUE && GetLastError() == ERROR_FILE_EXISTS ? L"Something with that name already exists" : L"Windows wouldn't create a file here", icon::Info);
+        else {
+            UndoSet* u = NewUndo(Op::NewFolder, 1);
+            AddStep(u, UndoStep::Recycle, p, nullptr);      // by then there may be something in it
+            PushUndo(g_undo, u);
+            ClearUndo(g_redo);
+            wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE);
+            Load(ui, t);
+        }
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
     }
     static const Str locked[] = {L"With a password\u2026"};
     if (int a = ui.Dialog(kPack, g_op_title, L"Into this zip file, in the folder shown:", L"Pack", &g_edit, false, locked, 1); a > 0) {
