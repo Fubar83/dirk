@@ -171,6 +171,8 @@ static void Resolve(const wchar_t* dir, Str rel, wchar_t (&out)[kMaxPath]) {
     for (int i = 0; i < n; i++) r[i] = rel[i] == '/' ? L'\\' : rel[i];
     r[n] = 0;
     bool absolute = n > 1 && (r[1] == ':' || (r[0] == '\\' && r[1] == '\\'));
+    // A downloaded repository must not make us sign in to a server of its choice.
+    if (n > 1 && r[0] == '\\' && r[1] == '\\' && dir[0] != '\\') { out[0] = 0; return; }
     swprintf_s(t, L"%s%s%s", absolute ? L"" : dir, absolute ? L"" : L"\\", r);
     if (!GetFullPathNameW(t, kMaxPath, out, nullptr)) out[0] = 0;
 }
@@ -191,23 +193,29 @@ static bool ReadLine(const wchar_t* path, const char* prefix, const wchar_t* dir
     return ok;
 }
 
+bool GitFolders(const wchar_t* top, wchar_t (&git)[kMaxPath], wchar_t (&common)[kMaxPath]) {
+    wchar_t p[kMaxPath + 32];
+    if (_snwprintf_s(git, _TRUNCATE, L"%s\\.git", top) < 0) return false;
+    DWORD a = GetFileAttributesW(git);
+    if (a == INVALID_FILE_ATTRIBUTES) return false;
+    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {      // a worktree or submodule: the file says where the real one is
+        wcscpy_s(p, git);
+        if (!ReadLine(p, "gitdir:", top, git)) return false;
+    }
+    swprintf_s(p, L"%s\\HEAD", git);
+    if (!Exists(p)) return false;
+    swprintf_s(p, L"%s\\commondir", git);
+    if (!ReadLine(p, "", git, common)) wcscpy_s(common, git);
+    return true;
+}
+
 // root ends in a backslash. Null if it is not the top of a working tree.
 static const Rules* OpenRepo(IgnoreSet* set, Str root) {
     if (root.size() + 8 >= kMaxPath) return nullptr;
     wchar_t top[kMaxPath], git[kMaxPath], common[kMaxPath], p[kMaxPath + 32], v[kMaxPath];
     Str plain = root.size() > 6 && !wcsncmp(root.data(), L"\\\\?\\", 4) ? root.substr(4) : root;
     swprintf_s(top, L"%.*s", (int)plain.size() - 1, plain.data());
-    swprintf_s(git, L"%s\\.git", top);
-    DWORD a = GetFileAttributesW(git);
-    if (a == INVALID_FILE_ATTRIBUTES) return nullptr;
-    if (!(a & FILE_ATTRIBUTE_DIRECTORY)) {      // a worktree or submodule: the file says where the real one is
-        wcscpy_s(p, git);
-        if (!ReadLine(p, "gitdir:", top, git)) return nullptr;
-    }
-    swprintf_s(p, L"%s\\HEAD", git);
-    if (!Exists(p)) return nullptr;
-    swprintf_s(p, L"%s\\commondir", git);
-    if (!ReadLine(p, "", git, common)) wcscpy_s(common, git);
+    if (!GitFolders(top, git, common)) return nullptr;
 
     Repo* repo = (Repo*)calloc(1, sizeof(Repo));
     if (!repo) abort();

@@ -86,7 +86,7 @@ static wchar_t g_op_title[160], g_op_detail[kMaxPath + 32];
 
 static struct { Pane* from; int index; bool drop; } g_tabdrag;
 static struct { Tab* from; wchar_t target[kMaxPath]; Rect hl; } g_drag;      // from: where files dragged by us come from, or null
-enum class Tool : u8 { None, Rename, Sync };
+enum class Tool : u8 { None, Rename, Sync, Space };
 static Tool g_tool;                 // covers the panes while it is open
 static bool g_dropping;             // files are over the window, ours or another program's
 static IdList g_skip;               // what to leave out of the Windows menu
@@ -119,7 +119,7 @@ enum Cmd : u8 {
     cFlat, cSizes, cHidden, cIgnored, cGrid, cBigger, cSmaller, cSidebar, cFBar, cPerf, cAnim,
     cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts,
     cBin, cRestore, cEmptyBin, cEject,
-    cRenameAll, cSync, cDupes, cMarkExtras,
+    cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
     cMillion, cGallery, cCount
 };
 enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8 };     // InBin: a FilesOnly command that also works in the Recycle Bin
@@ -200,6 +200,8 @@ static const CmdInfo kCmds[] = {
     {cRenameAll, icon::Rename, L"Rename several items", L"Ctrl+Shift+R", 'R', ModCtrl | ModShift, FilesOnly},
     {cSync, icon::Refresh, L"Sync the two panes", L"Ctrl+Shift+M", 'M', ModCtrl | ModShift, FilesOnly},
     {cDupes, icon::Copy, L"Find duplicates in this folder and below", L"Ctrl+Shift+D", 'D', ModCtrl | ModShift, FilesOnly},
+    {cSpace, icon::Drive, L"Show what takes up space here", L"Ctrl+Shift+U", 'U', ModCtrl | ModShift, FilesOnly},
+    {cChanged, icon::Filter, L"Show only what git sees as changed", nullptr, 0, 0, FilesOnly},
     {cMarkExtras, icon::Check, L"Mark all duplicates but the oldest", nullptr, 0, 0, FilesOnly},
     {cBin, icon::Delete, L"Open the Recycle Bin", nullptr, 0, 0, Always},
     {cRestore, icon::Undo, L"Restore from the Recycle Bin", L"Enter", 0, 0, BinOnly},
@@ -603,6 +605,75 @@ static Scroll g_preview_scroll;
 static Listing* g_peek;             // folder shown in the inspector
 static Arr<int> g_peek_view, g_go_view;
 
+static Arr<GitMsg*> g_git;          // the latest answer for each repository, newest last
+static const GitMsg* GitOf(const wchar_t* path) {
+    const GitMsg* best = nullptr;   // the innermost
+    for (GitMsg* m : g_git) if (Inside(m->root, path) && (!best || wcslen(m->root) > wcslen(best->root))) best = m;
+    return best;
+}
+static void MarkGit(Listing& l, int from = 0) {
+    const GitMsg* m = GitOf(l.path);
+    size_t top = m ? wcslen(m->root) : 0;
+    u64 base = 0;
+    bool in_new = false;
+    if (m) {
+        // The way from the top of the repository to here. All of a new folder is new.
+        const wchar_t* p = l.path + top;
+        while (*p == '\\') p++;
+        while (*p) {
+            const wchar_t* e = p;
+            while (*e && *e != '\\') e++;
+            base = GitKey(base, {p, size_t(e - p)});
+            in_new |= GitLookup(*m, base) == GitNew;
+            base = GitKey(base, L"\\");
+            for (p = e; *p == '\\';) p++;
+        }
+    }
+    for (int i = from; i < l.items.n; i++) {
+        Entry& e = l.items[i];
+        e.git = GitNone;
+        if (!m || !m->changes || e.ignored) continue;
+        if (in_new) { e.git = GitNew; continue; }
+        Str n = l.Name(e);
+        u64 h = base;
+        for (size_t a = 0; a < n.size();) {
+            size_t b = a;
+            while (b < n.size() && n[b] != '\\') b++;
+            h = GitKey(h, n.substr(a, b - a));
+            GitState g = GitLookup(*m, h);
+            if (g == GitNew || b == n.size()) { e.git = g; break; }
+            h = GitKey(h, L"\\");
+            a = b + 1;
+        }
+    }
+}
+static void OnGit(Ui& ui, GitMsg* m) {
+    for (int i = 0; i < g_git.n; i++) if (!_wcsicmp(g_git[i]->root, m->root)) { FreeMsg(g_git[i]); g_git.Remove(i); break; }
+    if (g_git.n > 7) { FreeMsg(g_git[0]); g_git.Remove(0); }
+    g_git.Push(m);
+    for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->list && t->kind == Kind::Files && !t->list->bin && Inside(m->root, t->path)) {
+        MarkGit(*t->list);
+        if (WantsGit(ParseQuery(t->filter.View())) && t->renaming < 0) Rebuild(*t);
+    }
+    ui.Redraw();
+}
+// Tells the backend which folders are open, whenever that changes.
+static void WatchFolders(bool again = false) {
+    static u64 seen, seen_all;
+    const wchar_t *shown[2], *all[64];
+    int n = 0, an = 0;
+    u64 now = 1, now_all = 1;
+    for (Pane* p : g_panes) for (Tab* t : p->tabs) {
+        if (t->kind != Kind::Files || IsBin(t->path)) continue;
+        if (an < 64) { all[an++] = t->path; now_all = now_all * 31 + HashName(t->path); }
+        if (t == &Cur(p) && n < 2) { shown[n++] = t->path; now = now * 31 + HashName(t->path); }
+    }
+    if (now_all != seen_all) KeepCaches(all, an);
+    if (now != seen || again) GitShow(shown, n, again);
+    seen = now;
+    seen_all = now_all;
+}
+
 static void OnListing(Ui& ui, Listing* l) {
     if (!l->tab) {
         Listing*& slot = l->gen & 0x80000000 ? g_peek : g_go_list;
@@ -628,6 +699,8 @@ static void OnListing(Ui& ui, Listing* l) {
     if (marks.n) for (Entry& e : l->items) e.marked = HasHash(marks, HashItem(*l, e)) && (g_ignored || !e.ignored);
     marks.Free();
     if (!l->flat) FillSizes(*l, t->batch != nullptr);
+    if (!l->bin) MarkGit(*l);
+    if (same) WatchFolders(true);
     FreeMsg(t->list);
     t->list = l;
     t->loading = false;
@@ -683,6 +756,7 @@ static void OnSearch(Ui& ui, SearchMsg* m) {
         for (Entry& e : m->items) e.name += base;
         memcpy(l.names.Grow(m->names.n), m->names.data, m->names.n * sizeof(wchar_t));
         memcpy(l.items.Grow(m->items.n), m->items.data, m->items.n * sizeof(Entry));
+        MarkGit(l, l.items.n - m->items.n);
         t->unsorted = true;
     }
     t->scanned = m->scanned;
@@ -706,6 +780,8 @@ static void SetDrives(const DriveInfo* d, int n);
 static u32 DriveMask() { u32 m = 0; for (Place& p : g_places) if (p.drive) m |= 1u << (FoldCase(p.path[0]) - 'a'); return m; }
 
 static void OnSync(Ui& ui, SyncMsg* m);
+static void OnSpace(Ui& ui, SpaceMsg* m);
+static void CheckSpace(Ui& ui);
 static void OnPost(Ui& ui, void* msg) {
     Msg* m = (Msg*)msg;
     switch (m->kind) {
@@ -740,6 +816,8 @@ static void OnPost(Ui& ui, void* msg) {
         break;
     case MsgKind::Search: OnSearch(ui, (SearchMsg*)m); break;
     case MsgKind::Sync: OnSync(ui, (SyncMsg*)m); return;
+    case MsgKind::Space: OnSpace(ui, (SpaceMsg*)m); return;
+    case MsgKind::Git: OnGit(ui, (GitMsg*)m); return;
     case MsgKind::Drives: {
         u32 was = DriveMask();
         SetDrives(((DrivesMsg*)m)->drives, ((DrivesMsg*)m)->n);
@@ -797,6 +875,7 @@ static void OnPost(Ui& ui, void* msg) {
             if (t->dupes && d->turn != Turn::First) { t->changed_at = 0; Load(ui, *t); }       // files may be back that the list no longer has
         }
         ReadDrives(false);      // for the free space
+        CheckSpace(ui);
         break;
     }
     }
@@ -1164,7 +1243,7 @@ static void Eject(Ui& ui, wchar_t letter) {
 
 static void OpenRename(Ui& ui, Tab& t);
 static void OpenSync(Ui& ui);
-static void OnSync(Ui& ui, SyncMsg* m);
+static void OpenSpace(Ui& ui, const wchar_t* path);
 static void Exec(Ui& ui, Cmd c) {
     if (!g_focus->tabs.n) return;
     Tab& t = Cur();
@@ -1185,6 +1264,16 @@ static void Exec(Ui& ui, Cmd c) {
     case cGoTo: ui.OpenPalette(kGoTo, g_pal); break;
     case cRenameAll: OpenRename(ui, t); break;
     case cSync: OpenSync(ui); break;
+    case cSpace: OpenSpace(ui, t.path); break;
+    case cChanged: {        // files anywhere below, since a folder may hold many
+        bool on = WantsGit(ParseQuery(t.filter.View()));
+        t.flat = !on;
+        t.search = t.dupes = false;
+        t.scroll = {};
+        t.filter.Set(on ? L"" : L":changed");
+        Load(ui, t);
+        break;
+    }
     case cDupes:
         if (LeaveDupes(ui, t)) break;
         t.flat = t.search = false;
@@ -1475,6 +1564,30 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     if (ui.IconButton(r.CutRight(26), t.zoom < 3 ? icon::Grid : icon::List, t.zoom < 3 ? L"Thumbnails (Alt+G)" : L"Details (Alt+G)", true, 12)) Exec(ui, cGrid);
     r.CutRight(4);
 
+    // The branch, how far it is from the one it follows, and how much has changed.
+    const GitMsg* git = InBinTab(t) || t.editing_path ? nullptr : GitOf(t.path);
+    if (git && git->branch[0] && r.W() > 220) {
+        wchar_t b[160], ahead[24] = {}, behind[24] = {}, tip[200];
+        if (git->ahead) Fmt(ahead, L" \u2191%d", git->ahead);
+        if (git->behind) Fmt(behind, L" \u2193%d", git->behind);
+        TextStyle gs{Font::Text, 11.5f};
+        Str s = Fmt(b, L"%s%s%s", git->branch, ahead, behind);
+        float w = Min(ui.TextWidth(s, gs) + (git->changes ? 26 : 16), r.W() * 0.4f);
+        Rect c = r.CutRight(w).Center(w, 18);
+        r.CutRight(6);
+        Signal sig = ui.Interact(PathId(t) + 9, c);
+        bool on = WantsGit(ParseQuery(t.filter.View()));
+        if (sig.hot || on) ui.Fill(c, on ? th.selection : th.hover, 3);
+        ui.Box(c, {}, th.border, 3);
+        Rect in = c.Inset(8, 0);
+        if (git->changes) { Rect dot = in.CutRight(6).Center(6, 6); ui.Fill(dot, Rgb(th.dark ? 0xE0B050 : 0x9A6700), 3); in.CutRight(4); }
+        ui.Text(in, s, gs, th.muted);
+        ui.Tooltip(sig, PathId(t) + 9, git->unsafe ? Str{L"Changes are not shown: this repository's own settings could start programs"} : git->off ? Str{L"Git gave no answer, so changes are not shown"} :
+                   !git->changes ? Str{L"Nothing has changed"} : git->deleted ? Fmt(tip, L"%d changed, %d deleted. Click to show the changed ones", git->changes - git->deleted, git->deleted) :
+                   Fmt(tip, git->changes == 1 ? L"%d change. Click to show it" : L"%d changes. Click to show only those", git->changes));
+        if (sig.clicked && (git->changes || on)) Exec(ui, cChanged);
+    }
+
     if (t.editing_path) {
         ui.TextField(r, PathId(t), g_edit, L"Type a path");
         bool enter = ui.Key(VK_RETURN);
@@ -1723,6 +1836,14 @@ static void RenameField(Ui& ui, Rect r, Tab& t) {
     else if (ui.Key(VK_ESCAPE)) { FinishRename(ui, t, false); ui.Focus(0); }
 }
 
+static bool GitMark(GitState g, const Theme& th, Str& text, Color& c) {
+    static const wchar_t* letters[] = {L"", L"M", L"M", L"A", L"?", L"!", L"\u2022"};
+    if (g == GitNone || g > GitWithin) return false;
+    text = letters[g];
+    bool dark = th.dark;
+    c = g == GitConflict ? th.danger : g == GitStaged || g == GitAdded ? Rgb(dark ? 0x6CC58A : 0x1F8A4C) : g == GitNew ? Rgb(dark ? 0x6FB3E0 : 0x1F6FA8) : Rgb(dark ? 0xE0B050 : 0x9A6700);
+    return true;
+}
 static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
     const Theme& th = ui.theme;
     Id id = ui.MakeId(L"files");
@@ -1803,6 +1924,9 @@ static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
                 if (ItemInput(ui, t, i, s, row)) { ui.EndScroll(r, id ^ 0x20, content, t.scroll); return; }
                 ItemBack(ui, row, t, i, e, s.hot, focused, 0);
             }
+            Str mark;
+            Color mark_color;
+            if (GitMark((GitState)e.git, th, mark, mark_color)) ui.Text(name.CutRight(16), mark, {Font::Semibold, 11.5f}, mark_color, Align::Center);
             float dim = e.hidden || e.ignored ? 0.5f : 1.0f;
             FileIcon(ui, ic, *t.list, e, icon_size, dim);
             Color fg = e.marked ? Mix(th.accent, th.text, 0.45f) : th.text;
@@ -1858,6 +1982,9 @@ static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
                 ui.Text(name, n, {Font::Text, 12}, e.marked ? Mix(th.accent, th.text, 0.45f) : th.text, Align::Center);
             }
             float dim = e.hidden || e.ignored ? 0.5f : 1.0f;
+            Str mark;
+            Color mark_color;
+            if (GitMark((GitState)e.git, th, mark, mark_color)) ui.Text({cell.x1 - 20, cell.y0 + 4, cell.x1 - 4, cell.y0 + 20}, mark, {Font::Semibold, 12}, mark_color, Align::Center);
             Rect pic = in.Center(Min(in.W(), tile), Min(in.H(), tile));
             if (!HasThumb(*t.list, e) || !Thumb(ui, pic, *t.list, e, (int)tile, dim)) FileIcon(ui, pic, *t.list, e, tile < 90 ? 48 : 64, dim);
             wchar_t buf[32];
@@ -1905,6 +2032,7 @@ message:
     else if (t.filter.len && t.search) EmptyState(ui, r, icon::Search, L"No matches",
         t.list->skipped ? g_hidden ? L"Files ignored by git were skipped. Ctrl+I includes them." : L"Hidden and git-ignored files were skipped. Ctrl+H and Ctrl+I include them." :
         g_hidden ? L"Press Esc to leave the search." : L"Hidden folders were skipped. Ctrl+H includes them.");
+    else if (WantsGit(ParseQuery(t.filter.View()))) EmptyState(ui, r, icon::Check, GitOf(t.path) ? L"Git sees no changes here" : L"Not in a git repository", L"Press Esc to show everything.");
     else if (t.filter.len) EmptyState(ui, r, icon::Search, L"No matches in this folder", L"Press Ctrl+F to search subfolders too.");
     else if (t.list->ignored) EmptyState(ui, r, icon::Folder, L"Git ignores everything in this folder", L"Press Ctrl+I to show it.");
     else EmptyState(ui, r, icon::Folder, L"This folder is empty", L"Press Ctrl+Shift+N to create a folder in it.");
@@ -2715,6 +2843,7 @@ static void BenchStep(Ui& ui) {
 
 static void Frame(Ui& ui) {
     if (!g_focus || !g_focus->tabs.n) return;
+    WatchFolders();
     if (g_bench[0]) BenchStep(ui);
     ui.CaptionArea({0, 0, ui.window.x1, 32});
     bool tool = g_tool != Tool::None;
@@ -2745,7 +2874,7 @@ static void Frame(Ui& ui) {
         Inspector(ui, s);
         ui.Fill(line, ui.theme.border);
     }
-    if (tool) { if (g_tool == Tool::Rename) RenameView(ui, all); else if (g_tool == Tool::Sync) SyncView(ui, all); }
+    if (tool) { if (g_tool == Tool::Rename) RenameView(ui, all); else if (g_tool == Tool::Sync) SyncView(ui, all); else if (g_tool == Tool::Space) SpaceView(ui, all); }
     else {
         Layout(ui, all);
         DockTabs(ui);
@@ -2915,6 +3044,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app.on_activate = [](Ui& ui) {
         ReadDrives(false);
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && IsLoose(t->path)) t->changed_at = ui.time - 1;     // these are not watched
+        if (g_panes.n) WatchFolders(true);      // git only reports what happens at the top of its own folder
     };
     app.frame = [](Ui& ui) {
         static bool init;

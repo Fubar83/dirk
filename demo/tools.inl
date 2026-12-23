@@ -245,11 +245,28 @@ static struct {
     Scroll scroll;
 } g_sync;
 
+static struct {
+    SpaceJob* job;
+    SpaceMsg* m;                    // the result, or null while adding up
+    u32 id;
+    u64 scanned, bytes;
+    wchar_t path[kMaxPath];
+    u32 at;                         // the folder on screen
+    int cursor;
+    u32 deleting;                   // the item that was asked to go, or 0
+    bool undoing;
+    Scroll scroll;
+} g_space;
+
 static void CloseTool() {
     if (g_sync.job) EndSync(g_sync.job);
     g_sync.job = nullptr;
     FreeMsg(g_sync.m);
     g_sync.m = nullptr;
+    if (g_space.job) EndSpace(g_space.job);
+    g_space.job = nullptr;
+    FreeMsg(g_space.m);
+    g_space.m = nullptr;
     g_tool = Tool::None;
 }
 
@@ -474,4 +491,315 @@ static void SyncView(Ui& ui, Rect r) {
         Fmt(d, L"%s%s%s.", a1, over && gone ? L", and " : L"", a2);
         if (ui.Dialog(kSyncAsk, Fmt(b, work == 1 ? L"Make %d change?" : L"Make %d changes?", work), d, L"Sync") == 1) RunSync(ui);
     }
+}
+
+// ---------------------------------------------------------------- disk space
+constexpr Id kSpaceAsk = 0xD1A106ED;
+
+static void OpenSpace(Ui& ui, const wchar_t* path) {
+    auto& g = g_space;
+    wchar_t p[kMaxPath];
+    wcscpy_s(p, path);              // it may be g.path itself
+    CloseTool();
+    wcscpy_s(g.path, p);
+    g.scanned = g.bytes = 0;
+    g.at = g.deleting = 0;
+    g.undoing = false;
+    g.cursor = 0;
+    g.scroll = {};
+    g.job = StartSpace(++g.id, g.path);
+    g_tool = Tool::Space;
+    ui.Focus(0);
+    ui.Redraw();
+}
+
+static void OnSpace(Ui& ui, SpaceMsg* m) {
+    auto& g = g_space;
+    if (!g.job || m->id != g.id) { FreeMsg(m); return; }
+    g.scanned = m->scanned;
+    g.bytes = m->bytes;
+    ui.Redraw();
+    if (!m->done) { FreeMsg(m); return; }
+    EndSpace(g.job);
+    g.job = nullptr;
+    g.m = m;
+}
+
+static void SpacePath(u32 node, wchar_t (&out)[kMaxPath]) {
+    const SpaceMsg& m = *g_space.m;
+    u32 chain[kMaxPath / 2];
+    int n = 0;
+    for (u32 i = node; i && n < (int)ARRAYSIZE(chain); i = m.nodes[i].up) chain[n++] = i;
+    wcscpy_s(out, g_space.path);
+    while (n--) { wchar_t p[kMaxPath]; JoinPath(out, m.Name(m.nodes[chain[n]]), p); wcscpy_s(out, p); }
+}
+
+// After deleting: takes the item out if it is really gone.
+static void CheckSpace(Ui& ui) {
+    auto& g = g_space;
+    if (g.m && g.undoing) { OpenSpace(ui, g.path); return; }
+    if (!g.m || !g.deleting) return;
+    wchar_t p[kMaxPath];
+    SpacePath(g.deleting, p);
+    if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) {
+        SpaceNode& x = g.m->nodes[g.deleting];
+        x.gone = true;
+        u32 files = x.dir ? x.files : 1;
+        for (u32 i = x.up;; i = g.m->nodes[i].up) { g.m->nodes[i].size -= x.size; g.m->nodes[i].files -= files; if (!i) break; }
+    }
+    g.deleting = 0;
+}
+
+static Color SpaceColor(Ui& ui, const SpaceNode& x, int depth, bool open) {
+    static Listing l;       // only to ask for the look of a name
+    if (x.dir) return Mix(ui.theme.panel, Rgb(0xE5B454), open ? depth & 1 ? 0.24f : 0.14f : 0.5f);
+    Str n = g_space.m->Name(x);
+    l.names.data = const_cast<wchar_t*>(n.data());
+    Entry e{};
+    e.len = e.ext = (u16)n.size();
+    size_t dot = n.rfind(L'.');
+    if (dot != Str::npos && dot) e.ext = u16(dot + 1);
+    return Mix(ui.theme.panel, Rgb(LookFor(l, e).color), 0.6f);
+}
+
+struct SpaceMap { int left; u32 hit; Rect hit_rect; u32 hot_child; };      // left: rectangles that may still be drawn
+
+// Squarified: each row takes items as long as that makes them less narrow.
+static void DrawSpace(Ui& ui, Rect r, u32 node, int depth, u32 child, SpaceMap& map) {
+    const SpaceMsg& m = *g_space.m;
+    const SpaceNode& up = m.nodes[node];
+    double total = (double)up.size, scale = total > 0 ? r.W() * (double)r.H() / total : 0;
+    u32 i = 0;
+    auto item = [&](u32 k) -> u32 { return m.order[up.first + k]; };
+    while (i < up.count && r.W() >= 3 && r.H() >= 3 && map.left > 0) {
+        while (i < up.count && m.nodes[item(i)].gone) i++;
+        if (i == up.count) break;
+        double side = Min(r.W(), r.H()), sum = 0, worst = 1e30;
+        double big = m.nodes[item(i)].size * scale;
+        if (big < 12) break;                // the rest is too small to see
+        u32 end = i;
+        for (; end < up.count; end++) {
+            const SpaceNode& x = m.nodes[item(end)];
+            if (x.gone) continue;
+            double a = x.size * scale, s = sum + a;
+            if (a <= 0) break;
+            double w = Max(side * side * big / (s * s), s * s / (side * side * a));
+            if (w > worst) break;
+            worst = w;
+            sum = s;
+        }
+        bool wide = r.W() >= r.H();
+        float thick = Min(float(sum / side), wide ? r.W() : r.H());
+        Rect row = wide ? r.CutLeft(thick) : r.CutTop(thick);
+        for (; i < end && map.left > 0; i++) {
+            u32 at = item(i);
+            const SpaceNode& x = m.nodes[at];
+            if (x.gone) continue;
+            float len = float(x.size * scale / Max(thick, 0.01f));
+            Rect c = wide ? row.CutTop(len) : row.CutLeft(len);
+            if (c.W() < 2 || c.H() < 2) continue;
+            map.left--;
+            u32 first = depth ? child : at;
+            Rect t{c.x0, c.y0, c.x1 - 1, c.y1 - 1};
+            bool open = x.dir && t.W() > 26 && t.H() > 26;
+            ui.Fill(t, SpaceColor(ui, x, depth, open), Min(3.0f, Min(t.W(), t.H()) / 4));
+            if (c.Contains(ui.mouse)) { map.hit = at; map.hit_rect = t; map.hot_child = first; }
+            bool label = t.W() > 44 && t.H() > 17;
+            if (open) {
+                Rect in = t.Inset(2);
+                if (label) { Rect h = in.CutTop(15); ui.Text(h.Inset(3, 0), m.Name(x), {Font::Text, 11}, ui.theme.text); }
+                if (depth < 24) DrawSpace(ui, in, at, depth + 1, first, map);
+            } else if (label) ui.Text(Rect{t.x0, t.y0, t.x1, t.y0 + 17}.Inset(4, 0), m.Name(x), {Font::Text, 11}, ui.theme.text);
+        }
+        i = Max(i, end);
+    }
+}
+
+static void SpaceView(Ui& ui, Rect r) {
+    const Theme& th = ui.theme;
+    auto& g = g_space;
+    wchar_t b[kMaxPath + 100], n1[32], n2[32];
+    TextStyle tiny{Font::Text, 12};
+    ToolBar(ui, r, icon::Drive, L"Disk space");
+    ui.PushClip(r);
+    Rect foot = r.CutBottom(48);
+    bool close = false, go_in = false, go_up = false, show = false, again = false, remove = false;
+    u32 enter = 0;
+
+    if (!g.m || g.m->failed) {
+        Str c = FormatCount(g.scanned, n1), z = FormatSize(g.bytes, n2);
+        if (g.m) EmptyState(ui, r, icon::Lock, L"This folder can't be read", g.path);
+        else EmptyState(ui, r, icon::Drive, L"Adding up\u2026", Fmt(b, L"%.*s items, %.*s", (int)c.size(), c.data(), (int)z.size(), z.data()));
+    } else {
+        SpaceMsg& m = *g.m;
+        const SpaceNode& here = m.nodes[g.at];
+        // The way here. Every part goes back to that folder.
+        Rect top = r.CutTop(36).Inset(14, 5);
+        Str z = FormatSize(here.size, n1), c = FormatCount(here.files, n2);
+        Str total = Fmt(b, here.files == 1 ? L"%.*s in %.*s file" : L"%.*s in %.*s files", (int)z.size(), z.data(), (int)c.size(), c.data());
+        ui.Text(top.CutRight(ui.TextWidth(total) + 14), total, {}, th.text, Align::Right);
+        u32 chain[64];
+        int cn = 0;
+        for (u32 i = g.at;; i = m.nodes[i].up) { if (cn < 64) chain[cn++] = i; if (!i) break; }
+        float need = 0;
+        int first = 0;
+        for (; first < cn; first++) {
+            need += ui.TextWidth(chain[first] ? m.Name(m.nodes[chain[first]]) : Str{g.path}, tiny) + 26;
+            if (need > top.W() && first) break;
+        }
+        for (int i = first; i-- > 0;) {
+            Str name = chain[i] ? m.Name(m.nodes[chain[i]]) : Str{g.path};
+            Rect p = top.CutLeft(Min(ui.TextWidth(name, tiny) + 13, top.W()));
+            Signal s = ui.Interact(ui.MakeId(L"spaceway") + chain[i], p);
+            if (s.hot && i) ui.Fill(p, th.hover, 3);
+            ui.Text(p.Inset(6, 0), name, tiny, i ? s.hot ? th.text : th.muted : th.text);
+            if (i && top.W() > 12) ui.Icon(top.CutLeft(12), icon::ChevronRight, 7, th.faint);
+            if (s.clicked && i) { g.cursor = 0; g.scroll = {}; g.at = chain[i]; ui.Redraw(); ui.PopClip(); return; }
+        }
+        ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
+        r.y0 += 1;
+
+        // What is in it, largest first.
+        static Arr<u32> rows;
+        rows.Clear();
+        for (u32 i = 0; i < here.count; i++) if (u32 at = m.order[here.first + i]; !m.nodes[at].gone) rows.Push(at);
+        g.cursor = Clamp(g.cursor, 0, Max(0, rows.n - 1));
+        Rect list = r.W() > 560 ? r.CutLeft(Clamp(r.W() * 0.38f, 260.0f, 420.0f)) : r;
+        bool with_map = r.W() > 0 && list.x1 <= r.x0;
+
+        SpaceMap map{5000};
+        if (with_map) {
+            ui.Fill({r.x0, r.y0, r.x0 + 1, r.y1}, th.border);
+            Rect area = r.Inset(8);
+            ui.PushClip(area);
+            DrawSpace(ui, area, g.at, 0, 0, map);
+            Signal s = ui.Interact(ui.MakeId(L"spacemap"), area);
+            if (rows.n && map.hit && s.hot) {
+                ui.Box(map.hit_rect, {}, th.text, 3);
+                if (s.clicked || s.double_clicked) for (int i = 0; i < rows.n; i++) if (rows[i] == map.hot_child) g.cursor = i;
+                if (s.double_clicked && m.nodes[map.hot_child].dir) enter = map.hot_child;
+            } else map.hit = 0;
+            ui.PopClip();
+            if (!here.size) ui.Text(area, L"Nothing here takes up space", {}, th.faint, Align::Center);
+        }
+
+        constexpr float h = 26;
+        int page = Max(1, (int)(list.H() / h) - 1), was = g.cursor;
+        if (ui.Key(VK_DOWN)) g.cursor++;
+        if (ui.Key(VK_UP)) g.cursor--;
+        if (ui.Key(VK_NEXT)) g.cursor += page;
+        if (ui.Key(VK_PRIOR)) g.cursor -= page;
+        if (ui.Key(VK_HOME)) g.cursor = 0;
+        if (ui.Key(VK_END)) g.cursor = rows.n - 1;
+        g.cursor = Clamp(g.cursor, 0, Max(0, rows.n - 1));
+        static int seen;
+        if (g.cursor != was || g.cursor != seen) ui.ScrollTo(g.scroll, g.cursor * (double)h, (g.cursor + 1) * (double)h + 4, list.H());
+        seen = g.cursor;
+        Id id = ui.MakeId(L"space");
+        double content = rows.n * (double)h + 4;
+        ui.BeginScroll(list, id, content, g.scroll);
+        int from = Max(0, (int)(g.scroll.pos / h)), to = Min(rows.n, from + (int)(list.H() / h) + 2);
+        for (int i = from; i < to; i++) {
+            const SpaceNode& x = m.nodes[rows[i]];
+            float y = list.y0 + 1 + (float)(i * (double)h - g.scroll.pos);
+            Rect row{list.x0, y, list.x1, y + h};
+            Signal s = ui.Interact(id + 1000 + (u64)i, row);
+            if (s.pressed) g.cursor = i;
+            if (s.double_clicked) { if (x.dir) enter = rows[i]; else show = true; }
+            if (i == g.cursor) ui.Box(row, Fade(th.accent, th.dark ? 0.42f : 0.28f), th.accent);
+            else if (s.hot || (map.hit && map.hot_child == rows[i])) ui.Fill(row, th.hover);
+            Rect in = row.Inset(12, 0);
+            double part = here.size ? (double)x.size / here.size : 0;
+            wchar_t p[16];
+            ui.Text(in.CutRight(42), Fmt(p, part >= 0.0995 ? L"%.0f%%" : L"%.1f%%", part * 100), {Font::Text, 11.5f}, th.faint, Align::Right);
+            ui.Text(in.CutRight(62), FormatSize(x.size, n1), tiny, i == g.cursor ? th.text : th.muted, Align::Right);
+            Rect bar = Rect{in.x0 + 24, row.y1 - 4, in.x1, row.y1 - 2};
+            ui.Fill({bar.x0, bar.y0, bar.x0 + bar.W() * (float)part, bar.y1}, Fade(th.accent, 0.75f), 1);
+            Rect pic = in.CutLeft(16);
+            pic.y1 -= 3;
+            ui.Icon(pic, x.dir ? x.unread ? icon::Lock : icon::Folder : icon::Page, 13, x.dir ? Rgb(0xE5B454) : th.muted);
+            in.CutLeft(8);
+            ui.Text({in.x0, in.y0, in.x1, in.y1 - 3}, m.Name(x), {}, th.text);
+        }
+        ui.EndScroll(list, id, content, g.scroll);
+        if (!rows.n) ui.Text(list, L"This folder is empty", {}, th.faint, Align::Center);
+
+        u32 sel = rows.n ? rows[g.cursor] : 0;
+        go_in |= ui.Key(VK_RETURN) || ui.Key(VK_RIGHT);
+        go_up |= ui.Key(VK_BACK) || ui.Key(VK_LEFT) || ui.MouseButton(3);
+        show |= ui.Key(VK_RETURN, ModCtrl);
+        remove = ui.Key(VK_DELETE) && sel && !g.deleting;
+        if (go_in && sel) { if (m.nodes[sel].dir) enter = sel; else show = true; }
+
+        // What the mouse is on, or the drive's free space.
+        ui.Fill(foot, th.window);
+        ui.Fill({foot.x0, foot.y0, foot.x1, foot.y0 + 1}, th.border);
+        Rect f = foot.Inset(16, 10);
+        close |= ui.Button(f.CutRight(80), L"Close");
+        f.CutRight(8);
+        if (ui.Button(f.CutRight(110), L"Show in list", sel ? ButtonKind::Primary : ButtonKind::Normal) && sel) show = true;
+        f.CutRight(12);
+        if (map.hit) {
+            wchar_t p[kMaxPath];
+            SpacePath(map.hit, p);
+            size_t skip = wcslen(g.path);
+            while (p[skip] == '\\') skip++;
+            Str zs = FormatSize(m.nodes[map.hit].size, n1);
+            ui.Text(f, Fmt(b, L"%.*s   %s", (int)zs.size(), zs.data(), p + skip), tiny, th.text);
+        } else {
+            wchar_t miss[80] = {};
+            if (m.unread) Fmt(miss, m.unread == 1 ? L"%d folder could not be read, so it is missing here.  " : L"%d folders could not be read, so they are missing here.  ", m.unread);
+            Str zs{};
+            for (Place& p : g_places) if (p.drive && FoldCase(p.path[0]) == FoldCase(g.path[0])) zs = FormatSize(p.free_bytes, n1);
+            ui.Text(f, zs.size() ? Fmt(b, L"%s%.*s free on %c:", miss, (int)zs.size(), zs.data(), g.path[0]) : Str{miss}, tiny, m.unread ? th.text : th.muted);
+        }
+
+        if (ui.Key('Z', ModCtrl)) { g.undoing = true; Undo(ui, false); }
+        if (enter) { g.at = enter; g.cursor = 0; g.scroll = {}; ui.Redraw(); }
+        else if (go_up && g.at) {
+            u32 was_at = g.at;
+            g.at = m.nodes[g.at].up;
+            g.cursor = 0;
+            const SpaceNode& now = m.nodes[g.at];
+            for (u32 i = 0, k = 0; i < now.count; i++) { u32 at = m.order[now.first + i]; if (at == was_at) g.cursor = (int)k; k += !m.nodes[at].gone; }
+            g.scroll = {};
+            seen = -1;
+            ui.Redraw();
+        } else if (show && sel) {
+            wchar_t p[kMaxPath], up[kMaxPath];
+            SpacePath(sel, p);
+            Tab& t = Cur();
+            if (ParentOf(p, up)) {
+                CloseTool();
+                Navigate(ui, t, up);
+                _snwprintf_s(t.reselect, _TRUNCATE, L"%s", wcsrchr(p, L'\\') + 1);
+                ui.PopClip();
+                return;
+            }
+        } else if (remove) ui.OpenDialog(kSpaceAsk);
+        if (ui.IsOpen(kSpaceAsk) && sel) {
+            Str name = m.Name(m.nodes[sel]);
+            if (ui.Dialog(kSpaceAsk, Fmt(b, L"Delete \u201C%.*s\u201D", Min((int)name.size(), 60), name.data()), L"This goes to the Recycle Bin, so the space is only free once you empty that.", L"Delete", nullptr, true) == 1) {
+                wchar_t p[kMaxPath];
+                SpacePath(sel, p);
+                g_op_paths.Clear();
+                int n = (int)wcslen(p) + 1;
+                memcpy(g_op_paths.Grow(n), p, n * sizeof(wchar_t));
+                g_op_paths.Push(0);
+                g_op_count = 1;
+                g.deleting = sel;
+                GiveOp(ui, Op::Delete, nullptr);
+            }
+        }
+    }
+    if (!g.m || g.m->failed) {
+        ui.Fill(foot, th.window);
+        ui.Fill({foot.x0, foot.y0, foot.x1, foot.y0 + 1}, th.border);
+        close |= ui.Button(foot.Inset(16, 10).CutRight(80), L"Close");
+    }
+    ui.PopClip();
+    again |= ui.Key(VK_F5);
+    close |= ui.Key(VK_ESCAPE);
+    if (again) OpenSpace(ui, g.path);
+    else if (close) { CloseTool(); ui.Redraw(); }
 }

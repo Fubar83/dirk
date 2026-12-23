@@ -1,5 +1,6 @@
 // The filter's query language, and searching a whole folder tree with it.
 #include "copy.h"
+#include "tree.h"
 #include <windows.h>
 #include <bcrypt.h>
 #include <stdio.h>
@@ -17,11 +18,12 @@ static const struct { const wchar_t* name; const wchar_t* exts; } kKinds[] = {
     {L"program", L"|exe|msi|msix|appx|dll|sys|"},
 };
 constexpr int kKindCount = ARRAYSIZE(kKinds);
-constexpr u32 kFolder = 1u << kKindCount, kFile = kFolder << 1;
+constexpr u32 kFolder = 1u << kKindCount, kFile = kFolder << 1, kChanged = kFile << 1;
 
 static u32 KindOf(const Entry& e, Str name) {
-    if (e.dir) return kFolder;
-    u32 m = kFile;
+    u32 git = e.git ? kChanged : 0;
+    if (e.dir) return kFolder | git;
+    u32 m = kFile | git;
     size_t dot = name.rfind(L'.');
     if (dot == Str::npos || name.size() - dot > 8) return m;
     wchar_t x[12] = L"|";
@@ -32,6 +34,8 @@ static u32 KindOf(const Entry& e, Str name) {
     for (int i = 0; i < kKindCount; i++) if (wcsstr(kKinds[i].exts, x)) m |= 1u << i;
     return m;
 }
+
+bool WantsGit(const Query& q) { return (q.kinds | q.not_kinds) & kChanged; }
 
 bool Wild(Str p, Str s) {
     // Remembers only the last star, so it cannot blow up on patterns with many of them.
@@ -99,6 +103,7 @@ static void AddOperator(Query& q, Str t, bool exclude) {
         for (int i = 0; i < kKindCount; i++) if (IsPrefix(t, kKinds[i].name)) { kind = 1u << i; break; }
         if (!kind && IsPrefix(t, L"folder")) kind = kFolder;
         if (!kind && IsPrefix(t, L"file")) kind = kFile;
+        if (!kind && IsPrefix(t, L"changed")) kind = kChanged;
         if (kind) { (exclude ? q.not_kinds : q.kinds) |= kind; return; }
         int days = IsPrefix(t, L"today") ? 0 : IsPrefix(t, L"week") ? 7 : IsPrefix(t, L"month") ? 31 : IsPrefix(t, L"year") ? 365 : -1;
         if (days < 0 || exclude) return;
@@ -213,7 +218,9 @@ int MatchItem(const Query& q, const Entry& e, Str full, size_t name_at, u32 fold
     }
     if (q.kinds | q.not_kinds) {
         u32 k = KindOf(e, name);
-        if ((q.kinds && !(k & q.kinds)) || k & q.not_kinds) return -1;
+        // Being changed comes on top of the kind, and while searching nobody knows yet.
+        u32 want = q.kinds & ~kChanged, not_want = e.git == GitUnknown ? q.not_kinds & ~kChanged : q.not_kinds;
+        if ((want && !(k & want)) || (q.kinds & kChanged && !(k & kChanged)) || k & not_want) return -1;
     }
     u8 best[32];
     memset(best, 4, sizeof best);
@@ -273,7 +280,7 @@ u64 MatchMarks(const Query& q, Str name) {
 // True if everything q finds is also found by base, so that results for base only need filtering.
 bool Narrows(const Query& q, const Query& base) {
     if (q.min_size < base.min_size || q.max_size > base.max_size || q.since < base.since) return false;
-    if ((base.kinds && (!q.kinds || q.kinds & ~base.kinds)) || base.not_kinds & ~q.not_kinds) return false;
+    if ((base.kinds && (!q.kinds || q.kinds & ~base.kinds)) || base.kinds & kChanged & ~q.kinds || base.not_kinds & ~q.not_kinds) return false;
     if (q.words != base.words) return false;        // with another word, folders may now supply the old ones
     for (int i = 0; i < base.n; i++) {
         const Query::Term& b = base.terms[i];
@@ -327,6 +334,9 @@ struct SearchJob {
 
     Query q;
     bool hidden;
+    SRWLOCK open;
+    bool opened;
+    Cache* cache;                   // listings kept from the last time, or null
     IgnoreSet* ignores;             // null: include what git ignores
     u32 tab, gen;
     LARGE_INTEGER start;
@@ -341,6 +351,7 @@ static void Unref(SearchJob* s) {
     s->same.Free();
     FreeMsg(s->out);
     FreeIgnores(s->ignores);
+    CloseCache(s->cache);
     free(s);
 }
 
@@ -518,6 +529,10 @@ static DWORD WINAPI SearchThread(void* ctx) {
     wchar_t path[kMaxPath * 2 + 16];
     memcpy(path, s->root, rn * sizeof(wchar_t));
     wchar_t* rel = path + rn;
+    AcquireSRWLockExclusive(&s->open);
+    if (!s->opened) { s->cache = OpenCache(s->root); s->opened = true; }
+    ReleaseSRWLockExclusive(&s->open);
+    FolderReader r{};
     for (;;) {
         AcquireSRWLockExclusive(&s->lock);
         while (!s->cancel && s->pending && s->head == s->dirs.n) SleepConditionVariableSRW(&s->more, &s->lock, INFINITE, 0);
@@ -529,7 +544,6 @@ static DWORD WINAPI SearchThread(void* ctx) {
         size_t pn = wcslen(dir);
         memcpy(rel, dir, (pn + 1) * sizeof(wchar_t));
         free(dir);
-        wcscpy_s(rel + pn, 2, L"*");
         subs.Clear();
         items.Clear();
         names.Clear();
@@ -537,11 +551,9 @@ static DWORD WINAPI SearchThread(void* ctx) {
         int scanned = 0;
         bool git = false, file = false, skipped = false;
         WIN32_FIND_DATAW d;
-        HANDLE h = FindFirstFileExW(path, FindExInfoBasic, &d, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
-        if (h != INVALID_HANDLE_VALUE) {
-            do {
+        if (OpenFolder(r, s->cache, path)) {
+            while (!s->cancel && NextItem(r, d)) {
                 const wchar_t* f = d.cFileName;
-                if (f[0] == '.' && (!f[1] || (f[1] == '.' && !f[2]))) continue;
                 git |= !wcscmp(f, L".git");
                 file |= !wcscmp(f, L".gitignore");
                 if (!s->hidden && d.dwFileAttributes & FILE_ATTRIBUTE_HIDDEN) continue;
@@ -550,6 +562,7 @@ static DWORD WINAPI SearchThread(void* ctx) {
                 scanned++;
                 memcpy(rel + pn, f, (n + 1) * sizeof(wchar_t));
                 Entry e = MakeEntry(d, (int)pn, (int)n);
+                e.git = GitUnknown;
                 if (e.dir && !e.link) {
                     wchar_t* sub = (wchar_t*)malloc((pn + n + 2) * sizeof(wchar_t));
                     if (!sub) abort();
@@ -563,9 +576,9 @@ static DWORD WINAPI SearchThread(void* ctx) {
                 e.name = (u32)names.n;
                 memcpy(names.Grow(int(pn + n)), rel, (pn + n) * sizeof(wchar_t));
                 items.Push(e);
-            } while (!s->cancel && FindNextFileW(h, &d));
-            FindClose(h);
+            }
         }
+        CloseFolder(r);
         if (s->ignores && !s->cancel) {
             Str here{path, rn + pn};
             const Rules* rules = EnterFolder(s->ignores, pn ? next.rules : RulesAbove(s->ignores, here), here, git, file);
@@ -624,6 +637,7 @@ static DWORD WINAPI SearchThread(void* ctx) {
     subs.Free();
     items.Free();
     names.Free();
+    r.record.Free();
     if (s->dupes && !s->cancel) FindDupes(s);
     Unref(s);
     return 0;

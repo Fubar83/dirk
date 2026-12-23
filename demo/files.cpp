@@ -172,6 +172,8 @@ void FreeMsg(Msg* m) {
     }
     if (m->kind == MsgKind::Search) { ((SearchMsg*)m)->items.Free(); ((SearchMsg*)m)->names.Free(); }
     if (m->kind == MsgKind::Sync) { ((SyncMsg*)m)->rows.Free(); ((SyncMsg*)m)->names.Free(); }
+    if (m->kind == MsgKind::Space) { ((SpaceMsg*)m)->nodes.Free(); ((SpaceMsg*)m)->names.Free(); ((SpaceMsg*)m)->order.Free(); }
+    if (m->kind == MsgKind::Git) ((GitMsg*)m)->items.Free();
     if (m->kind == MsgKind::Image) free(((ImageMsg*)m)->px);
     if (m->kind == MsgKind::Preview) { ((PreviewMsg*)m)->text.Free(); ((PreviewMsg*)m)->lines.Free(); }
     if (m->kind == MsgKind::Done) { FreeUndo(((DoneMsg*)m)->back); FreeUndo(((DoneMsg*)m)->rest); }

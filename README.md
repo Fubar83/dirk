@@ -66,6 +66,7 @@ under the cursor if nothing is marked.
 | Ctrl+M, Ctrl+Shift+M | Mark what is new or changed compared with the other pane; sync the two panes |
 | Ctrl+Shift+R, or F2 with several marked | Rename them together |
 | Ctrl+Shift+D | Find duplicates in this folder and below |
+| Ctrl+Shift+U | Show what takes up space here |
 | Ctrl+Shift+S | Add up folder sizes: the marked folders, or all of them |
 | Ctrl+P, Ctrl+L | Go to a folder, edit the path (also F4, Alt+D) |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab | New, close, reopen, next tab |
@@ -88,17 +89,30 @@ Filtering and searching understand the same things. All of them have to hold, in
 | `>10mb`, `<1.5k` | Files by size. A bare number means MB |
 | `:image` `:video` `:audio` `:document` `:code` `:archive` `:program` `:folder` `:file` | By kind; two letters are enough |
 | `:today` `:week` `:month` `:year` | Changed since midnight, or in the last 7, 31 or 365 days |
+| `:changed` | What git sees as changed, new or in conflict |
 
 Sorted by name, the best fits come first: the whole name, then its start, the start of a word, and the rest. If nothing
-in a folder fits, names with the same letters in order are shown (`rdm` for readme). A search reads the disk as it goes,
-without an index, shows matches as they are found, and stops after about 20,000. It looks at names, not inside files, and
+in a folder fits, names with the same letters in order are shown (`rdm` for readme). A search shows matches as they
+are found, and stops after about 20,000. It looks at names, not inside files, and
 skips hidden folders unless Ctrl+H is on.
+
+The first search below a folder reads the disk and keeps what it read in memory, so the next ones there take a fraction of
+the time. Windows reports every change, and only folders that changed are read again. Nothing is written to disk. The
+listings go when no tab is inside that folder any more, after ten minutes without use, and stop growing at 192 MB. Network and
+removable drives are read every time.
 
 Files that git ignores are left out of lists, flattened folders and searches, and the footer says how many. Ctrl+I shows
 them, dimmed. The rules are git's own: `.gitignore` at every level, `.git/info/exclude` and your global excludes file,
 and tracked files always show. `.git` itself counts as ignored. A folder that is ignored as a whole shows everything once you open it. A list notices
 changes in its own folder; after editing a `.gitignore` further up, reload with F5. Folder sizes and file operations on a
 folder include what is ignored.
+
+**Git status** shows next to names: `M` changed (green once staged), `A` added, `?` new, `!` in conflict, and a dot on folders with
+changes inside. The branch is next to the path, with how many commits it is ahead or behind; click it to list all changed
+files. Deleted files are only counted. It comes from the `git` you have installed, run in the background, and is read again when a listing changes, after
+a commit, and when you come back to the window. An edit deeper down shows then, or with F5. Opening a folder never runs programs that a repository brings along: if its
+own settings define filters (Git LFS set up for one repository does), include other files or point to a server, only the branch is shown.
+Network drives are left out.
 
 There are one or two panes, side by side. Copying and moving across starts at once, since it can be undone; the only question
 is about names that are already taken. With a single pane it asks for a folder. "Copy to a folder" and "Move to a folder" in the
@@ -123,6 +137,11 @@ empty files and files that are only online are left out.
 row can be changed with Left, Right, Space and Del. "Both ways" and "Update" never delete; "Mirror" does, to the Recycle Bin
 and only after all copying went well. Replaced files can't be brought back, so it asks first. Links are left out, and so is
 any folder that can't be read, which is never taken for an empty one.
+
+**Disk space** adds up a folder and shows it as a list, largest first, and as a map in which every file has the area it takes.
+Right or Enter goes into a folder, Left goes up, Ctrl+Enter shows the item in the file list, Del moves it to the Recycle Bin after
+asking, F5 counts again. It uses file sizes, not what they occupy on disk: links and files that are only online are left out, hard links count
+every time. Folders that could not be read are counted at the bottom.
 
 Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that were
 replaced by a copy or move cannot be brought back.
@@ -172,8 +191,10 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `demo/files.cpp` | Listing, sorting, folder sizes, previews |
 | `demo/search.cpp` | Query language, searching subfolders |
 | `demo/ignore.cpp` | Git's ignore rules |
+| `demo/git.cpp` | Git status |
+| `demo/tree.cpp`, `demo/tree.h` | Folder listings kept in memory, adding up disk space |
 | `demo/copy.cpp` | Copying and moving, links |
-| `demo/tools.cpp`, `demo/tools.inl` | Renaming many items and folder sync: the work, and the views |
+| `demo/tools.cpp`, `demo/tools.inl` | Renaming many items, folder sync, disk space: the work, and the views |
 | `demo/drives.cpp` | Drives, eject, Recycle Bin |
 | `demo/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
 | `demo/main.cpp` | Panes, tabs, commands |
@@ -183,4 +204,4 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 - UI Automation (screen readers cannot see the controls)
 - Complex text shaping (Arabic, Indic scripts, ligatures) and colour emoji
 - Multi-line text editing, multiple windows
-- Batch rename, searching inside files
+- Searching inside files

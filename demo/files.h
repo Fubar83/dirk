@@ -4,7 +4,7 @@
 
 constexpr int kMaxPath = 1024;
 
-enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync };
+enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git };
 struct Msg { MsgKind kind; };
 
 struct Entry {
@@ -19,6 +19,7 @@ struct Entry {
     enum : fl::u8 { NoSize, Sizing, Sized, Partial } sized;     // folders only; Partial = some of it was not readable
     fl::u8 rank;        // how well it fits the filter; lower is better
     fl::u64 size, time;
+    fl::u8 git;         // a GitState; GitUnknown while searching
     fl::u32 group;      // copies of the same file, in a list of duplicates
 };
 
@@ -102,6 +103,7 @@ Entry MakeEntry(const _WIN32_FIND_DATAW& d, int prefix, int len);   // without E
 //   !word                                          not in the name
 //   >10mb  <1kb                                    size
 //   :image :video :audio :document :code :archive :program :folder :file    kind
+//   :changed                                       git sees a change; not known yet while searching
 //   :today :week :month :year                      modified since
 struct Query {
     struct Term { fl::u16 at, len; fl::u8 group; bool exclude, wild, path, exact, dir; };     // terms in one group are alternatives
@@ -119,6 +121,7 @@ fl::u32 MatchFolder(const Query& q, fl::Str folder);                // the words
 int MatchItem(const Query& q, const Entry& e, fl::Str full, size_t name_at, fl::u32 folder, bool fuzzy = false);    // rank, or -1
 fl::u64 MatchMarks(const Query& q, fl::Str name);                   // characters to highlight
 bool Narrows(const Query& q, const Query& base);
+bool WantsGit(const Query& q);
 bool Wild(fl::Str pattern, fl::Str s);
 bool WildPath(fl::Str pattern, fl::Str path);
 
@@ -133,6 +136,9 @@ const Rules* RulesAbove(IgnoreSet* s, fl::Str dir);     // in force where dir is
 const Rules* EnterFolder(IgnoreSet* s, const Rules* up, fl::Str dir, bool has_git, bool has_gitignore);
 const Rules* EnterIgnored(IgnoreSet* s, const Rules* up);       // for a folder that came back as Tracked
 Ignore Ignored(const Rules* r, fl::Str path, size_t name_at, bool dir);
+
+// The .git folder of the working tree at top, and the one with what all its worktrees share. No slash at the end.
+bool GitFolders(const wchar_t* top, wchar_t (&git)[kMaxPath], wchar_t (&common)[kMaxPath]);
 
 // Searches everything below path, posting SearchMsgs until one says done.
 struct SearchJob;
@@ -173,6 +179,43 @@ SyncJob* StartSync(fl::u32 id, const wchar_t* left, const wchar_t* right);      
 void EndSync(SyncJob* s);
 enum class SyncMode : fl::u8 { Both, UpdateRight, MirrorRight, UpdateLeft, MirrorLeft };
 void PlanSync(SyncMsg& m, SyncMode mode);       // sets what to do with each row
+
+// Adds up everything below a folder for the view of the disk space. The children of a node are next to each other.
+struct SpaceNode {
+    fl::u32 name, up, first, count;     // the first node is the folder itself
+    fl::u16 len;
+    bool dir, unread, gone;
+    fl::u32 files;
+    fl::u64 size;
+};
+struct SpaceMsg : Msg {
+    fl::u32 id;
+    bool done, failed;
+    int unread;                         // folders that could not be read to the end
+    fl::u64 scanned, bytes;
+    fl::Arr<SpaceNode> nodes;
+    fl::Arr<wchar_t> names;
+    fl::Arr<fl::u32> order;             // from first on: the children, the largest first
+    fl::Str Name(const SpaceNode& x) const { return {names.data + x.name, x.len}; }
+};
+struct SpaceJob;
+SpaceJob* StartSpace(fl::u32 id, const wchar_t* path);      // posts SpaceMsgs until one says done
+void EndSpace(SpaceJob* s);
+void KeepCaches(const wchar_t* const* paths, int n);        // lets go of listings that none of these folders is in
+
+// What git thinks of the files. Runs git itself, in the background.
+enum GitState : fl::u8 { GitNone, GitModified, GitStaged, GitAdded, GitNew, GitConflict, GitWithin, GitUnknown = 255 };     // Within: a folder with changes below
+struct GitItem { fl::u64 key; GitState state; };
+struct GitMsg : Msg {
+    wchar_t root[kMaxPath], branch[64];
+    bool off;                           // git was not asked, or gave no answer
+    bool unsafe;                        // because the repository's own settings may start programs
+    int ahead, behind, changes, deleted;    // deleted: part of the changes, but in no list
+    fl::Arr<GitItem> items;             // sorted by key
+};
+fl::u64 GitKey(fl::u64 h, fl::Str path);        // of a path relative to the root; start with 0
+GitState GitLookup(const GitMsg& m, fl::u64 key);
+void GitShow(const wchar_t* const* folders, int n, bool again);      // the folders on screen. again: something may have changed
 
 // Drives. A loose one is never watched for changes, since that would keep it from being ejected, by us or anyone.
 int FixedDrives(DriveInfo (&out)[26]);
