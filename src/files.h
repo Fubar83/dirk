@@ -40,6 +40,7 @@ struct Listing : Msg {
     haft::Arr<haft::u32> real;      // for each item there, where in names its present path starts, ending with a null
     bool dupes;         // files with the same content; then flat is set as well
     bool archive;       // the path leads into an archive, or to one
+    bool editable;      // there: a zip file, which can be changed
     bool direct;        // there: any file can be had without unpacking others before it
     haft::u8 arc;         // there: why it failed, as an ArcError
     haft::Arr<wchar_t> locked;      // there: which archive needs a password
@@ -70,11 +71,11 @@ struct PackedMsg : Msg { haft::u8 arc; wchar_t path[kMaxPath], file[kMaxPath], l
 struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; haft::u64 total, free; float used; };    // loose: can be ejected
 struct DrivesMsg : Msg { int n; DriveInfo drives[26]; };
 struct EjectMsg : Msg { wchar_t letter; bool ok, busy; };
-enum class Op : haft::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync };
+enum class Op : haft::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync, Pack };
 // How to reverse one finished operation. Reversing it gives another set, which is how redo works.
 struct UndoStep {
-    enum Kind : haft::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
-    wchar_t *from, *to;             // Restore: from is null and id names the item in the Recycle Bin
+    enum Kind : haft::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder, Unzip } kind;
+    wchar_t *from, *to;             // Restore: from is null and id names the item in the Recycle Bin. Unzip: a zip file, and what turns it back
     struct _ITEMIDLIST* id;
     bool dir;                       // for a Move: from is a folder
 };
@@ -94,6 +95,9 @@ struct DoneMsg : Msg {
     haft::u8 arc;           // copying out of an archive failed, as an ArcError; RetryOp tries it again
     bool unpacked;          // all of an archive, into a folder of its own
     int bad, odd;           // files in there that are damaged, or packed in an unknown way
+    bool zip;               // a zip file was made or changed
+    bool no_undo;           // there: without room for what undoing it takes
+    int unread;             // there: files that could not be read, and are not in it
     const wchar_t* locked;  // the archive that needs a password. Lives as long as job
     void* token;
 };
@@ -244,12 +248,13 @@ void RequestImage(haft::u64 key, const wchar_t* path, int px, bool thumbnail);  
 void LoadPreview(haft::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
 // RenameAll takes pairs of paths, old and new. Sync takes threes: "c" to copy, "r" to replace or "d" to delete, then from and to.
+// Pack makes the zip file that arg names. Copy, Move, Delete, Rename and NewFolder also work in zip files.
 // Copies and moves are done here, see copy.h; what needs more rights or is in use goes to Windows, like all other operations.
 OpJob* StartOp(HWND__* owner, Op op, haft::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
 OpJob* StartUndo(HWND__* owner, UndoSet* set, Turn turn);           // takes over set
 enum class Clash : haft::u8 { Skip, Replace, Newer, KeepBoth };
 void AnswerClash(OpJob* j, Clash how);          // goes on with it; another DoneMsg follows
-struct OpState { bool own, scanning, can_stop, stopping; Op op; haft::u64 bytes, total; int files, of; float seconds; };    // own: not in the hands of Windows
+struct OpState { bool zip, own, scanning, can_stop, stopping; Op op; haft::u64 bytes, total; int files, of; float seconds; };    // own: not in the hands of Windows
 OpState GetOp(OpJob* j);
 void StopOp(OpJob* j);
 void EndOp(OpJob* j);

@@ -224,6 +224,9 @@ struct OpJob {
     ArcError arc;
     int bad, odd;
     wchar_t* locked;
+    // For changes to zip files.
+    bool zip, no_undo;
+    int unread, taken;
 };
 static Arr<wchar_t*> s_temps;       // the same folders, for FinishOps
 static volatile LONG s_busy;        // operations that are not waiting for Windows
@@ -240,7 +243,7 @@ static bool Folder(const wchar_t* p) { DWORD a = GetFileAttributesW(p); return a
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id) {
     set->steps.Push({kind, from ? _wcsdup(from) : nullptr, to ? _wcsdup(to) : nullptr, id, kind == UndoStep::Move && Folder(from)});
 }
-static void FreeStep(UndoStep& s) { free(s.from); free(s.to); CoTaskMemFree(s.id); }
+static void FreeStep(UndoStep& s) { if (s.kind == UndoStep::Unzip) DeleteFileW(s.to); free(s.from); free(s.to); CoTaskMemFree(s.id); }
 void FreeUndo(UndoSet* set) {
     if (!set) return;
     for (UndoStep& s : set->steps) FreeStep(s);
@@ -560,7 +563,88 @@ static HRESULT SyncDelete(OpJob* j, Recorder& rec, bool& aborted) {
     return hr;
 }
 
+// Zip files, made or changed. See archive.h.
+static bool ForZip(OpJob* j) {
+    switch (j->op) {
+    case Op::Pack: return true;
+    case Op::Copy: case Op::Move: return ArchiveAt(j->arg) != 0;
+    case Op::Delete: case Op::Rename: case Op::NewFolder: return InArchive(j->paths.data);
+    default: return false;
+    }
+}
+static HRESULT Zipped(OpJob* j, ArcError e, const Packing& p) {
+    Copier& c = j->copy;
+    c.lost += p.links;
+    c.gone += p.gone;
+    j->unread += p.unread;
+    j->arc = e;
+    if (p.locked[0]) { free(j->locked); j->locked = _wcsdup(p.locked); }
+    if (c.stop || e == ArcError::Stopped) { c.stop = 1; j->arc = ArcError::None; return S_OK; }
+    return e == ArcError::None ? S_OK : e == ArcError::Full ? HRESULT_FROM_WIN32(ERROR_DISK_FULL) : E_FAIL;
+}
+static Packing* NewPacking(Copier& c) {
+    Packing* p = (Packing*)calloc(1, sizeof(Packing));
+    if (!p) abort();
+    p->stop = &c.stop; p->scanning = &c.scanning; p->bytes = &c.bytes; p->total = &c.total; p->files = &c.files; p->of = &c.of;
+    return p;
+}
+static HRESULT ZipJob(OpJob* j, Recorder& rec, bool& aborted) {
+    Copier& c = j->copy;
+    Packing* p = NewPacking(c);
+    const wchar_t* paths = j->paths.data;
+    wchar_t zip[kMaxPath] = L"";
+    j->zip = true;
+    c.bytes = c.total = c.files = c.of = 0;
+    j->since = GetTickCount64();
+    j->own = true;
+    p->how = j->how;
+    ArcError e = ArcError::None;
+    bool into = j->op == Op::Copy || j->op == Op::Move;
+    if (into) for (const wchar_t* s = paths; *s; s += wcslen(s) + 1) c.inside |= j->op == Op::Move && (Below(s, j->arg) || !_wcsicmp(s, j->arg));
+    if (c.inside) {}
+    else if (j->op == Op::Move && InArchive(paths)) { free(p); return HRESULT_FROM_WIN32(ERROR_WRITE_PROTECT); }
+    else if (j->op == Op::Pack) e = MakeZip(paths, j->arg, *p);
+    else if (into) e = AddToZip(paths, j->arg, !j->asked, *p);
+    else if (j->op == Op::Delete) e = DeleteFromZip(paths, *p);
+    else if (j->op == Op::Rename) e = RenameInZip(paths, j->arg, *p);
+    else e = FolderInZip(paths, *p);
+    j->spent += GetTickCount64() - j->since;
+    j->own = false;
+    HRESULT hr = Zipped(j, e, *p);
+    aborted = c.stop && SUCCEEDED(hr);
+    j->taken = SUCCEEDED(hr) && !aborted && !p->changed ? p->clashes : 0;
+    if (p->changed) {
+        const wchar_t* in = into ? j->arg : paths;
+        wcsncpy_s(zip, in, j->op == Op::Pack ? 0 : ArchiveAt(in));
+        if (j->op == Op::Pack) AddStep(j->set, UndoStep::Recycle, j->arg, nullptr);
+        else if (p->undo[0]) AddStep(j->set, UndoStep::Unzip, zip, p->undo);
+        else j->no_undo = true;
+    }
+    // What was moved goes to the Recycle Bin, once all of it is in the zip.
+    if (j->op == Op::Move && p->changed) {
+        if (InArchive(paths) || p->unread || p->links || p->gone || p->skipped) c.kept = j->count;
+        else {
+            IFileOperation* op = nullptr;
+            HRESULT r = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
+            if (SUCCEEDED(r)) r = op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_ADDUNDORECORD);
+            if (SUCCEEDED(r)) r = op->SetOwnerWindow(j->owner);
+            for (const wchar_t* s = paths; SUCCEEDED(r) && *s; s += wcslen(s) + 1) {
+                IShellItem* it = nullptr;
+                r = SHCreateItemFromParsingName(s, nullptr, IID_PPV_ARGS(&it));
+                if (SUCCEEDED(r)) { r = op->DeleteItem(it, nullptr); it->Release(); }
+            }
+            bool stopped = false;
+            if (SUCCEEDED(r) && !s_closing) r = Finish(op, rec, stopped);
+            if (op) op->Release();
+            for (const wchar_t* s = paths; *s; s += wcslen(s) + 1) c.kept += Exists(s);
+        }
+    }
+    free(p);
+    return hr;
+}
+
 static HRESULT Perform(OpJob* j, Recorder& rec, bool& aborted) {
+    if (ForZip(j)) return ZipJob(j, rec, aborted);
     bool bin = j->op == Op::Restore || j->op == Op::Erase, own = bin || j->op == Op::Copy || j->op == Op::Move || j->op == Op::RenameAll || j->op == Op::Sync;
     if (j->op == Op::RenameAll) RenamePairs(j->copy, j->paths.data);
     HRESULT hr = bin ? FromBin(j) : j->op == Op::Sync ? SyncOwn(j) : j->op == Op::RenameAll ? S_OK : own ? Transfer(j) : S_OK;
@@ -616,6 +700,21 @@ static HRESULT Reverse(OpJob* j, Recorder& rec, bool& aborted, int& missing) {
             if (!make && !Exists(s.from)) missing++;
             else if (make ? CreateDirectoryW(s.from, nullptr) : RemoveDirectoryW(s.from)) AddStep(rec.set, make ? UndoStep::RemoveFolder : UndoStep::MakeFolder, s.from, nullptr);
             else { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
+            FreeStep(s);
+            steps.Remove(i);
+            continue;
+        }
+        if (s.kind == UndoStep::Unzip) {
+            Packing* p = NewPacking(j->copy);
+            j->zip = true;
+            j->since = GetTickCount64();
+            j->own = true;
+            ArcError e = ReverseZip(s.from, s.to, *p);
+            j->own = false;
+            hr = Zipped(j, e, *p);
+            if (p->changed) { if (p->undo[0]) AddStep(rec.set, UndoStep::Unzip, s.from, p->undo); else j->no_undo = true; }
+            free(p);
+            if (e != ArcError::None && e != ArcError::Changed) break;       // it can be tried again
             FreeStep(s);
             steps.Remove(i);
             continue;
@@ -689,6 +788,7 @@ static DWORD WINAPI OpThread(void* ctx) {
     m->op = j->op;
     m->turn = j->turn;
     m->count = j->count;
+    m->zip = j->zip;
     if (!j->set) j->set = NewUndo(j->op, j->count);
     c.set = j->set;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
@@ -698,7 +798,7 @@ static DWORD WINAPI OpThread(void* ctx) {
     CoUninitialize();
     for (CopyTask& t : c.failed) { free(t.from); free(t.to); }
     c.failed.Clear();
-    if (!j->undo && SUCCEEDED(m->hr) && !m->aborted) m->clashes = c.clash.n;
+    if (!j->undo && SUCCEEDED(m->hr) && !m->aborted) m->clashes = c.clash.n + j->taken;
     if (!m->clashes) {
         if (!j->undo && (j->op == Op::Restore || j->op == Op::Erase)) TidyBin(j);
         if (j->temp) { Recycled(*j->set); DropTemp(j); }
@@ -719,6 +819,9 @@ static DWORD WINAPI OpThread(void* ctx) {
         m->inside = c.inside;
         m->here = c.here;
         m->arc = (u8)j->arc;
+        m->zip = j->zip;
+        m->no_undo = j->no_undo;
+        m->unread = j->unread;
         m->bad = j->bad;
         m->odd = j->odd;
         m->locked = j->locked;
@@ -767,13 +870,14 @@ void AnswerClash(OpJob* j, Clash how) {
 OpState GetOp(OpJob* j) {
     const Copier& c = j->copy;
     bool own = j->own;
-    return {own, c.scanning > 0, !j->undo, c.stop != 0, j->op, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
+    return {j->zip, own, c.scanning > 0, !j->undo, c.stop != 0, j->op, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
 }
 void StopOp(OpJob* j) { j->copy.stop = 1; WakeAllConditionVariable((CONDITION_VARIABLE*)&j->copy.more); }
 void RetryOp(OpJob* j) {
     FreeCopy(j->copy);
     j->copy = {};
     j->arc = ArcError::None;
+    j->unread = 0;
     j->spent = 0;
     StartJob(j);
 }

@@ -1,5 +1,6 @@
 // Dirk: a split-pane, keyboard-first file manager. Also hosts a million-row table and a component gallery.
 #include "archive.h"
+#include "copy.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -82,7 +83,7 @@ static Arr<wchar_t> g_op_paths;
 static int g_op_count;
 static int g_ops_running;
 static Arr<OpJob*> g_jobs;              // the same operations
-static struct { OpJob* job; Op op; int n; } g_clash;    // the one being asked about
+static struct { OpJob* job; Op op; int n; bool zip; } g_clash;    // the one being asked about
 static Arr<DoneMsg*> g_clashes;         // waiting to be asked about
 static Arr<UndoSet*> g_undo, g_redo;    // newest last
 static void PushUndo(Arr<UndoSet*>& to, UndoSet* s);
@@ -90,7 +91,7 @@ static void ClearUndo(Arr<UndoSet*>& a);
 static wchar_t g_op_title[160], g_op_detail[kMaxPath + 32];
 
 static struct { Pane* from; int index; bool drop; } g_tabdrag;
-static struct { Tab* from; wchar_t target[kMaxPath]; Rect hl; } g_drag;      // from: where files dragged by us come from, or null
+static struct { Tab* from; wchar_t target[kMaxPath]; Rect hl; bool zip; } g_drag;      // from: where files dragged by us come from, or null
 enum class Tool : u8 { None, Rename, Sync, Space };
 static Tool g_tool;                 // covers the panes while it is open
 static bool g_dropping;             // files are over the window, ours or another program's
@@ -103,7 +104,7 @@ static wchar_t g_bench[MAX_PATH];
 static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
-             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF;
+             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF, kPack = 0xD1A106F1, kPackWord = 0xD1A106F3;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
 static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
@@ -125,14 +126,14 @@ enum Cmd : u8 {
     cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts,
     cBin, cRestore, cEmptyBin, cEject,
     cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
-    cOpenWith, cUnpack,
+    cOpenWith, cUnpack, cPack,
     cMillion, cGallery, cCount
 };
-enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16, InArc = 32 };     // InBin: a FilesOnly command that also works in the Recycle Bin. InArc: in an archive
+enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16, InArc = 32, InZip = 64 };     // InBin: a FilesOnly command that also works in the Recycle Bin. InArc: in an archive. InZip: in one that can be changed
 struct CmdInfo { Cmd id; wchar_t icon; const wchar_t* name; const wchar_t* keys; int vk; u32 mods; u8 when; int vk2 = 0; };
 static const CmdInfo kCmds[] = {
     {cPalette, icon::Bolt, L"Show all commands", L"F1|Ctrl+Shift+P", VK_F1, 0, Always},
-    {cRename, icon::Rename, L"Rename", L"F2", VK_F2, 0, FilesOnly},
+    {cRename, icon::Rename, L"Rename", L"F2", VK_F2, 0, FilesOnly | InZip},
     {cView, icon::Eye, L"Toggle inspector", L"Alt+P", 'P', ModAlt, Always},
     {cEdit, icon::Code, L"Edit file", L"Ctrl+E", 'E', ModCtrl, FilesOnly},
     {cCopyRight, icon::Copy, L"Copy to the right pane", L"Ctrl+Right", VK_RIGHT, ModCtrl, NotTyping | FilesOnly | InArc},
@@ -141,8 +142,8 @@ static const CmdInfo kCmds[] = {
     {cMoveLeft, icon::Back, L"Move to the left pane", L"Ctrl+Shift+Left", VK_LEFT, ModCtrl | ModShift, NotTyping | FilesOnly},
     {cCopyTo, icon::Copy, L"Copy to a folder\u2026", nullptr, 0, 0, FilesOnly | InArc},
     {cMoveTo, icon::Forward, L"Move to a folder\u2026", nullptr, 0, 0, FilesOnly},
-    {cNewFolder, icon::NewFolder, L"New folder", L"Ctrl+Shift+N", 'N', ModCtrl | ModShift, FilesOnly},
-    {cDelete, icon::Delete, L"Delete to Recycle Bin", L"Del", VK_DELETE, 0, NotTyping | FilesOnly | InBin},
+    {cNewFolder, icon::NewFolder, L"New folder", L"Ctrl+Shift+N", 'N', ModCtrl | ModShift, FilesOnly | InZip},
+    {cDelete, icon::Delete, L"Delete to Recycle Bin", L"Del", VK_DELETE, 0, NotTyping | FilesOnly | InBin | InZip},
     {cUndo, icon::Undo, L"Undo", L"Ctrl+Z", 'Z', ModCtrl, NotTyping},
     {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y|Ctrl+Shift+Z", 'Y', ModCtrl, NotTyping},
     {cContext, icon::More, L"Item menu", L"F10", VK_F10, 0, FilesOnly | InArc | InBin, VK_APPS},
@@ -178,12 +179,13 @@ static const CmdInfo kCmds[] = {
     {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly | InArc | InBin},
     {cCopy, icon::Copy, L"Copy", L"Ctrl+C", 'C', ModCtrl, NotTyping | FilesOnly | InArc},
     {cCut, icon::Cut, L"Cut", L"Ctrl+X", 'X', ModCtrl, NotTyping | FilesOnly},
-    {cPaste, icon::Paste, L"Paste", L"Ctrl+V", 'V', ModCtrl, NotTyping | FilesOnly},
+    {cPaste, icon::Paste, L"Paste", L"Ctrl+V", 'V', ModCtrl, NotTyping | FilesOnly | InZip},
     {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly | InArc | InBin},
     {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly | InArc},
     {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly | InArc},
     {cOpenWith, icon::App, L"Open with its app, also what Dirk can show itself", L"Shift+Enter", VK_RETURN, ModShift, NotTyping | FilesOnly | InArc},
     {cUnpack, icon::Zip, L"Unpack into a folder next to it", L"Alt+E", 'E', ModAlt, FilesOnly | InArc},
+    {cPack, icon::Zip, L"Pack into a zip file\u2026", L"Alt+C", 'C', ModAlt, FilesOnly},
     {cExplorer, icon::Folder, L"Show in File Explorer", nullptr, 0, 0, FilesOnly},
     {cTerminal, icon::Terminal, L"Open terminal here", L"Alt+T", 'T', ModAlt, FilesOnly},
     {cProperties, icon::Info, L"Properties", L"Alt+Enter", VK_RETURN, ModAlt, FilesOnly},
@@ -233,7 +235,9 @@ static Tab& Cur(Pane* p = nullptr) { if (!p) p = g_focus; return *p->tabs[p->act
 static bool InBinTab(const Tab& t) { return t.kind == Kind::Files && IsBin(t.path); }
 static bool IsList(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files && !InBinTab(Cur(p)); }
 static bool IsFiles(Pane* p) { return IsList(p) && !Cur(p).arc; }      // a real folder, which things can be put in
-static bool NotInArc(const CmdInfo& c, const Tab& t) { return t.arc && t.kind == Kind::Files && c.when & FilesOnly && !(c.when & InArc); }
+static bool InZipTab(const Tab& t) { return t.kind == Kind::Files && t.arc && t.list && t.list->editable; }    // a zip file that can be changed
+static bool Takes(Pane* p) { return IsFiles(p) || (IsList(p) && InZipTab(Cur(p))); }
+static bool NotInArc(const CmdInfo& c, const Tab& t) { return t.arc && t.kind == Kind::Files && c.when & FilesOnly && !(c.when & InArc) && !(c.when & InZip && InZipTab(t)); }
 static bool Allowed(const CmdInfo& c, const Tab& t) {
     bool bin = InBinTab(t);
     if (c.when & BinOnly) return bin;
@@ -732,6 +736,11 @@ static const wchar_t* ArcText(ArcError e) {
     case ArcError::Odd: return L"It is packed in a way that can't be read here";
     case ArcError::Full: return L"There isn't enough room for it";
     case ArcError::Write: return L"That folder can't be written to";
+    case ArcError::Fixed: return L"Only zip files can be changed, and not inside another archive";
+    case ArcError::Taken: return L"Something with that name already exists";
+    case ArcError::Changed: return L"Something else has changed the zip file since";
+    case ArcError::Busy: return L"The zip file is in use or write-protected";
+    case ArcError::Empty: return L"None of it could be read";
     default: return L"Stopped";
     }
 }
@@ -930,9 +939,9 @@ static void OnPost(Ui& ui, void* msg) {
     }
     case MsgKind::Done: {
         DoneMsg* d = (DoneMsg*)m;
-        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed", L"Created", L"Restored", L"Deleted", L"Renamed", L"Synced"};
-        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create", L"restore", L"delete", L"rename", L"sync"};
-        static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating", L"restoring", L"deleting", L"renaming", L"syncing"};
+        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed", L"Created", L"Restored", L"Deleted", L"Renamed", L"Synced", L"Packed"};
+        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create", L"restore", L"delete", L"rename", L"sync", L"pack"};
+        static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating", L"restoring", L"deleting", L"renaming", L"syncing", L"packing"};
         wchar_t b[200];
         if (d->clashes) { g_clashes.Push(d); return; }
         ArcError arc = (ArcError)d->arc;
@@ -940,6 +949,7 @@ static void OnPost(Ui& ui, void* msg) {
             AskWord(ui, d->locked, arc == ArcError::Wrong, After::Op, nullptr, d->job);
             break;
         }
+        if (d->zip && d->op == Op::Delete) d->op = Op::Erase;       // only for the words: it did not go to the Recycle Bin
         DropJob(d->job);
         ui.DropDone(d->token, SUCCEEDED(d->hr) && !d->aborted);
         wchar_t made[kMaxPath] = L"";
@@ -952,11 +962,13 @@ static void OnPost(Ui& ui, void* msg) {
         d->rest = nullptr;
         const wchar_t* noun = d->count == 1 ? L"item" : L"items";
         if (d->turn != Turn::First && d->op == Op::NewFolder && d->hr == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY)) ui.Toast(L"The new folder is no longer empty, so it stays", icon::Info);
-        else if (arc != ArcError::None) ui.Toast(Fmt(b, L"Nothing was copied. %s", ArcText(arc)), icon::Info);
+        else if (arc != ArcError::None) ui.Toast(Fmt(b, d->zip ? L"Nothing was changed. %s" : L"Nothing was copied. %s", ArcText(arc)), icon::Info);
         else if (FAILED(d->hr) && !d->aborted && d->hr != HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s (error 0x%08X)" : L"Could not %s %d %s (error 0x%08X)", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
         else if (d->hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(steps ? L"The drive is full, so not everything was copied. Ctrl+Z takes the copies back" : L"The drive is full, so nothing was changed", icon::Info);
         else if (d->aborted) ui.Toast(steps ? L"Stopped before finishing. Ctrl+Z undoes what was done" : L"Stopped, and nothing was changed", icon::Info);
         else if (d->inside) ui.Toast(L"A folder can't go inside itself", icon::Info);
+        else if (d->unread) ui.Toast(Fmt(b, L"%d %s could not be read, so %s not in the zip file", d->unread, d->unread == 1 ? L"item" : L"items", d->unread == 1 ? L"it is" : L"they are"), icon::Info);
+        else if (d->no_undo) ui.Toast(L"Done, but this can't be undone: there is not enough room to keep the old version", icon::Info);
         else if (d->bad) ui.Toast(Fmt(b, L"%d %s in the archive damaged and left out. The rest was copied", d->bad, d->bad == 1 ? L"file is" : L"files are"), icon::Info);
         else if (d->odd) ui.Toast(Fmt(b, L"%d %s packed in a way that can't be read here. The rest was copied", d->odd, d->odd == 1 ? L"file is" : L"files are"), icon::Info);
         else if (d->lost) ui.Toast(Fmt(b, L"%s %d %s, but %d %s inside could not be kept", d->turn == Turn::First ? done[(int)d->op] : L"Finished", d->count, noun, d->lost, d->lost == 1 ? L"link" : L"links"), icon::Info);
@@ -1223,6 +1235,7 @@ static void AskOp(Ui& ui, Tab& t, Op op) {
     if (op == Op::Delete) {
         Describe(L"Delete", g_op_count, g_op_paths.data);
         wcscpy_s(g_op_detail, L"This goes to the Recycle Bin, so you can restore it.");
+        if (t.arc) wcscpy_s(g_op_detail, L"This takes it out of the zip file. Ctrl+Z puts it back.");
         if (t.dupes) {
             u32 top = 0;
             for (Entry& x : t.list->items) top = Max(top, x.group);
@@ -1240,7 +1253,7 @@ static void AskOp(Ui& ui, Tab& t, Op op) {
     Pane* o = Other();
     Describe(op == Op::Copy ? L"Copy" : L"Move", g_op_count, g_op_paths.data);
     wcscpy_s(g_op_detail, L"To this folder:");
-    if (IsFiles(o)) g_edit.Set(Cur(o).path);
+    if (Takes(o)) g_edit.Set(Cur(o).path);
     else if (wchar_t up[kMaxPath]; t.arc && BesideArchive(t, up)) g_edit.Set(up);
     else g_edit.Set(t.path);
     ui.OpenDialog(kConfirm, &g_edit);
@@ -1261,6 +1274,29 @@ static void GiveOp(Ui& ui, Op op, const wchar_t* arg, void* token = nullptr) {  
     g_ops_running++;
     g_jobs.Push(StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg, token));
     g_op_paths = {};
+}
+
+// The marked items go into a zip file here. First its name, and then maybe a password.
+static wchar_t g_zip[kMaxPath];
+static void AskPack(Ui& ui, Tab& t) {
+    g_op_paths.Clear();
+    if ((g_op_count = Targets(t, g_op_paths)) == 0) { ui.Toast(L"There is nothing to pack", icon::Info); return; }
+    Describe(L"Pack", g_op_count, g_op_paths.data);
+    wchar_t name[kMaxPath], p[kMaxPath], free_[kMaxPath];
+    const wchar_t* leaf = wcsrchr(g_op_count == 1 ? g_op_paths.data : t.path, L'\\');
+    wcscpy_s(name, leaf && leaf[1] ? leaf + 1 : L"Files");
+    if (g_op_count == 1 && !(GetFileAttributesW(g_op_paths.data) & FILE_ATTRIBUTE_DIRECTORY)) if (wchar_t* dot = wcsrchr(name, L'.'); dot && dot > name) *dot = 0;
+    wcscat_s(name, L".zip");
+    JoinPath(t.path, name, p);
+    if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES && UniqueName(p, false, free_)) if (const wchar_t* s = wcsrchr(free_, L'\\')) wcscpy_s(name, s + 1);
+    g_edit.Set(name);
+    ui.OpenDialog(kPack, &g_edit, (int)wcslen(name) - 4);
+}
+static void Pack(Ui& ui, Tab& t, const wchar_t* word) {
+    SetPassword(g_zip, word);
+    if (const wchar_t* s = wcsrchr(g_zip, L'\\')) wcsncpy_s(t.reselect, s + 1, _TRUNCATE);
+    GiveOp(ui, Op::Pack, g_zip);
+    ClearMarks(t);
 }
 
 static void PushUndo(Arr<UndoSet*>& to, UndoSet* s) {
@@ -1484,6 +1520,7 @@ static void Exec(Ui& ui, Cmd c) {
         break;
     }
     case cRename:
+        if (t.marked > 1 && t.arc) { ui.Toast(L"In a zip file, rename one item at a time", icon::Info); break; }
         if (t.marked > 1) { OpenRename(ui, t); break; }
         if (!e) break;
         {
@@ -1511,8 +1548,8 @@ static void Exec(Ui& ui, Cmd c) {
         const wchar_t *side = right ? L"right" : L"left", *arrow = right ? L"Left" : L"Right";
         wchar_t b[120];
         if (c != Across(move)) { ui.Toast(Fmt(b, L"These are on the %s already. Use the %s key instead", side, arrow), icon::Info); break; }
-        if (Cur(other).arc) { ui.Toast(Fmt(b, L"The %s pane shows an archive, and those can't be changed", side), icon::Info); break; }
-        if (!IsFiles(other)) { ui.Toast(Fmt(b, L"Open a folder on the %s first", side), icon::Info); break; }
+        if (Cur(other).arc && !Takes(other)) { ui.Toast(Fmt(b, L"The %s pane shows an archive that can't be changed", side), icon::Info); break; }
+        if (!Takes(other)) { ui.Toast(Fmt(b, L"Open a folder on the %s first", side), icon::Info); break; }
         if (!_wcsicmp(t.path, Cur(other).path)) { ui.Toast(L"Both panes show the same folder", icon::Info); break; }
         g_op_paths.Clear();
         if ((g_op_count = Targets(t, g_op_paths)) == 0) break;
@@ -1520,6 +1557,7 @@ static void Exec(Ui& ui, Cmd c) {
         ClearMarks(t);
         break;
     }
+    case cPack: AskPack(ui, t); break;
     case cCopyTo: AskOp(ui, t, Op::Copy); break;
     case cMoveTo: AskOp(ui, t, Op::Move); break;
     case cDelete: if (bin) AskErase(ui, t, false); else AskOp(ui, t, Op::Delete); break;
@@ -1883,7 +1921,7 @@ static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_
     if (cursor) ui.Box(row, Fade(th.accent, th.dark ? 0.42f : 0.28f), th.accent, 0);     // like the cursor in a list
     else if (here) ui.Fill(row, th.selection);
     else if (s.hot) ui.Fill(row, s.held ? th.press : th.hover);
-    if (g_dropping && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
+    if (g_dropping && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; g_drag.zip = false; }
     if (loose) {
         bool over = button.Contains(ui.mouse);
         wchar_t tip[40];
@@ -2027,9 +2065,10 @@ static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
         NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1);
         return true;
     }
-    if (g_dropping && e.dir && !t.arc && !(g_drag.from == &t && (e.marked || t.cursor == i)) && r.Contains(ui.mouse)) {
+    if (g_dropping && e.dir && (!t.arc || InZipTab(t)) && !(g_drag.from == &t && (e.marked || t.cursor == i)) && r.Contains(ui.mouse)) {
         JoinPath(t.path, t.list->Name(e), g_drag.target);
         g_drag.hl = r;
+        g_drag.zip = t.arc != 0;
     }
     return false;
 }
@@ -2458,7 +2497,7 @@ static void Shortcuts(Ui& ui) {
     bool numpad = false;
     for (const CmdInfo& c : kCmds) {
         if (!c.vk || (typing && c.when & NotTyping)) continue;
-        if (NotInArc(c, Cur()) && !side && (ui.Key(c.vk, c.mods) || (c.vk2 && ui.Key(c.vk2, c.mods)))) { ui.Toast(L"That doesn't work inside an archive. Copy the files out first", icon::Info); continue; }
+        if (NotInArc(c, Cur()) && !side && (ui.Key(c.vk, c.mods) || (c.vk2 && ui.Key(c.vk2, c.mods)))) { ui.Toast(c.when & InZip ? L"This archive can't be changed here, only zip files. Copy the files out first" : L"That doesn't work inside an archive. Copy the files out first", icon::Info); continue; }
         if (!Allowed(c, Cur()) || (side && !FromSidebar(c))) continue;
         if (!ui.Key(c.vk, c.mods) && !(c.vk2 && ui.Key(c.vk2, c.mods))) continue;
         numpad |= c.vk == VK_ADD;
@@ -2496,24 +2535,25 @@ static void Popups(Ui& ui) {
         if (pick >= 0) { Exec(ui, cmds[pick]); return; }
     } else if (ui.IsOpen(kContext) && t.arc) {
         Entry* e = At(t, t.cursor);
-        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cNone, Across(false), Other() ? cCopyTo : cNone, cCopy, cUnpack, cNone, cCopyPath};
+        bool zip = InZipTab(t);
+        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cNone, Across(false), Other() ? cCopyTo : cNone, cCopy, cPaste, cUnpack, cNone, cRename, cDelete, cNewFolder, cNone, cCopyPath};
         MenuItem items[ARRAYSIZE(cmds)];
         Cmd used[ARRAYSIZE(cmds)];
         int n = 0;
         for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
             const CmdInfo& c = *FindCmd(cmds[i]);
-            if (!cmds[i] && i == 5) continue;
+            if ((!cmds[i] && i == 5) || (!zip && (cmds[i] == cPaste || (i >= 9 && i <= 12)))) continue;
             used[n] = cmds[i];
             if (!cmds[i]) { items[n++] = {0, {}, {}, true}; continue; }
-            bool off = (!e && cmds[i] != cUnpack && cmds[i] != cCopyPath) || ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !(e && Enterable(*t.list, *e, true)));
-            items[n++] = {c.icon, cmds[i] == cUnpack ? L"Unpack the whole archive next to it" : c.name, c.keys ? Str{c.keys} : Str{}, false, off};
+            bool off = (!e && cmds[i] != cUnpack && cmds[i] != cCopyPath && cmds[i] != cPaste && cmds[i] != cNewFolder) || ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !(e && Enterable(*t.list, *e, true)));
+            items[n++] = {c.icon, cmds[i] == cUnpack ? L"Unpack the whole archive next to it" : cmds[i] == cDelete ? L"Delete" : c.name, c.keys ? Str{c.keys} : Str{}, false, off};
         }
         int pick = ui.Menu(kContext, items, n);
         if (pick >= 0) { Exec(ui, used[pick]); return; }
     } else if (ui.IsOpen(kContext)) {
         Entry* e = At(t, t.cursor);
         bool dir = e && e->dir, arc = e && !dir && IsArchive(t.list->Name(*e), true);
-        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, arc ? cUnpack : cEdit, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
+        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, arc ? cUnpack : cEdit, cPack, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
                                    cNewFolder, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone, cWinMenu};
         MenuItem items[ARRAYSIZE(cmds)];
         for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
@@ -2673,7 +2713,7 @@ static void Popups(Ui& ui) {
 
     // Names that were taken. Everything else has been copied or moved by now.
     if (g_clashes.n && !g_clash.job && !ui.AnyOpen() && !ui.Typing() && !ui.Drop().over) {
-        g_clash = {g_clashes[0]->job, g_clashes[0]->op, g_clashes[0]->clashes};
+        g_clash = {g_clashes[0]->job, g_clashes[0]->op, g_clashes[0]->clashes, g_clashes[0]->zip};
         FreeMsg(g_clashes[0]);
         g_clashes.Remove(0);
         ui.OpenDialog(kClash);
@@ -2682,7 +2722,7 @@ static void Popups(Ui& ui) {
         wchar_t title[80];
         static const Str more[] = {L"Newer only", L"Replace"};
         Fmt(title, g_clash.n == 1 ? L"%d item is already there" : L"%d items are already there", g_clash.n);
-        int a = ui.IsOpen(kClash) ? ui.Dialog(kClash, title, L"The rest is done. Replaced files can't be brought back.", L"Keep both", nullptr, false, more, 2, L"Skip") : 0;
+        int a = ui.IsOpen(kClash) ? ui.Dialog(kClash, title, g_clash.zip ? L"Nothing has gone into the zip file yet. Ctrl+Z will undo all of it." : L"The rest is done. Replaced files can't be brought back.", L"Keep both", nullptr, false, more, 2, L"Skip") : 0;
         if (a >= 0) {
             AnswerClash(g_clash.job, a == 1 ? Clash::KeepBoth : a == 2 ? Clash::Newer : a == 3 ? Clash::Replace : Clash::Skip);
             g_clash = {};
@@ -2719,13 +2759,42 @@ static void Popups(Ui& ui) {
         wchar_t p[kMaxPath];
         JoinPath(t.path, g_edit.View(), p);
         if (!ValidName(g_edit.View())) ui.Toast(L"A name can't be empty or contain \\ / : * ? \" < > |", icon::Info);
-        else if (CreateDirectoryW(p, nullptr)) {
+        else if (InZipTab(t)) {
+            int n = (int)wcslen(p) + 1;
+            g_op_paths.Clear();
+            memcpy(g_op_paths.Grow(n), p, n * sizeof(wchar_t));
+            g_op_paths.Push(0);
+            g_op_count = 1;
+            wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE);
+            GiveOp(ui, Op::NewFolder, nullptr);
+        } else if (CreateDirectoryW(p, nullptr)) {
             UndoSet* u = NewUndo(Op::NewFolder, 1);
             AddStep(u, UndoStep::RemoveFolder, p, nullptr);
             PushUndo(g_undo, u);
             ClearUndo(g_redo);
             wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE); Load(ui, t); }
         else ui.Toast(GetLastError() == ERROR_ALREADY_EXISTS ? L"Something with that name already exists" : L"Windows wouldn't create a folder here", icon::Info);
+    }
+    static const Str locked[] = {L"With a password\u2026"};
+    if (int a = ui.Dialog(kPack, g_op_title, L"Into this zip file, in the folder shown:", L"Pack", &g_edit, false, locked, 1); a > 0) {
+        Str name = g_edit.View();
+        wchar_t leaf[kMaxPath];
+        Fmt(leaf, name.size() > 4 && !_wcsnicmp(name.data() + name.size() - 4, L".zip", 4) ? L"%.*s" : L"%.*s.zip", (int)name.size(), name.data());
+        JoinPath(t.path, leaf, g_zip);
+        if (!ValidName(name)) ui.Toast(L"A name can't be empty or contain \\ / : * ? \" < > |", icon::Info);
+        else if (GetFileAttributesW(g_zip) != INVALID_FILE_ATTRIBUTES) ui.Toast(L"Something with that name already exists. To add to it, open it and paste", icon::Info);
+        else if (a == 1) Pack(ui, t, nullptr);
+        else {
+            g_word_buf.secret = false;      // there is no second chance to find a slip
+            g_word_buf.Set({});
+            ui.OpenDialog(kPackWord, &g_word_buf);
+        }
+    }
+    if (int a = ui.Dialog(kPackWord, L"Password for the new zip file", L"Write it down: without it, nobody can open the files. Their names stay visible.", L"Pack", &g_word_buf); a >= 0) {
+        if (a == 1 && g_word_buf.len) Pack(ui, t, g_word_buf.data);
+        else if (a == 1) ui.Toast(L"No password was typed, so nothing was packed", icon::Info);
+        SecureZeroMemory(g_word_text, sizeof g_word_text);
+        g_word_buf.Set({});
     }
     if (ui.Dialog(kSelectMask, L"Mark by pattern", L"Use * and ? as wildcards. Adds to the current marks.", L"Mark", &g_edit) == 1) {
         for (int i : t.view) {
@@ -2826,9 +2895,10 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     p->rect = r;
     if (!p->tabs.n) return;
     if (ui.Pressed(r)) SetFocus(ui, p);
-    if (g_dropping && r.Contains(ui.mouse) && (IsFiles(p) || (p->tabs.n && InBinTab(Cur(p)))) && !(g_drag.from == &Cur(p))) {
+    if (g_dropping && r.Contains(ui.mouse) && (Takes(p) || (p->tabs.n && InBinTab(Cur(p)))) && !(g_drag.from == &Cur(p))) {
         wcscpy_s(g_drag.target, Cur(p).path);       // rows drawn below may narrow this to a folder
         g_drag.hl = r;
+        g_drag.zip = Cur(p).arc != 0;
     }
     ui.PushId(p->id);
     ui.Fill(r, th.panel);
@@ -2958,7 +3028,7 @@ static bool CanDrop(const wchar_t* paths, const wchar_t* to, bool move) {
 
 static void DropFiles(Ui& ui) {
     FileDrop& d = ui.Drop();
-    if (!d.over || !g_drag.target[0] || ArchiveAt(g_drag.target)) return;
+    if (!d.over || !g_drag.target[0] || (ArchiveAt(g_drag.target) && (!g_drag.zip || !d.count))) return;
     if (IsBin(g_drag.target)) {     // only from here: other programs would not expect their files to go there
         if (!d.own || !d.count || !d.move_ok) return;
         d.effect = Effect::Move;
@@ -2966,7 +3036,7 @@ static void DropFiles(Ui& ui) {
     }
     // Windows' rules: a move within a drive, a copy to another one. Ctrl copies and Shift moves.
     bool move = d.mods & ModCtrl ? false : d.mods & ModShift ? true : d.preferred != Effect::None ? d.preferred == Effect::Move :
-                !_wcsnicmp(d.paths, g_drag.target, 3);
+                !g_drag.zip && !_wcsnicmp(d.paths, g_drag.target, 3);
     if (!d.count) move = false;
     if (move ? !d.move_ok : !d.copy_ok) move = !move;
     if (move ? !d.move_ok : !d.copy_ok) return;
@@ -3134,10 +3204,10 @@ static void OpBars(Ui& ui, Rect& all) {
             int sec = (int)(s.seconds * (1 - t) / t) + 1;
             if (sec < 60) Fmt(left, L"   %d s left", sec); else Fmt(left, L"   %d min left", (sec + 59) / 60);
         }
-        Str head = s.stopping ? Str{L"Stopping"} : !s.of ? Str{L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.op == Op::Move ? L"Moving" : s.op == Op::Restore ? L"Restoring" : s.op == Op::Erase ? L"Deleting" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
+        Str head = s.stopping ? Str{L"Stopping"} : s.zip && !s.of ? Str{L"Writing the zip file"} : !s.of ? Str{L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.op == Op::Move ? L"Moving" : s.op == Op::Restore ? L"Restoring" : s.op == Op::Erase ? L"Deleting" : s.op == Op::Pack ? L"Packing" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
         in.CutRight(8);
         ui.Text(in.CutLeft(Min(230.0f, in.W() * 0.4f)), head, {}, th.text);
-        if (s.op == Op::Erase) ui.Progress(in.Center(in.W(), 4), t, th.accent);
+        if (s.op == Op::Erase || (s.zip && !s.of)) ui.Progress(in.Center(in.W(), 4), t, th.accent);
         else if (s.of) {
             wchar_t c[200];
             Str tail = Fmt(c, L"%s of %s   %s/s%s", FormatSize(s.bytes, a3).data(), FormatSize(s.total, a4).data(), FormatSize((u64)(s.bytes / Max(s.seconds, 0.1f)), a5).data(), left);

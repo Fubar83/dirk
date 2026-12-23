@@ -1,6 +1,6 @@
 # Dirk
 
-A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 420 KB that needs nothing installed.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 460 KB that needs nothing installed.
 
 It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
 
@@ -55,6 +55,7 @@ under the cursor if nothing is marked.
 | Ctrl+Z, Ctrl+Y | Undo and redo copying, moving, renaming, deleting and new folders |
 | F10, Shift+F10 | Quick menu, Windows' own menu. With the mouse: right-click, Shift+right-click |
 | Alt+E | Unpack: the marked archives, each to a folder next to it, or the archive you are in |
+| Alt+C | Pack what is marked into a new zip file, with a password if you like |
 | Shift+Enter | Open an archive with its own program instead of going into it |
 | F2, F5, Del | Rename, refresh (also Ctrl+R), delete to the Recycle Bin |
 | Ctrl+Shift+N, Ctrl+E, Alt+P | New folder, edit, inspector |
@@ -169,8 +170,8 @@ Tabs and panes come back at the next start, saved about two seconds after a chan
 opens those instead and leaves the saved layout alone. With several windows open, the last one to change wins.
 
 **Archives** open like folders, also those inside other archives. Files in them can be viewed in the inspector, searched, copied out,
-dragged to other programs, and opened, which makes a temporary copy that goes when the app closes. They can't be changed: there is no
-adding, deleting or renaming inside one, and changes to an opened file are not put back. Damaged files are left out of a copy, and counted.
+dragged to other programs, and opened, which makes a temporary copy that goes when the app closes. Changes to an
+opened file are not put back. Damaged files are left out of a copy, and counted.
 
 | | |
 |---|---|
@@ -184,6 +185,16 @@ Files that are zip files underneath, such as docx, jar and apk, open in their ow
 A password is asked for when it is needed and remembered until the app closes, never on disk. Zip files are read by the app itself, on several processor cores.
 For the rest it uses the library that comes with Windows, so what works depends on the version: there is none before 1803, and
 Windows 10 knows fewer formats than Windows 11. A few 7z files packed with PPMd fail in that library, and discs in the UDF format may show very little.
+
+**Zip files can be changed** like folders: copy, paste or drag files into one, delete, rename and make folders in it, and undo it all.
+Moving works into a zip, not out of one. Only zip files, and not those inside another archive or split into parts. A change writes a new
+file next to the old one, checks its list of contents, and then swaps the two, so a stop, a full drive or a crash leaves the old one as it was; after a crash a hidden
+`~dirk-….tmp` may stay behind. What stays in the zip is carried over without unpacking it, so this is fast, but it needs room for a second copy.
+For undo, what the new version lacks is kept in the temporary folder until the app closes. If there is no room for that, the app says that it can't be undone.
+
+New zip files use Deflate on all processor cores, about as tight as other zip programs, and open everywhere. With a password they are encrypted with
+AES-256, which 7-Zip and WinRAR can open, but File Explorer may not; names, sizes and dates stay readable. Files put into a zip that has a password
+get the same one. Links are left out, and so are files that can't be read; the app says how many.
 
 Folder sizes are only calculated when asked for. One request covers the whole tree, so subfolders show their sizes as
 soon as they are opened. Sizes are a snapshot: a folder's size disappears when its own contents change, but a change
@@ -201,7 +212,8 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `src/tree.cpp`, `src/tree.h` | Folder listings kept in memory, adding up disk space |
 | `src/copy.cpp` | Copying and moving, links |
 | `src/tools.cpp`, `src/tools.inl` | Renaming many items, folder sync, disk space: the work, and the views |
-| `src/archive.cpp`, `src/seven.cpp`, `src/inflate.cpp` | Archives: reading them, 7z passwords, Deflate |
+| `src/archive.cpp`, `src/seven.cpp`, `src/inflate.cpp` | Archives: reading them, 7z passwords, unpacking Deflate |
+| `src/pack.inl`, `src/deflate.cpp` | Making and changing zip files, packing with Deflate |
 | `src/drives.cpp` | Drives, eject, Recycle Bin |
 | `src/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
 | `src/main.cpp` | Panes, tabs, commands |
@@ -209,5 +221,5 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 
 ## Not done yet
 
-- Making zip files, and changing what is in them
+- Moving files out of a zip file, and between folders in one
 - RAR files with a password

@@ -1,5 +1,6 @@
 #include "archive.h"
 #include "copy.h"
+#include "deflate.h"
 #include "inflate.h"
 #include <windows.h>
 #include <bcrypt.h>
@@ -316,7 +317,9 @@ static void ZipName(const u8* p, int n, bool utf8, Arr<wchar_t>& out) {
     if (!k) k = MultiByteToWideChar(CP_OEMCP, 0, (const char*)p, n, out.data, n);      // before there was a flag for UTF-8, not all programs that used it said so
     out.n = k;
 }
-static ArcError ListZip(Archive& a, Bytes& f) {
+struct ZipRec { u32 at, item; u16 flags; u64 off, size, packed; };       // at: its record in the list. item: 0 if its name is of no use
+struct ZipMap { Arr<u8> list, comment; Arr<ZipRec> recs; u64 begin; };      // begin: where the list is in the file
+static ArcError ListZip(Archive& a, Bytes& f, ZipMap* map = nullptr) {
     // The end holds the way to the list. A comment may follow it.
     u32 tail = (u32)Min(f.size, (u64)65557 + 20);
     if (tail < 22) return ArcError::NotOne;
@@ -333,6 +336,7 @@ static ArcError ListZip(Archive& a, Bytes& f) {
         if (f.Read(at, b, 56) != 56 || U32(b) != 0x06064B50) { at = end >= 76 ? end - 76 : 0; if (f.Read(at, b, 56) != 56) b[0] = 0; }
         if (U32(b) == 0x06064B50) { end = at; count = U64(b + 32); size = U64(b + 40); off = U64(b + 48); }
     }
+    if (map && U16(t + e + 20)) memcpy(map->comment.Grow(U16(t + e + 20)), t + e + 22, U16(t + e + 20));
     free(t);
     if (split) return ArcError::Odd;
     if (size > end || size > 1u << 30) return ArcError::Damaged;
@@ -386,7 +390,9 @@ static ArcError ListZip(Archive& a, Bytes& f) {
         bool dir = name.n && (name[name.n - 1] == '/' || (name[name.n - 1] == '\\' && !v.size));
         if (!v.size && !(made >> 8) && attr & FILE_ATTRIBUTE_DIRECTORY) dir = true;
         v.link = !dir && made >> 8 == 3 && (attr >> 16 & 0xF000) == 0xA000;
-        if (u32 i = Enter(a, {name.data, (size_t)name.n}, dir)) {
+        u32 i = Enter(a, {name.data, (size_t)name.n}, dir);
+        if (map) map->recs.Push({u32(p - c), i, v.flags, v.off, v.size, v.packed});
+        if (i) {
             Item& it = a.items[i];
             Item was = it;
             it = v;
@@ -402,6 +408,7 @@ static ArcError ListZip(Archive& a, Bytes& f) {
     }
     a.cut = nth < count && nth != (count & 0xFFFF);
     name.Free();
+    if (map) { map->begin = list; if (size) memcpy(map->list.Grow((int)size), c, (size_t)size); }
     free(c);
     return ArcError::None;
 }
@@ -413,6 +420,30 @@ static int WordBytes(const wchar_t* word, int way, char (&out)[512]) {
     return n > 0 ? n - 1 : 0;
 }
 
+// AES as zip has it: what is encrypted is a counter, and the contents are mixed with that.
+struct AesPad {
+    u64 counter = 0;
+    u8 pad[4096];
+    u32 at = sizeof pad;
+    bool Mix(BCRYPT_KEY_HANDLE key, u8* p, u32 n) {
+        for (u32 i = 0; i < n; i++) {
+            if (at == sizeof pad) {
+                memset(pad, 0, sizeof pad);
+                for (u32 k = 0; k < sizeof pad; k += 16) { counter++; memcpy(pad + k, &counter, 8); }
+                ULONG z;
+                if (BCryptEncrypt(key, pad, sizeof pad, nullptr, nullptr, 0, pad, sizeof pad, &z, 0) < 0) return false;
+                at = 0;
+            }
+            p[i] ^= pad[at++];
+        }
+        return true;
+    }
+};
+static bool AesKey(u8* bytes, u32 n, BCRYPT_ALG_HANDLE& alg, BCRYPT_KEY_HANDLE& key) {
+    return BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) >= 0 &&
+           BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) >= 0 &&
+           BCryptGenerateSymmetricKey(alg, &key, nullptr, 0, bytes, n, 0) >= 0;
+}
 struct ZipFeed final : Feed {
     Bytes* f = nullptr;
     u64 at = 0, left = 0;
@@ -421,9 +452,7 @@ struct ZipFeed final : Feed {
     BCRYPT_ALG_HANDLE alg = nullptr;
     BCRYPT_KEY_HANDLE key = nullptr;
     BCRYPT_HASH_HANDLE mac = nullptr;
-    u64 counter = 0;
-    u8 pad[4096];
-    u32 pad_at = sizeof pad;
+    AesPad pad;
 
     ~ZipFeed() { Lock(); }
     void Lock() {
@@ -473,9 +502,7 @@ struct ZipFeed final : Feed {
             bool ok = BCryptOpenAlgorithmProvider(&sha, BCRYPT_SHA1_ALGORITHM, nullptr, BCRYPT_ALG_HANDLE_HMAC_FLAG) >= 0 &&
                       BCryptDeriveKeyPBKDF2(sha, (u8*)w, n, b, sn, 1000, keys, kn * 2 + 2, 0) >= 0;
             if (ok && !memcmp(keys + kn * 2, b + sn, 2)) {
-                ok = BCryptCreateHash(sha, &mac, nullptr, 0, keys + kn, kn, 0) >= 0 && BCryptOpenAlgorithmProvider(&alg, BCRYPT_AES_ALGORITHM, nullptr, 0) >= 0 &&
-                     BCryptSetProperty(alg, BCRYPT_CHAINING_MODE, (PUCHAR)BCRYPT_CHAIN_MODE_ECB, sizeof BCRYPT_CHAIN_MODE_ECB, 0) >= 0 &&
-                     BCryptGenerateSymmetricKey(alg, &key, nullptr, 0, keys, kn, 0) >= 0;
+                ok = BCryptCreateHash(sha, &mac, nullptr, 0, keys + kn, kn, 0) >= 0 && AesKey(keys, kn, alg, key);
                 BCryptCloseAlgorithmProvider(sha, 0);       // the hash keeps what it needs
                 SecureZeroMemory(keys, sizeof keys);
                 if (!ok) return ArcError::NoCrypt;
@@ -498,16 +525,7 @@ struct ZipFeed final : Feed {
         if (old_kind) Undo(to, got);
         if (key) {
             BCryptHashData(mac, to, got, 0);
-            for (u32 i = 0; i < got; i++) {
-                if (pad_at == sizeof pad) {
-                    memset(pad, 0, sizeof pad);
-                    for (u32 k = 0; k < sizeof pad; k += 16) { counter++; memcpy(pad + k, &counter, 8); }
-                    ULONG z;
-                    if (BCryptEncrypt(key, pad, sizeof pad, nullptr, nullptr, 0, pad, sizeof pad, &z, 0) < 0) { broken = true; return 0; }
-                    pad_at = 0;
-                }
-                to[i] ^= pad[pad_at++];
-            }
+            if (!pad.Mix(key, to, got)) { broken = true; return 0; }
         }
         return got;
     }
@@ -1223,6 +1241,8 @@ void ListArchive(Listing* l) {
     const Archive& a = *s.a;
     l->direct = a.kind == Kind::Zip;
     l->truncated = a.cut;
+    size_t end = wcslen(a.file);
+    l->editable = l->direct && !a.cut && !_wcsicmp(a.file, a.key) && end > 4 && wcscmp(a.file + end - 4, L".001");       // not one inside another
     auto add = [&](u32 i) {
         const Item& x = a.items[i];
         wchar_t buf[kMaxPath];
@@ -1538,3 +1558,5 @@ u64 PackedSize(const wchar_t* paths, wchar_t (&locked)[kMaxPath], int& files) {
     Drop(s.a);
     return sum;
 }
+
+#include "pack.inl"
