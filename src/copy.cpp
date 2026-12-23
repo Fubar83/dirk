@@ -1,6 +1,7 @@
 #include "copy.h"
 #include <windows.h>
 #include <winioctl.h>
+#include <objbase.h>
 #include <stdio.h>
 
 using namespace haft;
@@ -320,30 +321,106 @@ static bool CopyData(Copier& c, const CopyTask& t, const wchar_t* to) {
     return ok;
 }
 
-// The new one is complete before the old one goes.
+static bool Slide(const wchar_t* from, const wchar_t* to) { return MoveFileExW(from, to, 0); }
+static bool SameDrive(const wchar_t* a, const wchar_t* b) {
+    DWORD serial[2];
+    for (int i = 0; i < 2; i++) {
+        BY_HANDLE_FILE_INFORMATION f;
+        HANDLE h = CreateFileW(i ? b : a, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return false;
+        bool ok = GetFileInformationByHandle(h, &f);
+        CloseHandle(h);
+        if (!ok) return false;
+        serial[i] = f.dwVolumeSerialNumber;
+    }
+    return serial[0] == serial[1];
+}
+
+// The new one is complete before the old one goes. A link has no contents to lose, so it is replaced at once.
 static void DoReplace(Copier& c, CopyTask& t) {
-    wchar_t* fresh = Glue(t.to, L".dirk-new");
-    bool link = t.kind == CopyTask::Link, slid = false;
-    DWORD a = Attr(t.to);
-    if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(t.to, a & ~FILE_ATTRIBUTE_READONLY);
-    bool ok = c.move && !link && MoveFileExW(t.from, t.to, MOVEFILE_REPLACE_EXISTING);
-    if (ok) { slid = true; InterlockedAdd64(&c.bytes, (LONG64)t.size); InterlockedIncrement64(&c.files); }
-    else {
-        ok = link ? CopyLink(c, t.from, fresh, t.folder) : CopyData(c, t, fresh);
-        if (ok) {
-            ok = (!link || Erase(t.to, t.folder)) && MoveFileExW(fresh, t.to, MOVEFILE_REPLACE_EXISTING);
-            DWORD err = GetLastError();
-            if (!ok) Erase(fresh, link && t.folder);
-            SetLastError(err);
-        }
+    bool link = t.kind == CopyTask::Link, slid = c.move && !link && SameDrive(t.from, t.to), ok = slid;
+    wchar_t* fresh = slid ? _wcsdup(t.from) : Glue(t.to, L".dirk-new");
+    if (slid) { InterlockedAdd64(&c.bytes, (LONG64)t.size); InterlockedIncrement64(&c.files); }
+    else ok = link ? CopyLink(c, t.from, fresh, t.folder) : CopyData(c, t, fresh);
+    if (ok && !link) {
+        Lock(c);
+        c.swaps.Push({t, fresh, slid});
+        Unlock(c);
+        return;
+    }
+    if (ok) {
+        ok = Erase(t.to, t.folder) && MoveFileExW(fresh, t.to, 0);
+        DWORD err = GetLastError();
+        if (!ok) Erase(fresh, t.folder);
+        SetLastError(err);
     }
     DWORD err = GetLastError();
     free(fresh);
     if (!ok && err == ERROR_REQUEST_ABORTED) { FreeTask(t); return; }
     if (!ok) { Fail(c, t, err); return; }
     InterlockedIncrement((LONG*)&c.set->replaced);
-    if (c.move && (slid || Erase(t.from, t.folder))) Step(c, UndoStep::Move, t.to, t.from);
+    if (c.move && Erase(t.from, t.folder)) Step(c, UndoStep::Move, t.to, t.from);
     FreeTask(t);
+}
+
+// Everything new has arrived, so the old ones can go: to the Recycle Bin, all at once since that is much faster, and out of it on undo.
+static void SwapAll(Copier& c) {
+    auto drop = [](CopySwap& s) { if (!s.slid) Erase(s.fresh, false); };
+    if (!c.stop && c.swaps.n) {
+        c.swapping = 1;
+        Arr<Binned> old;
+        Arr<wchar_t*> plain;
+        Arr<u8> done;       // 1: in place, 2: and the old one is in the bin
+        for (CopySwap& s : c.swaps) { plain.Push(Plain(s.t.to)); old.Push({plain[plain.n - 1], nullptr, nullptr}); }
+        if (c.recycle) c.recycle(old.data, old.n);
+        memset(done.Grow(c.swaps.n), 0, c.swaps.n);
+        for (int i = 0; i < c.swaps.n; i++) {       // one at a time: several threads renaming in one folder take ten times as long
+            CopySwap& s = c.swaps[i];
+            DWORD a = Attr(s.t.to);
+            bool still = a != INVALID_FILE_ATTRIBUTES;      // it would not go: then it is replaced the plain way
+            if (still && a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(s.t.to, a & ~FILE_ATTRIBUTE_READONLY);
+            bool ok = MoveFileExW(s.fresh, s.t.to, still && !old[i].bin ? MOVEFILE_REPLACE_EXISTING : 0);
+            DWORD err = GetLastError();
+            done[i] = ok ? old[i].bin ? 2 : 1 : 0;
+            if (ok) continue;
+            if (still && a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(s.t.to, a);
+            if (old[i].bin && MoveFileExW(old[i].bin, s.t.to, 0)) {     // back again, and its record goes
+                wchar_t record[kMaxPath];
+                if (BinRecord(old[i].bin, record)) DeleteFileW(record);
+                CoTaskMemFree(old[i].id);
+                old[i].id = nullptr;
+                free(old[i].bin);
+                old[i].bin = nullptr;
+            }
+            drop(s);
+            Fail(c, s.t, err);
+        }
+        // Undo goes from the last step to the first: the new ones leave before the old ones come back.
+        for (int i = 0; i < old.n; i++) if (old[i].bin) {
+            Lock(c);
+            AddStep(c.set, UndoStep::Restore, old[i].bin, old[i].path, old[i].id);
+            Unlock(c);
+        }
+        for (int i = 0; i < c.swaps.n; i++) {
+            CopySwap& s = c.swaps[i];
+            free(s.fresh);
+            free(old[i].bin);
+            if (!done[i]) continue;
+            if (done[i] == 1) InterlockedIncrement((LONG*)&c.set->replaced);
+            if (c.move && (s.slid || Erase(s.t.from, false))) Step(c, UndoStep::Move, s.t.to, s.t.from);
+            else {
+                if (c.move) c.kept++;
+                if (done[i] == 2) Step(c, UndoStep::Recycle, s.t.to, nullptr);
+            }
+            FreeTask(s.t);
+        }
+        for (wchar_t* p : plain) free(p);
+        plain.Free();
+        old.Free();
+        done.Free();
+        c.swapping = 0;
+    } else for (CopySwap& s : c.swaps) { drop(s); free(s.fresh); FreeTask(s.t); }
+    c.swaps.Clear();
 }
 
 static void DoFile(Copier& c, CopyTask& t) {
@@ -496,7 +573,6 @@ static bool SameLetter(const wchar_t* a, const wchar_t* b) {
     if (!wcsncmp(b, L"\\\\?\\", 4)) b += 4;
     return FoldCase(a[0]) == FoldCase(b[0]);
 }
-static bool Slide(const wchar_t* from, const wchar_t* to) { return MoveFileExW(from, to, 0); }
 
 // Within a drive a move is only a change of name. Takes over the paths.
 static void MoveTree(Copier& c, CopyTask t) {
@@ -576,6 +652,7 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to) {
 
 void RunCopy(Copier& c) {
     Work(c);
+    SwapAll(c);
     if (c.move) Settle(c);
 }
 
@@ -679,5 +756,6 @@ void FreeCopy(Copier& c) {
     for (wchar_t* p : c.emptied) free(p);
     c.roots.Free();
     c.units.Free();
+    c.swaps.Free();
     c.emptied.Free();
 }

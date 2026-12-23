@@ -74,7 +74,7 @@ enum class Op : haft::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase
 // How to reverse one finished operation. Reversing it gives another set, which is how redo works.
 struct UndoStep {
     enum Kind : haft::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
-    wchar_t *from, *to;             // Restore: from is null and id names the item in the Recycle Bin.
+    wchar_t *from, *to;             // Restore: id or from says where the item is in the Recycle Bin.
     struct _ITEMIDLIST* id;
     bool dir;                       // for a Move: from is a folder
 };
@@ -239,6 +239,8 @@ void EjectDrive(wchar_t letter);                // posts an EjectMsg
 constexpr const wchar_t* kBin = L"Recycle Bin";
 bool IsBin(const wchar_t* path);
 void ListBin(Listing* l);
+struct BinRun { wchar_t root, folder[kMaxPath]; haft::u64 room; };       // zeroed at the start: the drive, a folder known to be on it, and what may still be added
+bool BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run);  // puts a file there; false where only Windows can, or nobody
 bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]);      // the file that describes it; false if real is not in the bin
 
 void RequestImage(haft::u64 key, const wchar_t* path, int px, bool thumbnail);      // path: or ? and a name, for the icon that files with such names have; only ? means folders

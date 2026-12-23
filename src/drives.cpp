@@ -8,6 +8,8 @@
 #include <sddl.h>
 #include <shellapi.h>
 #include <objbase.h>
+#include <bcrypt.h>
+#include <stddef.h>
 #include <stdio.h>
 
 using namespace haft;
@@ -189,6 +191,61 @@ bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]) {
     wcscpy_s(out, real);
     out[leaf - real + 2] = 'I';
     return true;
+}
+
+static const wchar_t* UserSid();
+// Windows takes some ten milliseconds for each file, so ordinary ones are put there here. Its settings are respected: a drive
+// can be set to delete at once, and has a limit.
+bool BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run) {
+    static const wchar_t kKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\";
+    size_t len = wcslen(path);
+    wchar_t root[kMaxPath], vol[64], key[200], record[kMaxPath], name[7] = {};
+    const wchar_t *leaf = wcsrchr(path, '\\'), *dot = leaf ? wcsrchr(leaf, '.') : nullptr;
+    if (len >= kMaxPath || !leaf || path[0] == '\\') return false;
+    size_t up = leaf - path;
+    if (_wcsnicmp(run.folder, path, up) || run.folder[up]) {        // asking takes a while, so once for each folder
+        if (!GetVolumePathNameW(path, root, kMaxPath) || wcslen(root) != 3 || GetDriveTypeW(root) != DRIVE_FIXED) return false;
+        if (run.root != root[0]) { run.root = root[0]; run.room = 0; }
+        wcsncpy_s(run.folder, path, up);
+    } else swprintf_s(root, L"%c:\\", run.root);
+    WIN32_FILE_ATTRIBUTE_DATA a;
+    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a) || a.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) return false;
+    u64 size = (u64)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    if (!run.room) {
+        auto number = [&](HKEY at, const wchar_t* value, DWORD& n) { DWORD k = sizeof n; return !RegGetValueW(at, key, value, RRF_RT_REG_DWORD, nullptr, &n, &k); };
+        DWORD n = 0, max = 0;
+        swprintf_s(key, L"%sPolicies\\Explorer", kKey);
+        for (HKEY at : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) if (number(at, L"NoRecycleFiles", n) && n) return false;
+        if (!GetVolumeNameForVolumeMountPointW(root, vol, ARRAYSIZE(vol)) || wcslen(vol) < 48) return false;
+        swprintf_s(key, L"%sExplorer\\BitBucket\\Volume\\%.38s", kKey, vol + 10);
+        if (!number(HKEY_CURRENT_USER, L"NukeOnDelete", n) || n || !number(HKEY_CURRENT_USER, L"MaxCapacity", max) || !max) return false;
+        run.room = (u64)max << 20;
+    }
+    if (size >= run.room) return false;
+    for (int tries = 0; tries < 8; tries++) {
+        u32 r[2];
+        if (BCryptGenRandom(nullptr, (PUCHAR)r, sizeof r, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return false;
+        u64 x = (u64)r[0] << 32 | r[1];
+        for (int i = 0; i < 6; i++, x /= 36) name[i] = L"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[x % 36];
+        if (_snwprintf_s(bin, _TRUNCATE, L"%s$Recycle.Bin\\%s\\$R%s%s", root, UserSid(), name, dot ? dot : L"") < 0 || !BinRecord(bin, record)) return false;
+        HANDLE h = CreateFileW(record, GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { if (GetLastError() == ERROR_FILE_EXISTS) continue; return false; }
+        struct { u64 version, size; FILETIME when; u32 len; wchar_t path[kMaxPath]; } b;
+        static_assert(offsetof(decltype(b), path) == 28);
+        b.version = 2;
+        b.size = size;
+        GetSystemTimeAsFileTime(&b.when);
+        b.len = (u32)len + 1;
+        wcscpy_s(b.path, path);
+        DWORD bytes = DWORD(28 + (len + 1) * sizeof(wchar_t)), did = 0;
+        bool ok = WriteFile(h, &b, bytes, &did, nullptr) && did == bytes;
+        CloseHandle(h);
+        if (ok && MoveFileExW(path, bin, 0)) { run.room -= size; return true; }
+        DWORD err = GetLastError();
+        DeleteFileW(record);
+        if (!ok || err != ERROR_ALREADY_EXISTS) return false;
+    }
+    return false;
 }
 
 static const wchar_t* UserSid() {

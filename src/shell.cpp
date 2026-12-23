@@ -267,7 +267,6 @@ static bool PathOf(IShellItem* it, wchar_t (&out)[kMaxPath], SIGDN form = SIGDN_
 // replace or rename along the way, so this cannot be worked out beforehand.
 struct Recorder final : IFileOperationProgressSink {
     UndoSet* set;
-    bool restoring = false;         // items come out of the Recycle Bin, so reversing that means recycling them
     Arr<wchar_t*> taken;            // destinations that already existed
     wchar_t made[kMaxPath] = {};    // the last folder that is new. It is reported before its contents, which need no steps of their own
 
@@ -282,8 +281,9 @@ struct Recorder final : IFileOperationProgressSink {
         if ((!made[0] || !Below(made, p)) && Exists(p)) taken.Push(_wcsdup(p));
     }
     void After(IShellItem* item, IShellItem* result, HRESULT hr, bool moved) {
-        wchar_t from[kMaxPath], to[kMaxPath];
+        wchar_t from[kMaxPath], to[kMaxPath], record[kMaxPath];
         if (FAILED(hr) || hr == COPYENGINE_S_USER_IGNORED || !PathOf(result, to)) return;
+        bool named = PathOf(item, from), restoring = named && BinRecord(from, record);      // reversing that means recycling it
         if (made[0] && Below(made, to)) return;
         bool existed = false;
         for (int i = taken.n; i-- && !existed;) if (!_wcsicmp(taken[i], to)) { existed = true; free(taken[i]); taken.Remove(i); }
@@ -296,7 +296,7 @@ struct Recorder final : IFileOperationProgressSink {
         }
         if (folder) wcscpy_s(made, to);
         if (restoring || !moved) AddStep(set, UndoStep::Recycle, to, nullptr);
-        else if (PathOf(item, from)) AddStep(set, UndoStep::Move, to, from);
+        else if (named) AddStep(set, UndoStep::Move, to, from);
     }
 
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
@@ -342,6 +342,76 @@ static HRESULT Finish(IFileOperation* op, Recorder& rec, bool& aborted) {
     op->GetAnyOperationsAborted(&any);
     aborted = any;
     return hr;
+}
+
+// For the files that a copy or a move replaces. Without questions: that they go was agreed to, and where there is no Recycle Bin they go for good.
+struct BinSink final : IFileOperationProgressSink {
+    Binned* list;
+    int n, at = 0;
+    BinSink(Binned* l, int count) : list(l), n(count) {}
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
+        *out = id == __uuidof(IUnknown) || id == __uuidof(IFileOperationProgressSink) ? this : nullptr;
+        return *out ? S_OK : E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }
+    ULONG STDMETHODCALLTYPE Release() override { return 1; }
+    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem* item, HRESULT hr, IShellItem* result) override {
+        wchar_t p[kMaxPath], bin[kMaxPath];
+        PIDLIST_ABSOLUTE id = nullptr;
+        if (FAILED(hr) || !result || !PathOf(item, p) || !PathOf(result, bin)) return S_OK;
+        for (int i = 0; i < n; i++) {       // they come in the order in which they were given
+            Binned& r = list[(at + i) % n];
+            if (_wcsicmp(r.path, p)) continue;
+            at = (at + i + 1) % n;
+            if (!r.bin && SUCCEEDED(SHGetIDListFromObject(result, &id))) { r.id = (_ITEMIDLIST*)id; r.bin = _wcsdup(bin); }
+            break;
+        }
+        return S_OK;
+    }
+    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
+};
+static void BinChanged() {      // so that Explorer looks again, for the list and the icon
+    PIDLIST_ABSOLUTE id;
+    if (FAILED(SHGetKnownFolderIDList(FOLDERID_RecycleBinFolder, 0, nullptr, &id))) return;
+    SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, id, nullptr);
+    CoTaskMemFree(id);
+}
+static void ToBin(Binned* list, int n) {
+    BinRun run{};
+    wchar_t bin[kMaxPath];
+    int left = 0;
+    for (int i = 0; i < n; i++) if (BinFile(list[i].path, bin, run)) list[i].bin = _wcsdup(bin); else left++;
+    if (left < n) BinChanged();
+    if (!left) return;
+    IFileOperation* op = nullptr;
+    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) return;
+    BinSink sink(list, n);
+    DWORD cookie = 0;
+    int queued = 0;
+    HRESULT hr = op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
+    for (int i = 0; i < n && SUCCEEDED(hr); i++) {
+        if (list[i].bin) continue;
+        IShellItem* it = nullptr;
+        if (FAILED(SHCreateItemFromParsingName(list[i].path, nullptr, IID_PPV_ARGS(&it)))) continue;
+        queued += SUCCEEDED(op->DeleteItem(it, nullptr));
+        it->Release();
+    }
+    if (SUCCEEDED(hr) && queued && SUCCEEDED(op->Advise(&sink, &cookie))) { op->PerformOperations(); op->Unadvise(cookie); }
+    op->Release();
 }
 
 static void RunOwn(OpJob* j) {
@@ -618,18 +688,58 @@ static bool StillThere(const UndoStep& s) {
     return there;
 }
 
+static bool MakeParent(const wchar_t* p) {
+    wchar_t up[kMaxPath];
+    wcscpy_s(up, p);
+    if (wchar_t* slash = wcsrchr(up, L'\\')) *slash = 0;
+    return Exists(up) || SHCreateDirectoryExW(nullptr, up, nullptr) == ERROR_SUCCESS;
+}
 // Carries out j->undo. What could not be done yet stays in it; things that no longer exist are dropped and counted.
 static HRESULT Reverse(OpJob* j, Recorder& rec, bool& aborted, int& missing) {
     Arr<UndoStep>& steps = j->undo->steps;
     IFileOperation* op = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
-    if (FAILED(hr)) return hr;
+    HRESULT hr = S_OK;
     bool recycle = false;
     int queued = 0;
+    // What Windows has to do is collected, and done as soon as something else follows that depends on it.
+    BinRun run{};
+    bool binned = false;
+    int judged = steps.n;       // steps from here on are over
+    auto flush = [&](int first) {
+        if (SUCCEEDED(hr) && queued) {
+            hr = op->SetOperationFlags(recycle ? FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING : FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR);
+            if (SUCCEEDED(hr)) hr = op->SetOwnerWindow(j->owner);
+            if (SUCCEEDED(hr)) hr = Finish(op, rec, aborted);
+            // Now, since what comes next may put something else in the same place.
+            int keep = first, left = 0;
+            for (int i = first; i < steps.n; i++) {
+                UndoStep& s = steps[i];
+                bool same = s.from && s.to && !_wcsicmp(s.from, s.to);      // only the case changed
+                if (i >= judged || (same ? FAILED(hr) || aborted : StillThere(s))) { left += i < judged; steps[keep++] = s; }
+                else {
+                    wchar_t record[kMaxPath];
+                    if (s.kind == UndoStep::Restore && !s.id && BinRecord(s.from, record)) DeleteFileW(record);
+                    FreeStep(s);
+                }
+            }
+            steps.n = keep;
+            judged = first;
+            aborted |= left && first;       // the rest may depend on it
+        }
+        queued = 0;
+        if (op) op->Release();
+        op = nullptr;
+    };
+    auto own = [&] { if (j->copy.work.n || j->copy.folders.n) { RunOwn(j); if (FAILED(j->copy.hr)) hr = j->copy.hr; } };
     // Last in, first out: something may have been put inside something moved earlier.
     for (int i = steps.n; i-- && SUCCEEDED(hr);) {
         UndoStep& s = steps[i];
         IShellItem *it = nullptr, *dir = nullptr;
+        if (s.kind != UndoStep::Move) own();
+        if (queued && (s.kind == UndoStep::Recycle) != recycle) flush(i + 1);
+        if (FAILED(hr) || aborted) break;
+        if (!op) hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
+        if (FAILED(hr)) break;
         if (s.kind == UndoStep::RemoveFolder || s.kind == UndoStep::MakeFolder) {
             bool make = s.kind == UndoStep::MakeFolder;
             if (!make && !Exists(s.from)) missing++;
@@ -637,17 +747,22 @@ static HRESULT Reverse(OpJob* j, Recorder& rec, bool& aborted, int& missing) {
             else { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
             FreeStep(s);
             steps.Remove(i);
+            judged--;
             continue;
         }
         // Moves are done here, unless only the case changes or Windows has to ask.
         bool quick = false;
+        wchar_t bin[kMaxPath];
+        if (s.kind == UndoStep::Recycle && BinFile(s.from, bin, run)) { AddStep(rec.set, UndoStep::Restore, bin, s.from); quick = binned = true; }
+        if (s.kind == UndoStep::Restore && s.from && BinRecord(s.from, bin) && !Exists(s.to) && (MoveFileExW(s.from, s.to, 0) || (GetLastError() == ERROR_PATH_NOT_FOUND && MakeParent(s.to) && MoveFileExW(s.from, s.to, 0)))) {
+            DeleteFileW(bin);
+            AddStep(rec.set, UndoStep::Recycle, s.to, nullptr);
+            quick = binned = true;
+        }
         if (s.kind == UndoStep::Move && !Exists(s.to) && Exists(s.from)) {
             if (MoveFileExW(s.from, s.to, 0)) { AddStep(rec.set, UndoStep::Move, s.to, s.from); quick = true; }
             else if (GetLastError() == ERROR_NOT_SAME_DEVICE || GetLastError() == ERROR_PATH_NOT_FOUND) {
-                wchar_t up[kMaxPath];
-                wcscpy_s(up, s.to);
-                if (wchar_t* slash = wcsrchr(up, L'\\')) *slash = 0;
-                if (!Exists(up)) SHCreateDirectoryExW(nullptr, up, nullptr);
+                MakeParent(s.to);
                 j->copy.move = true;
                 AddCopy(j->copy, s.from, s.to);
                 quick = true;
@@ -657,9 +772,11 @@ static HRESULT Reverse(OpJob* j, Recorder& rec, bool& aborted, int& missing) {
             if (!quick) missing++;
             FreeStep(s);
             steps.Remove(i);
+            judged--;
             continue;
         }
-        if (s.kind == UndoStep::Recycle) { hr = op->DeleteItem(it, nullptr); recycle = true; }
+        recycle = s.kind == UndoStep::Recycle;
+        if (recycle) hr = op->DeleteItem(it, nullptr);
         else {
             wchar_t p[kMaxPath];
             wcscpy_s(p, s.to);
@@ -675,26 +792,14 @@ static HRESULT Reverse(OpJob* j, Recorder& rec, bool& aborted, int& missing) {
                     if (SUCCEEDED(hr)) hr = op->MoveItem(it, dir, wcsrchr(s.to, L'\\') + 1, nullptr);
                 }
             }
-            rec.restoring |= s.kind == UndoStep::Restore;
         }
         queued++;
         if (dir) dir->Release();
         it->Release();
     }
-    if (j->copy.move) { RunOwn(j); if (FAILED(j->copy.hr)) hr = j->copy.hr; }
-    if (SUCCEEDED(hr) && queued) {
-        hr = op->SetOperationFlags(recycle ? FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING : FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR);
-        if (SUCCEEDED(hr)) hr = op->SetOwnerWindow(j->owner);
-        if (SUCCEEDED(hr)) hr = Finish(op, rec, aborted);
-        int keep = 0;
-        for (UndoStep& s : steps) {
-            bool same = s.from && s.to && !_wcsicmp(s.from, s.to);      // only the case changed
-            if (same ? FAILED(hr) || aborted : StillThere(s)) steps[keep++] = s;
-            else FreeStep(s);
-        }
-        steps.n = keep;
-    }
-    op->Release();
+    if (SUCCEEDED(hr) && !aborted) own();
+    flush(0);
+    if (binned) BinChanged();
     return hr;
 }
 
@@ -710,6 +815,7 @@ static DWORD WINAPI OpThread(void* ctx) {
     m->count = j->count;
     if (!j->set) j->set = NewUndo(j->op, j->count);
     c.set = j->set;
+    c.recycle = ToBin;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
     Recorder rec(j->set);
     m->hr = j->undo ? Reverse(j, rec, m->aborted, m->missing) : Perform(j, rec, m->aborted);
@@ -787,7 +893,7 @@ void AnswerClash(OpJob* j, Clash how) {
 OpState GetOp(OpJob* j) {
     const Copier& c = j->copy;
     bool own = j->own;
-    return {own, c.scanning > 0, !j->undo, c.stop != 0, j->op, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
+    return {own, c.scanning > 0, !j->undo && !c.swapping, c.stop != 0, j->op, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
 }
 void StopOp(OpJob* j) { j->copy.stop = 1; WakeAllConditionVariable((CONDITION_VARIABLE*)&j->copy.more); }
 void RetryOp(OpJob* j) {

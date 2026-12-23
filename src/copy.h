@@ -16,6 +16,9 @@ struct CopyTask {
 struct CopyRoot { wchar_t *from, *real, *to; };                 // real: from without links on the way
 struct CopyUnit { wchar_t *from, *to; volatile long failed; };  // something new at the destination; its source goes once all of it is there
 
+struct CopySwap { CopyTask t; wchar_t* fresh; bool slid; };     // fresh: the new one, complete, next to what it replaces. slid: it is the original itself, on the same drive
+struct Binned { const wchar_t* path; _ITEMIDLIST* id; wchar_t* bin; };        // where it is in the Recycle Bin, or null. id only if Windows put it there
+
 struct Copier {
     UndoSet* set;                   // receives the steps that reverse it
     bool move;
@@ -29,11 +32,14 @@ struct Copier {
     int here;                       // already where they should go
     bool inside, crossed;           // a folder into itself; some of the move was to another drive
     long hr;                        // why everything stopped, such as a full disk
+    void (*recycle)(Binned* list, int n);     // puts files into the Recycle Bin. Where that can't be done they may go for good, or stay
+    volatile long swapping;         // that is going on, and can't be stopped
 
     // Internal
     haft::Arr<CopyTask> folders, work;
     haft::Arr<CopyRoot> roots;
     haft::Arr<CopyUnit> units;
+    haft::Arr<CopySwap> swaps;
     haft::Arr<wchar_t*> emptied;      // folders that were merged into others, innermost first
     int active, listing, threads;
     void *lock, *more;              // SRWLOCK, CONDITION_VARIABLE

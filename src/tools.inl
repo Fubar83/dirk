@@ -486,9 +486,9 @@ static void SyncView(Ui& ui, Rect r) {
     } else if (close) { CloseTool(); ui.Redraw(); return; }
     if (ui.IsOpen(kSyncAsk)) {
         wchar_t d[160], a1[64] = {}, a2[64] = {};
-        if (over) Fmt(a1, over == 1 ? L"%d file is replaced for good" : L"%d files are replaced for good", over);
-        if (gone) Fmt(a2, gone == 1 ? L"%d item goes to the Recycle Bin" : L"%d items go to the Recycle Bin", gone);
-        Fmt(d, L"%s%s%s.", a1, over && gone ? L", and " : L"", a2);
+        if (over) Fmt(a1, over == 1 ? L"%d file is replaced" : L"%d files are replaced", over);
+        if (gone) Fmt(a2, gone == 1 ? L"%d item is deleted" : L"%d items are deleted", gone);
+        Fmt(d, L"%s%s%s. The old ones go to the Recycle Bin.", a1, over && gone ? L", and " : L"", a2);
         if (ui.Dialog(kSyncAsk, Fmt(b, work == 1 ? L"Make %d change?" : L"Make %d changes?", work), d, L"Sync") == 1) RunSync(ui);
     }
 }

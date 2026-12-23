@@ -973,9 +973,9 @@ static void OnPost(Ui& ui, void* msg) {
             const wchar_t* verb = d->turn == Turn::Undo ? L"Undid" : L"Redid";
             if (!steps) ui.Toast(Fmt(b, L"Those files are no longer where they were, so there was nothing to %s", d->turn == Turn::Undo ? L"undo" : L"redo"), icon::Info);
             else if (d->missing) ui.Toast(Fmt(b, L"%s %s %d %s, except %d that could not be found", verb, doing[(int)d->op], d->count, noun, d->missing), icon::Undo);
-            else if (replaced) ui.Toast(Fmt(b, L"%s %s %d %s. Files that were replaced can't be brought back", verb, doing[(int)d->op], d->count, noun), icon::Undo);
+            else if (replaced) ui.Toast(Fmt(b, L"%s %s %d %s. Files that were replaced for good can't be brought back", verb, doing[(int)d->op], d->count, noun), icon::Undo);
             else ui.Toast(Fmt(b, L"%s %s %d %s", verb, doing[(int)d->op], d->count, noun), icon::Undo);
-        } else if (replaced) ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it, except for replaced files" : L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
+        } else if (replaced) ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it, except for %d %s replaced for good" : L"%s %d %s", done[(int)d->op], d->count, noun, replaced, replaced == 1 ? L"file" : L"files"), icon::Check);
         else if (d->unpacked && steps) {
             const wchar_t* leaf = wcsrchr(made, L'\\');
             ui.Toast(Fmt(b, L"Unpacked to \u201C%.80s\u201D. Ctrl+Z undoes it", leaf ? leaf + 1 : made), icon::Check);
@@ -2711,7 +2711,7 @@ static void Popups(Ui& ui) {
         wchar_t title[80];
         static const Str more[] = {L"Newer only", L"Replace"};
         Fmt(title, g_clash.n == 1 ? L"%d item is already there" : L"%d items are already there", g_clash.n);
-        int a = ui.IsOpen(kClash) ? ui.Dialog(kClash, title, L"The rest is done. Replaced files can't be brought back.", L"Keep both", nullptr, false, more, 2, L"Skip") : 0;
+        int a = ui.IsOpen(kClash) ? ui.Dialog(kClash, title, L"The rest is done. Replaced files go to the Recycle Bin.", L"Keep both", nullptr, false, more, 2, L"Skip") : 0;
         if (a >= 0) {
             AnswerClash(g_clash.job, a == 1 ? Clash::KeepBoth : a == 2 ? Clash::Newer : a == 3 ? Clash::Replace : Clash::Skip);
             g_clash = {};

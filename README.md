@@ -134,7 +134,7 @@ empty files and files that are only online are left out.
 
 **Sync** compares the folders in the two panes with everything below, and lists what would happen before it does it. Each
 row can be changed with Left, Right, Space and Del. "Both ways" and "Update" never delete; "Mirror" does, to the Recycle Bin
-and only after all copying went well. Replaced files can't be brought back, so it asks first. Links are left out, and so is
+and only after all copying went well. Replaced files go to the Recycle Bin too. It asks before it starts. Links are left out, and so is
 any folder that can't be read, which is never taken for an empty one.
 
 **Disk space** adds up a folder and shows it as a list, largest first, and as a map in which every file has the area it takes.
@@ -142,8 +142,9 @@ Right or Enter goes into a folder, Left goes up, Ctrl+Enter shows the item in th
 asking, F5 counts again. It uses file sizes, not what they occupy on disk: links and files that are only online are left out, hard links count
 every time. Folders that could not be read are counted at the bottom.
 
-Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that were
-replaced by a copy or move cannot be brought back.
+Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that a
+copy, move or sync replaces go there first, and undo puts them back. Where there is no Recycle Bin, such as on network drives
+and most USB sticks, or when a file is too big for it, they are gone for good, and a message says how many.
 
 Copies and moves are done by the app itself: several files at a time on an SSD or a network, one at a time on a hard disk. Counting
 goes on while the copying has already begun. Anything that takes longer than half a second shows a bar with a stop button. Names
