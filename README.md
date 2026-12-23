@@ -216,3 +216,7 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 ## Not done yet
 
 - RAR files with a password
+
+## License
+
+[MIT](LICENSE)
