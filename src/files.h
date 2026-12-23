@@ -4,7 +4,7 @@
 
 constexpr int kMaxPath = 1024;
 
-enum class MsgKind : haft::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git };
+enum class MsgKind : haft::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git, Packed };
 struct Msg { MsgKind kind; };
 
 struct Entry {
@@ -16,6 +16,7 @@ struct Entry {
     bool ignored;       // by git
     bool link;          // a junction or symbolic link to a folder
     bool cloud;         // reading it would download it
+    bool vague;         // the size is not known, as for some packed files
     enum : haft::u8 { NoSize, Sizing, Sized, Partial } sized;     // folders only; Partial = some of it was not readable
     haft::u8 rank;        // how well it fits the filter; lower is better
     haft::u64 size, time;
@@ -38,6 +39,10 @@ struct Listing : Msg {
     bool bin;           // the Recycle Bin: names are the paths things had, and times when they were deleted
     haft::Arr<haft::u32> real;      // for each item there, where in names its present path starts, ending with a null
     bool dupes;         // files with the same content; then flat is set as well
+    bool archive;       // the path leads into an archive, or to one
+    bool direct;        // there: any file can be had without unpacking others before it
+    haft::u8 arc;         // there: why it failed, as an ArcError
+    haft::Arr<wchar_t> locked;      // there: which archive needs a password
     void* watch;        // change notification handle, owned by the receiver
     haft::Str Name(const Entry& e) const { return {names.data + e.name, e.len}; }
     haft::Str Ext(const Entry& e) const { return Name(e).substr(e.ext); }
@@ -61,6 +66,7 @@ struct SearchMsg : Msg {
     int percent;                // of the reading, when looking for duplicates
     float ms;
 };
+struct PackedMsg : Msg { haft::u8 arc; wchar_t path[kMaxPath], file[kMaxPath], locked[kMaxPath]; };      // file: a copy of what is in an archive at path
 struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; haft::u64 total, free; float used; };    // loose: can be ejected
 struct DrivesMsg : Msg { int n; DriveInfo drives[26]; };
 struct EjectMsg : Msg { wchar_t letter; bool ok, busy; };
@@ -85,6 +91,10 @@ struct DoneMsg : Msg {
     long hr;
     bool aborted;
     UndoSet *back, *rest;   // rest: not reversed yet
+    haft::u8 arc;           // copying out of an archive failed, as an ArcError; RetryOp tries it again
+    bool unpacked;          // all of an archive, into a folder of its own
+    int bad, odd;           // files in there that are damaged, or packed in an unknown way
+    const wchar_t* locked;  // the archive that needs a password. Lives as long as job
     void* token;
 };
 
@@ -230,7 +240,7 @@ bool IsBin(const wchar_t* path);
 void ListBin(Listing* l);
 bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]);      // the file that describes it; false if real is not in the bin
 
-void RequestImage(haft::u64 key, const wchar_t* path, int px, bool thumbnail);
+void RequestImage(haft::u64 key, const wchar_t* path, int px, bool thumbnail);      // path: or ? and a name, for the icon that files with such names have; only ? means folders
 void LoadPreview(haft::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
 // RenameAll takes pairs of paths, old and new. Sync takes threes: "c" to copy, "r" to replace or "d" to delete, then from and to.
@@ -243,12 +253,16 @@ struct OpState { bool own, scanning, can_stop, stopping; Op op; haft::u64 bytes,
 OpState GetOp(OpJob* j);
 void StopOp(OpJob* j);
 void EndOp(OpJob* j);
+void RetryOp(OpJob* j);                         // instead of EndOp, if nothing was changed yet; another DoneMsg follows
 void FinishOps();                               // the window is gone: waits for copies and moves under way, without asking anything
 UndoSet* NewUndo(Op op, int count);
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id = nullptr);     // takes over id
 void FreeUndo(UndoSet* set);
 void ClipboardClear(HWND__* owner);
 void ClipboardPutFiles(HWND__* owner, const haft::Arr<wchar_t>& paths, bool cut);
+// What is in an archive goes there as paths into it, for this program. Others get files, made when they ask for them.
+void ClipboardPutPacked(HWND__* owner, const haft::Arr<wchar_t>& paths);
+void ClipboardRender(haft::u32 format, bool (*fetch)(haft::Arr<wchar_t>& paths));      // they are asking
 bool ClipboardGetFiles(HWND__* owner, haft::Arr<wchar_t>& paths, int& count, bool& cut);
 
 // Windows' own right-click menu, with everything other programs add to it. Paths are the items, all in one folder, or

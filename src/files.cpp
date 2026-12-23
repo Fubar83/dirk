@@ -1,4 +1,4 @@
-#include "files.h"
+#include "archive.h"
 #include <windows.h>
 #include <stdio.h>
 
@@ -114,11 +114,22 @@ static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
         PostMsg(l);
         return;
     }
+    int arc = ArchiveAt(l->path);
     // Watch before reading, so nothing that changes in between is missed.
     if (l->tab && !IsLoose(l->path)) {
-        HANDLE w = FindFirstChangeNotificationW(l->path, l->flat, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
+        wchar_t dir[kMaxPath];          // for an archive: the folder it is in
+        wcscpy_s(dir, l->path);
+        if (arc) { dir[arc] = 0; if (wchar_t* slash = wcsrchr(dir, L'\\')) slash[1] = 0; }
+        HANDLE w = FindFirstChangeNotificationW(dir, l->flat && !arc, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                                                 FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES);
         l->watch = w == INVALID_HANDLE_VALUE ? nullptr : w;
+    }
+    if (arc) {
+        ListArchive(l);
+        QueryPerformanceCounter(&t1);
+        l->ms = float(t1.QuadPart - t0.QuadPart) * 1000 / f.QuadPart;
+        PostMsg(l);
+        return;
     }
     IgnoreSet* set = HasGit() ? NewIgnores() : nullptr;
     Arr<const Rules*> inside;
@@ -168,6 +179,7 @@ void FreeMsg(Msg* m) {
         l->items.Free();
         l->names.Free();
         l->real.Free();
+        l->locked.Free();
         if (l->watch) FindCloseChangeNotification(l->watch);
     }
     if (m->kind == MsgKind::Search) { ((SearchMsg*)m)->items.Free(); ((SearchMsg*)m)->names.Free(); }

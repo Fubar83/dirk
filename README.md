@@ -1,6 +1,6 @@
 # Dirk
 
-A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 350 KB that needs nothing installed.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 420 KB that needs nothing installed.
 
 It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
 
@@ -54,6 +54,8 @@ under the cursor if nothing is marked.
 | Tab, Ctrl+U, Ctrl+Shift+E | Switch pane (also F6), swap panes, show this folder in the other pane |
 | Ctrl+Z, Ctrl+Y | Undo and redo copying, moving, renaming, deleting and new folders |
 | F10, Shift+F10 | Quick menu, Windows' own menu. With the mouse: right-click, Shift+right-click |
+| Alt+E | Unpack: the marked archives, each to a folder next to it, or the archive you are in |
+| Shift+Enter | Open an archive with its own program instead of going into it |
 | F2, F5, Del | Rename, refresh (also Ctrl+R), delete to the Recycle Bin |
 | Ctrl+Shift+N, Ctrl+E, Alt+P | New folder, edit, inspector |
 | Space, Ctrl+A, Ctrl+Shift+A, Num + | Mark, mark all, invert, mark by pattern |
@@ -165,6 +167,23 @@ that are left out are not loaded at all, which helps if one is slow or crashes: 
 Tabs and panes come back at the next start, saved about two seconds after a change. Starting with folders on the command line
 opens those instead and leaves the saved layout alone. With several windows open, the last one to change wins.
 
+**Archives** open like folders, also those inside other archives. Files in them can be viewed in the inspector, searched, copied out,
+dragged to other programs, and opened, which makes a temporary copy that goes when the app closes. They can't be changed: there is no
+adding, deleting or renaming inside one, and changes to an opened file are not put back. Damaged files are left out of a copy, and counted.
+
+| | |
+|---|---|
+| Zip | Every common method, including Deflate64, LZMA and Zstandard, more than 4 GB, and passwords of both kinds (ZipCrypto and AES) |
+| 7z | With passwords too, also when the names are encrypted |
+| RAR, RAR5 | Without passwords |
+| tar | As it is, or packed with gz, bz2, xz, zst, lzma or Z. Those also work for single files |
+| Others | cab, iso, lzh, cpio, xar, deb |
+
+Files that are zip files underneath, such as docx, jar and apk, open in their own program; Ctrl+O or Ctrl+Enter shows what is in them.
+A password is asked for when it is needed and remembered until the app closes, never on disk. Zip files are read by the app itself, on several processor cores.
+For the rest it uses the library that comes with Windows, so what works depends on the version: there is none before 1803, and
+Windows 10 knows fewer formats than Windows 11. A few 7z files packed with PPMd fail in that library, and discs in the UDF format may show very little.
+
 Folder sizes are only calculated when asked for. One request covers the whole tree, so subfolders show their sizes as
 soon as they are opened. Sizes are a snapshot: a folder's size disappears when its own contents change, but a change
 deeper down goes unnoticed until you ask again. `>` means some of it could not be read. Links are not followed, and
@@ -181,6 +200,7 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `src/tree.cpp`, `src/tree.h` | Folder listings kept in memory, adding up disk space |
 | `src/copy.cpp` | Copying and moving, links |
 | `src/tools.cpp`, `src/tools.inl` | Renaming many items, folder sync, disk space: the work, and the views |
+| `src/archive.cpp`, `src/seven.cpp`, `src/inflate.cpp` | Archives: reading them, 7z passwords, Deflate |
 | `src/drives.cpp` | Drives, eject, Recycle Bin |
 | `src/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
 | `src/main.cpp` | Panes, tabs, commands |
@@ -188,4 +208,5 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 
 ## Not done yet
 
-- Opening zip files as folders
+- Making zip files, and changing what is in them
+- RAR files with a password

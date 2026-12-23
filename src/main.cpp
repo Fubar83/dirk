@@ -1,5 +1,5 @@
 // Dirk: a split-pane, keyboard-first file manager. Also hosts a million-row table and a component gallery.
-#include "files.h"
+#include "archive.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
@@ -14,6 +14,7 @@ enum class Kind : u8 { Files, Million, Gallery };
 struct Tab {
     u32 id, gen;
     Kind kind;
+    int arc;                        // how much of path names an archive that this is in, or 0
     wchar_t path[kMaxPath];
     wchar_t title[128];
     Listing* list;
@@ -69,6 +70,7 @@ static int g_side_at, g_side_sec;
 static wchar_t g_side_path[MAX_PATH];
 static u64 g_million = 1000000;
 
+static Ui* g_ui;
 static wchar_t g_settings[MAX_PATH];     // another file to use, for testing
 static bool g_settings_on;
 static void SaveSettings();
@@ -101,7 +103,7 @@ static wchar_t g_bench[MAX_PATH];
 static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
-             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9;
+             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
 static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
@@ -123,35 +125,36 @@ enum Cmd : u8 {
     cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts,
     cBin, cRestore, cEmptyBin, cEject,
     cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
+    cOpenWith, cUnpack,
     cMillion, cGallery, cCount
 };
-enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16 };     // InBin: a FilesOnly command that also works in the Recycle Bin
+enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16, InArc = 32 };     // InBin: a FilesOnly command that also works in the Recycle Bin. InArc: in an archive
 struct CmdInfo { Cmd id; wchar_t icon; const wchar_t* name; const wchar_t* keys; int vk; u32 mods; u8 when; int vk2 = 0; };
 static const CmdInfo kCmds[] = {
     {cPalette, icon::Bolt, L"Show all commands", L"F1|Ctrl+Shift+P", VK_F1, 0, Always},
     {cRename, icon::Rename, L"Rename", L"F2", VK_F2, 0, FilesOnly},
     {cView, icon::Eye, L"Toggle inspector", L"Alt+P", 'P', ModAlt, Always},
     {cEdit, icon::Code, L"Edit file", L"Ctrl+E", 'E', ModCtrl, FilesOnly},
-    {cCopyRight, icon::Copy, L"Copy to the right pane", L"Ctrl+Right", VK_RIGHT, ModCtrl, NotTyping | FilesOnly},
-    {cCopyLeft, icon::Copy, L"Copy to the left pane", L"Ctrl+Left", VK_LEFT, ModCtrl, NotTyping | FilesOnly},
+    {cCopyRight, icon::Copy, L"Copy to the right pane", L"Ctrl+Right", VK_RIGHT, ModCtrl, NotTyping | FilesOnly | InArc},
+    {cCopyLeft, icon::Copy, L"Copy to the left pane", L"Ctrl+Left", VK_LEFT, ModCtrl, NotTyping | FilesOnly | InArc},
     {cMoveRight, icon::Forward, L"Move to the right pane", L"Ctrl+Shift+Right", VK_RIGHT, ModCtrl | ModShift, NotTyping | FilesOnly},
     {cMoveLeft, icon::Back, L"Move to the left pane", L"Ctrl+Shift+Left", VK_LEFT, ModCtrl | ModShift, NotTyping | FilesOnly},
-    {cCopyTo, icon::Copy, L"Copy to a folder\u2026", nullptr, 0, 0, FilesOnly},
+    {cCopyTo, icon::Copy, L"Copy to a folder\u2026", nullptr, 0, 0, FilesOnly | InArc},
     {cMoveTo, icon::Forward, L"Move to a folder\u2026", nullptr, 0, 0, FilesOnly},
     {cNewFolder, icon::NewFolder, L"New folder", L"Ctrl+Shift+N", 'N', ModCtrl | ModShift, FilesOnly},
     {cDelete, icon::Delete, L"Delete to Recycle Bin", L"Del", VK_DELETE, 0, NotTyping | FilesOnly | InBin},
     {cUndo, icon::Undo, L"Undo", L"Ctrl+Z", 'Z', ModCtrl, NotTyping},
     {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y|Ctrl+Shift+Z", 'Y', ModCtrl, NotTyping},
-    {cContext, icon::More, L"Item menu", L"F10", VK_F10, 0, FilesOnly | InBin, VK_APPS},
+    {cContext, icon::More, L"Item menu", L"F10", VK_F10, 0, FilesOnly | InArc | InBin, VK_APPS},
     {cWinMenu, icon::More, L"Windows menu", L"Shift+F10", VK_F10, ModShift, FilesOnly, VK_APPS},
     {cQuit, icon::Close, L"Quit", L"Ctrl+Q", 'Q', ModCtrl, Always},
     {cOtherPane, icon::SplitRight, L"Switch pane", L"Tab|F6", VK_TAB, 0, Always},
     {cSplit, icon::SplitRight, L"Open a second pane", L"Ctrl+\\", VK_OEM_5, ModCtrl, Always, VK_OEM_102},
     {cClosePane, icon::Close, L"Close pane", L"Ctrl+Shift+W", 'W', ModCtrl | ModShift, Always},
     {cSwap, icon::Refresh, L"Swap panes", L"Ctrl+U", 'U', ModCtrl, Always},
-    {cMirror, icon::Copy, L"Show this folder in other pane", L"Ctrl+Shift+E", 'E', ModCtrl | ModShift, FilesOnly},
-    {cOpenOther, icon::OpenNew, L"Open folder in other pane", L"Ctrl+Enter", VK_RETURN, ModCtrl, FilesOnly},
-    {cCompare, icon::Check, L"Compare panes: mark new and changed files", L"Ctrl+M", 'M', ModCtrl, FilesOnly},
+    {cMirror, icon::Copy, L"Show this folder in other pane", L"Ctrl+Shift+E", 'E', ModCtrl | ModShift, FilesOnly | InArc},
+    {cOpenOther, icon::OpenNew, L"Open folder in other pane", L"Ctrl+Enter", VK_RETURN, ModCtrl, FilesOnly | InArc},
+    {cCompare, icon::Check, L"Compare panes: mark new and changed files", L"Ctrl+M", 'M', ModCtrl, FilesOnly | InArc},
     {cNewTab, icon::Add, L"New tab", L"Ctrl+T", 'T', ModCtrl, Always},
     {cCloseTab, icon::Close, L"Close tab", L"Ctrl+W", 'W', ModCtrl, Always},
     {cReopen, icon::Undo, L"Reopen closed tab", L"Ctrl+Shift+T", 'T', ModCtrl | ModShift, Always},
@@ -161,34 +164,36 @@ static const CmdInfo kCmds[] = {
     {cGoMarks, icon::Star, L"Go to the bookmarks", L"Alt+1", '1', ModAlt, Always},
     {cGoDrives, icon::Drive, L"Go to the drives", L"Alt+2", '2', ModAlt, Always},
     {cGoPlaces, icon::Home, L"Go to the places", L"Alt+3", '3', ModAlt, Always},
-    {cPath, icon::Rename, L"Edit path", L"Ctrl+L|F4", 'L', ModCtrl, FilesOnly | InBin},
-    {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly | InBin},
-    {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly | InBin},
-    {cUp, icon::Up, L"Up one folder", L"Left|Backspace", VK_UP, ModAlt, FilesOnly},
-    {cRefresh, icon::Refresh, L"Refresh", L"F5|Ctrl+R", VK_F5, 0, FilesOnly | InBin},
-    {cBookmark, icon::Star, L"Bookmark this folder", L"Ctrl+D", 'D', ModCtrl, FilesOnly | InBin},
-    {cFilter, icon::Filter, L"Filter; press again to include subfolders", L"Ctrl+F|F3", 'F', ModCtrl, FilesOnly | InBin},
-    {cSearch, icon::Search, L"Search subfolders", L"Ctrl+Shift+F", 'F', ModCtrl | ModShift, FilesOnly},
-    {cMark, icon::Check, L"Mark and move down", L"Ins|Space", VK_INSERT, 0, FilesOnly | InBin},
-    {cMarkAll, icon::Check, L"Mark all", L"Ctrl+A", 'A', ModCtrl, NotTyping | FilesOnly | InBin},
-    {cInvert, icon::Check, L"Invert marks", L"Ctrl+Shift+A", 'A', ModCtrl | ModShift, NotTyping | FilesOnly | InBin, 0},
-    {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly | InBin},
-    {cCopy, icon::Copy, L"Copy", L"Ctrl+C", 'C', ModCtrl, NotTyping | FilesOnly},
+    {cPath, icon::Rename, L"Edit path", L"Ctrl+L|F4", 'L', ModCtrl, FilesOnly | InArc | InBin},
+    {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly | InArc | InBin},
+    {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly | InArc | InBin},
+    {cUp, icon::Up, L"Up one folder", L"Left|Backspace", VK_UP, ModAlt, FilesOnly | InArc},
+    {cRefresh, icon::Refresh, L"Refresh", L"F5|Ctrl+R", VK_F5, 0, FilesOnly | InArc | InBin},
+    {cBookmark, icon::Star, L"Bookmark this folder", L"Ctrl+D", 'D', ModCtrl, FilesOnly | InArc | InBin},
+    {cFilter, icon::Filter, L"Filter; press again to include subfolders", L"Ctrl+F|F3", 'F', ModCtrl, FilesOnly | InArc | InBin},
+    {cSearch, icon::Search, L"Search subfolders", L"Ctrl+Shift+F", 'F', ModCtrl | ModShift, FilesOnly | InArc},
+    {cMark, icon::Check, L"Mark and move down", L"Ins|Space", VK_INSERT, 0, FilesOnly | InArc | InBin},
+    {cMarkAll, icon::Check, L"Mark all", L"Ctrl+A", 'A', ModCtrl, NotTyping | FilesOnly | InArc | InBin},
+    {cInvert, icon::Check, L"Invert marks", L"Ctrl+Shift+A", 'A', ModCtrl | ModShift, NotTyping | FilesOnly | InArc | InBin, 0},
+    {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly | InArc | InBin},
+    {cCopy, icon::Copy, L"Copy", L"Ctrl+C", 'C', ModCtrl, NotTyping | FilesOnly | InArc},
     {cCut, icon::Cut, L"Cut", L"Ctrl+X", 'X', ModCtrl, NotTyping | FilesOnly},
     {cPaste, icon::Paste, L"Paste", L"Ctrl+V", 'V', ModCtrl, NotTyping | FilesOnly},
-    {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly | InBin},
-    {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly},
-    {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly},
+    {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly | InArc | InBin},
+    {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly | InArc},
+    {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly | InArc},
+    {cOpenWith, icon::App, L"Open with its app, also what Dirk can show itself", L"Shift+Enter", VK_RETURN, ModShift, NotTyping | FilesOnly | InArc},
+    {cUnpack, icon::Zip, L"Unpack into a folder next to it", L"Alt+E", 'E', ModAlt, FilesOnly | InArc},
     {cExplorer, icon::Folder, L"Show in File Explorer", nullptr, 0, 0, FilesOnly},
     {cTerminal, icon::Terminal, L"Open terminal here", L"Alt+T", 'T', ModAlt, FilesOnly},
     {cProperties, icon::Info, L"Properties", L"Alt+Enter", VK_RETURN, ModAlt, FilesOnly},
-    {cFlat, icon::Layers, L"Flatten subfolders", L"Ctrl+G", 'G', ModCtrl, FilesOnly},
+    {cFlat, icon::Layers, L"Flatten subfolders", L"Ctrl+G", 'G', ModCtrl, FilesOnly | InArc},
     {cSizes, icon::Speed, L"Calculate folder sizes", L"Ctrl+Shift+S", 'S', ModCtrl | ModShift, FilesOnly},
     {cHidden, icon::Eye, L"Show hidden files", L"Ctrl+H", 'H', ModCtrl, Always},
     {cIgnored, icon::Eye, L"Show files ignored by git", L"Ctrl+I", 'I', ModCtrl, NeedsGit},
-    {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly | InBin},
-    {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly | InBin},
-    {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly | InBin},
+    {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly | InArc | InBin},
+    {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly | InArc | InBin},
+    {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly | InArc | InBin},
     {cSidebar, icon::Sidebar, L"Toggle sidebar", L"Ctrl+B", 'B', ModCtrl, Always},
     {cFBar, icon::List, L"Toggle shortcut bar", nullptr, 0, 0, Always},
     {cPerf, icon::Speed, L"Toggle performance readout", L"Ctrl+Shift+I", 'I', ModCtrl | ModShift, Always},
@@ -212,7 +217,7 @@ static const CmdInfo kCmds[] = {
     {cBin, icon::Delete, L"Open the Recycle Bin", nullptr, 0, 0, Always},
     {cRestore, icon::Undo, L"Restore from the Recycle Bin", L"Enter", 0, 0, BinOnly},
     {cEmptyBin, icon::Delete, L"Empty the Recycle Bin", nullptr, 0, 0, BinOnly},
-    {cEject, icon::Eject, L"Eject this drive", nullptr, 0, 0, FilesOnly},
+    {cEject, icon::Eject, L"Eject this drive", nullptr, 0, 0, FilesOnly | InArc},
     {cMillion, icon::Speed, L"Open million-row table", nullptr, 0, 0, Always},
     {cGallery, icon::Palette, L"Open component gallery", nullptr, 0, 0, Always},
 };
@@ -226,10 +231,13 @@ static void Exec(Ui& ui, Cmd c);
 // ---------------------------------------------------------------------- tabs
 static Tab& Cur(Pane* p = nullptr) { if (!p) p = g_focus; return *p->tabs[p->active]; }
 static bool InBinTab(const Tab& t) { return t.kind == Kind::Files && IsBin(t.path); }
-static bool IsFiles(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files && !InBinTab(Cur(p)); }
+static bool IsList(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files && !InBinTab(Cur(p)); }
+static bool IsFiles(Pane* p) { return IsList(p) && !Cur(p).arc; }      // a real folder, which things can be put in
+static bool NotInArc(const CmdInfo& c, const Tab& t) { return t.arc && t.kind == Kind::Files && c.when & FilesOnly && !(c.when & InArc); }
 static bool Allowed(const CmdInfo& c, const Tab& t) {
     bool bin = InBinTab(t);
     if (c.when & BinOnly) return bin;
+    if (NotInArc(c, t)) return false;
     if (c.when & NeedsGit && !HasGit()) return false;
     if (c.id == cMarkExtras && !t.dupes) return false;
     if (c.id == cEject && !IsLoose(t.path)) return false;
@@ -351,6 +359,11 @@ static void Load(Ui& ui, Tab& t) {
         t.job = StartDupes(t.id, ++t.gen, t.path, g_hidden, g_ignored);
         return;
     }
+    if (t.search && !q.Empty() && t.arc) {      // no need to search: the whole list comes at once
+        t.scanned = 0;
+        LoadListing(t.id, ++t.gen, t.path, true);
+        return;
+    }
     if (t.search && !q.Empty()) {
         t.loading = false;
         t.scanned = 0;
@@ -388,6 +401,7 @@ static void SyncSearch(Ui& ui, Tab& t) {
         if (t.job || results) Load(ui, t);
         return;
     }
+    if (t.arc && results) return;
     if (t.job ? Narrows(q, t.base) : results && !t.list->truncated && Narrows(q, t.base)) return;
     Load(ui, t);
 }
@@ -444,6 +458,7 @@ static void Go(Ui& ui, Tab& t, const wchar_t* path) {
         else { t.sort = t.old_sort; t.asc = t.old_asc; }
     }
     wcscpy_s(t.path, p);
+    t.arc = IsBin(p) ? 0 : ArchiveAt(p);
     t.kind = Kind::Files;
     t.scroll = {};
     t.cursor = t.anchor = -1;
@@ -671,7 +686,7 @@ static void WatchFolders(bool again = false) {
     int n = 0, an = 0;
     u64 now = 1, now_all = 1;
     for (Pane* p : g_panes) for (Tab* t : p->tabs) {
-        if (t->kind != Kind::Files || IsBin(t->path)) continue;
+        if (t->kind != Kind::Files || t->arc || IsBin(t->path)) continue;
         if (an < 64) { all[an++] = t->path; now_all = now_all * 31 + HashName(t->path); }
         if (t == &Cur(p) && n < 2) { shown[n++] = t->path; now = now * 31 + HashName(t->path); }
     }
@@ -679,6 +694,74 @@ static void WatchFolders(bool again = false) {
     if (now != seen || again) GitShow(shown, n, again);
     seen = now;
     seen_all = now_all;
+}
+
+// Asks for the password of an archive, and then goes on with what needed it.
+enum class After : u8 { Nothing, List, Op, Open };
+static struct { bool wanted, open, wrong; After then; wchar_t archive[kMaxPath], path[kMaxPath]; OpJob* job; } g_word;
+static wchar_t g_word_text[256];
+static TextBuf g_word_buf{g_word_text, 256};
+static u32 g_unlocked;              // counts passwords, so that pictures that could not be had are tried again
+static void DropJob(OpJob* job) {
+    g_ops_running--;
+    for (int i = 0; i < g_jobs.n; i++) if (g_jobs[i] == job) { g_jobs.Remove(i); break; }
+    EndOp(job);
+}
+static void AskWord(Ui& ui, const wchar_t* archive, bool wrong, After then, const wchar_t* path = nullptr, OpJob* job = nullptr) {
+    if (g_word.wanted && g_word.job) DropJob(g_word.job);
+    bool open = g_word.wanted && g_word.open;
+    g_word = {};
+    g_word.wanted = true;
+    g_word.open = open;
+    g_word.wrong = wrong;
+    g_word.then = then;
+    g_word.job = job;
+    wcsncpy_s(g_word.archive, archive, _TRUNCATE);
+    if (path) wcsncpy_s(g_word.path, path, _TRUNCATE);
+    ui.Redraw();
+}
+static const wchar_t* ArcText(ArcError e) {
+    switch (e) {
+    case ArcError::Missing: return L"It is no longer there";
+    case ArcError::NotOne: return L"This is not an archive that can be read here";
+    case ArcError::Password: return L"It needs a password";
+    case ArcError::Wrong: return L"The password doesn't fit";
+    case ArcError::NoCrypt: return L"It has a password, which only works for zip and 7z here";
+    case ArcError::Damaged: return L"The archive is damaged";
+    case ArcError::Odd: return L"It is packed in a way that can't be read here";
+    case ArcError::Full: return L"There isn't enough room for it";
+    case ArcError::Write: return L"That folder can't be written to";
+    default: return L"Stopped";
+    }
+}
+// Files from an archive for another program, which waits for them.
+constexpr u64 kMaxHanded = 1ull << 30;
+static bool Fetch(Ui& ui, Arr<wchar_t>& paths) {
+    wchar_t locked[kMaxPath];
+    int files;
+    u64 size = PackedSize(paths.data, locked, files);
+    if (locked[0]) { AskWord(ui, locked, false, After::Nothing); return false; }
+    if (size > kMaxHanded) { ui.Toast(L"That is a lot to hand over at once. Copy it to a folder first", icon::Info); return false; }
+    Arr<wchar_t> outs;
+    ArcError e = UnpackTemp(paths.data, outs, locked);
+    if (e != ArcError::None) {
+        if (e == ArcError::Password || e == ArcError::Wrong) AskWord(ui, locked, e == ArcError::Wrong, After::Nothing);
+        else ui.Toast(ArcText(e), icon::Info);
+        outs.Free();
+        return false;
+    }
+    paths.Free();
+    paths = outs;
+    return true;
+}
+
+static void OnPacked(Ui& ui, PackedMsg* m) {
+    ArcError e = (ArcError)m->arc;
+    if (e == ArcError::Password || e == ArcError::Wrong) { AskWord(ui, m->locked, e == ArcError::Wrong, After::Open, m->path); return; }
+    if (e != ArcError::None) { ui.Toast(ArcText(e), icon::Info); return; }
+    SetFileAttributesW(m->file, FILE_ATTRIBUTE_READONLY);       // so that nobody saves to it and thinks that it is kept
+    if ((INT_PTR)ShellExecuteW(ui.hwnd, nullptr, m->file, nullptr, nullptr, SW_SHOWNORMAL) <= 32) ui.Toast(L"No app is set up to open this file", icon::Info);
+    else ui.Toast(L"Opened a copy. Changes to it don't go back into the archive", icon::Info);
 }
 
 static void OnListing(Ui& ui, Listing* l) {
@@ -706,7 +789,9 @@ static void OnListing(Ui& ui, Listing* l) {
     if (marks.n) for (Entry& e : l->items) e.marked = HasHash(marks, HashItem(*l, e)) && (g_ignored || !e.ignored);
     marks.Free();
     if (!l->flat) FillSizes(*l, t->batch != nullptr);
-    if (!l->bin) MarkGit(*l);
+    if (!l->bin && !l->archive) MarkGit(*l);
+    if (l->archive && t->search) { l->search = true; t->scanned = l->items.n; }
+    if (t == &Cur() && ((ArcError)l->arc == ArcError::Wrong || ((ArcError)l->arc == ArcError::Password && !same))) AskWord(ui, l->locked.data, (ArcError)l->arc == ArcError::Wrong, After::List);
     if (same) WatchFolders(true);
     FreeMsg(t->list);
     t->list = l;
@@ -825,6 +910,7 @@ static void OnPost(Ui& ui, void* msg) {
     case MsgKind::Sync: OnSync(ui, (SyncMsg*)m); return;
     case MsgKind::Space: OnSpace(ui, (SpaceMsg*)m); return;
     case MsgKind::Git: OnGit(ui, (GitMsg*)m); return;
+    case MsgKind::Packed: OnPacked(ui, (PackedMsg*)m); break;
     case MsgKind::Drives: {
         u32 was = DriveMask();
         SetDrives(((DrivesMsg*)m)->drives, ((DrivesMsg*)m)->n);
@@ -848,10 +934,15 @@ static void OnPost(Ui& ui, void* msg) {
         static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating", L"restoring", L"deleting", L"renaming", L"syncing"};
         wchar_t b[200];
         if (d->clashes) { g_clashes.Push(d); return; }
-        g_ops_running--;
-        for (int i = 0; i < g_jobs.n; i++) if (g_jobs[i] == d->job) { g_jobs.Remove(i); break; }
-        EndOp(d->job);
+        ArcError arc = (ArcError)d->arc;
+        if (arc == ArcError::Password || arc == ArcError::Wrong) {
+            AskWord(ui, d->locked, arc == ArcError::Wrong, After::Op, nullptr, d->job);
+            break;
+        }
+        DropJob(d->job);
         ui.DropDone(d->token, SUCCEEDED(d->hr) && !d->aborted);
+        wchar_t made[kMaxPath] = L"";
+        if (d->unpacked && d->back->steps.n && d->back->steps[0].from) wcsncpy_s(made, d->back->steps[0].from, _TRUNCATE);
         int steps = d->back->steps.n, replaced = d->rest ? d->rest->replaced : d->back->replaced;
         if (d->turn == Turn::First && steps) ClearUndo(g_redo);
         PushUndo(d->turn == Turn::Undo ? g_redo : g_undo, d->back);
@@ -860,10 +951,13 @@ static void OnPost(Ui& ui, void* msg) {
         d->rest = nullptr;
         const wchar_t* noun = d->count == 1 ? L"item" : L"items";
         if (d->turn != Turn::First && d->op == Op::NewFolder && d->hr == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY)) ui.Toast(L"The new folder is no longer empty, so it stays", icon::Info);
+        else if (arc != ArcError::None) ui.Toast(Fmt(b, L"Nothing was copied. %s", ArcText(arc)), icon::Info);
         else if (FAILED(d->hr) && !d->aborted && d->hr != HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s (error 0x%08X)" : L"Could not %s %d %s (error 0x%08X)", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
         else if (d->hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(steps ? L"The drive is full, so not everything was copied. Ctrl+Z takes the copies back" : L"The drive is full, so nothing was changed", icon::Info);
         else if (d->aborted) ui.Toast(steps ? L"Stopped before finishing. Ctrl+Z undoes what was done" : L"Stopped, and nothing was changed", icon::Info);
         else if (d->inside) ui.Toast(L"A folder can't go inside itself", icon::Info);
+        else if (d->bad) ui.Toast(Fmt(b, L"%d %s in the archive damaged and left out. The rest was copied", d->bad, d->bad == 1 ? L"file is" : L"files are"), icon::Info);
+        else if (d->odd) ui.Toast(Fmt(b, L"%d %s packed in a way that can't be read here. The rest was copied", d->odd, d->odd == 1 ? L"file is" : L"files are"), icon::Info);
         else if (d->lost) ui.Toast(Fmt(b, L"%s %d %s, but %d %s inside could not be kept", d->turn == Turn::First ? done[(int)d->op] : L"Finished", d->count, noun, d->lost, d->lost == 1 ? L"link" : L"links"), icon::Info);
         else if (d->kept) ui.Toast(Fmt(b, L"%d %s could not be %s", d->kept, d->kept == 1 ? L"item" : L"items", d->op == Op::Move ? L"moved completely, so the originals are still there" : d->op == Op::Erase ? L"deleted" : d->op == Op::Restore ? L"restored" : d->op == Op::RenameAll ? L"renamed" : L"replaced"), icon::Info);
         else if (d->turn == Turn::First && d->gone) ui.Toast(Fmt(b, L"%d %s no longer there", d->gone, d->gone == 1 ? L"item was" : L"items were"), icon::Info);
@@ -876,6 +970,10 @@ static void OnPost(Ui& ui, void* msg) {
             else if (replaced) ui.Toast(Fmt(b, L"%s %s %d %s. Files that were replaced can't be brought back", verb, doing[(int)d->op], d->count, noun), icon::Undo);
             else ui.Toast(Fmt(b, L"%s %s %d %s", verb, doing[(int)d->op], d->count, noun), icon::Undo);
         } else if (replaced) ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it, except for replaced files" : L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
+        else if (d->unpacked && steps) {
+            const wchar_t* leaf = wcsrchr(made, L'\\');
+            ui.Toast(Fmt(b, L"Unpacked to \u201C%.80s\u201D. Ctrl+Z undoes it", leaf ? leaf + 1 : made), icon::Check);
+        }
         else ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it" : L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files) {
             t->changed_at = ui.time - 1;
@@ -987,14 +1085,16 @@ static void FileIcon(Ui& ui, Rect r, const Listing& l, const Entry& e, int size,
     u64 key;
     wchar_t low[4] = {};
     if (x.size() == 3) for (int i = 0; i < 3; i++) low[i] = FoldCase(x[i]);
-    bool own = e.special || (!e.dir && low[0] && wcsstr(L"exe lnk ico url msi", low));
+    bool own = !l.archive && (e.special || (!e.dir && low[0] && wcsstr(L"exe lnk ico url msi", low)));
     if (own) key = HashName(l.path) * 31 + HashName(l.Name(e)) + e.time;
     else key = e.dir ? 0xD12 : HashName(x) + 0xF11E;
     key = key * 1024 + px;
     Img s = ui.Image(r, key, 0, alpha);
     if (s == Img::Missing) {
         wchar_t p[kMaxPath];
-        RealPath(l, e, p);
+        if (!l.archive) RealPath(l, e, p);
+        else if (e.dir) wcscpy_s(p, L"?");
+        else Fmt(p, x.empty() ? L"?file%.*s" : L"?file.%.*s", (int)x.size(), x.data());
         RequestImage(key, p, px, false);
     }
     if (s != Img::Ready) {
@@ -1005,14 +1105,15 @@ static void FileIcon(Ui& ui, Rect r, const Listing& l, const Entry& e, int size,
     }
 }
 
-static bool HasThumb(const Listing& l, const Entry& e) {
+static bool HasThumb(const Listing& l, const Entry& e, bool only = false) {      // only: the one in the inspector
     if (e.dir || e.cloud) return false;
+    if (l.archive && (e.vague || e.size > 64 << 20 || (!l.direct && !only))) return false;     // it has to be unpacked first
     Look k = LookFor(l, e);
     return k.icon == icon::Photo || k.icon == icon::Video || k.icon == icon::Music || (k.icon == icon::Document && !l.Ext(e).empty());
 }
 static bool Thumb(Ui& ui, Rect r, const Listing& l, const Entry& e, int size, float alpha) {
     int px = Min(512, (int)(size * ui.scale + 0.5f));
-    u64 key = (HashName(l.path) * 31 + HashName(l.Name(e)) + e.time + e.size) * 1024 + px + 1;
+    u64 key = (HashName(l.path) * 31 + HashName(l.Name(e)) + e.time + e.size + (l.archive ? g_unlocked : 0)) * 1024 + px + 1;
     Img s = ui.Image(r, key, 2, alpha);
     if (s == Img::Missing) {
         wchar_t p[kMaxPath];
@@ -1033,13 +1134,16 @@ static bool DrawPathIcon(Ui& ui, Rect r, const wchar_t* path) {
 }
 
 // -------------------------------------------------------------- file actions
-static void Open(Ui& ui, Tab& t, int row) {
+static bool Enterable(const Listing& l, const Entry& e, bool any = false) { return e.dir || (!l.bin && IsArchive(l.Name(e), any)); }     // any: only if asked to
+static void Open(Ui& ui, Tab& t, int row, bool app = false) {     // app: the one for its type, and not here
     Entry* e = At(t, row);
+    if (t.list && !e && ((ArcError)t.list->arc == ArcError::Password || (ArcError)t.list->arc == ArcError::Wrong)) AskWord(ui, t.list->locked.data, false, After::List);
     if (!e) return;
     if (t.list->bin) { Exec(ui, cRestore); return; }
     wchar_t p[kMaxPath];
     JoinPath(t.path, t.list->Name(*e), p);
-    if (e->dir) Navigate(ui, t, p);
+    if (e->dir || (!app && Enterable(*t.list, *e))) Navigate(ui, t, p);
+    else if (t.arc) FetchPacked(p);
     else if ((INT_PTR)ShellExecuteW(ui.hwnd, nullptr, p, nullptr, t.path, SW_SHOWNORMAL) <= 32)
         ui.Toast(L"No app is set up to open this file", icon::Info);
 }
@@ -1105,6 +1209,11 @@ static void Describe(const wchar_t* verb, int n, const wchar_t* paths) {
     else Fmt(g_op_title, L"%s %d items", verb, n);
 }
 
+static bool BesideArchive(const Tab& t, wchar_t (&out)[kMaxPath]) {      // the folder that the archive is in
+    wchar_t a[kMaxPath];
+    wcsncpy_s(a, t.path, t.arc);
+    return ParentOf(a, out);
+}
 static void AskOp(Ui& ui, Tab& t, Op op) {
     g_op_paths.Clear();
     g_op_count = Targets(t, g_op_paths);
@@ -1130,7 +1239,9 @@ static void AskOp(Ui& ui, Tab& t, Op op) {
     Pane* o = Other();
     Describe(op == Op::Copy ? L"Copy" : L"Move", g_op_count, g_op_paths.data);
     wcscpy_s(g_op_detail, L"To this folder:");
-    g_edit.Set(IsFiles(o) ? Cur(o).path : t.path);
+    if (IsFiles(o)) g_edit.Set(Cur(o).path);
+    else if (wchar_t up[kMaxPath]; t.arc && BesideArchive(t, up)) g_edit.Set(up);
+    else g_edit.Set(t.path);
     ui.OpenDialog(kConfirm, &g_edit);
 }
 
@@ -1399,6 +1510,7 @@ static void Exec(Ui& ui, Cmd c) {
         const wchar_t *side = right ? L"right" : L"left", *arrow = right ? L"Left" : L"Right";
         wchar_t b[120];
         if (c != Across(move)) { ui.Toast(Fmt(b, L"These are on the %s already. Use the %s key instead", side, arrow), icon::Info); break; }
+        if (Cur(other).arc) { ui.Toast(Fmt(b, L"The %s pane shows an archive, and those can't be changed", side), icon::Info); break; }
         if (!IsFiles(other)) { ui.Toast(Fmt(b, L"Open a folder on the %s first", side), icon::Info); break; }
         if (!_wcsicmp(t.path, Cur(other).path)) { ui.Toast(L"Both panes show the same folder", icon::Info); break; }
         g_op_paths.Clear();
@@ -1420,7 +1532,7 @@ static void Exec(Ui& ui, Cmd c) {
     case cNewFolder: g_edit.Set(L"New folder"); ui.OpenDialog(kNewFolder, &g_edit); break;
     case cContext: {
         ui.OpenMenu(kContext, CursorPlace(t));
-        if (!bin) WarmShellMenu(t.path, g_skip);
+        if (!bin && !t.arc) WarmShellMenu(t.path, g_skip);
         break;
     }
     case cWinMenu: WindowsMenu(ui, !e, CursorPlace(t)); break;
@@ -1457,15 +1569,15 @@ static void Exec(Ui& ui, Cmd c) {
         }
         break;
     case cMirror: case cOpenOther: {
-        const wchar_t* dir = c == cOpenOther && e && e->dir ? p : t.path;
+        const wchar_t* dir = c == cOpenOther && e && Enterable(*t.list, *e, true) ? p : t.path;
         if (!other) {
             NewTab(ui, NewPane(), Kind::Files, dir);
-        } else if (IsFiles(other)) Navigate(ui, Cur(other), dir);
+        } else if (IsList(other)) Navigate(ui, Cur(other), dir);
         else NewTab(ui, other, Kind::Files, dir);
         break;
     }
     case cCompare: {
-        if (!IsFiles(other) || !t.list || !Cur(other).list) { ui.Toast(L"Open a folder in both panes to compare them", icon::Info); break; }
+        if (!IsList(other) || !t.list || !Cur(other).list) { ui.Toast(L"Open a folder in both panes to compare them", icon::Info); break; }
         Listing& o = *Cur(other).list;
         struct Item { u64 name; const Entry* e; };
         Arr<Item> idx;
@@ -1544,7 +1656,7 @@ static void Exec(Ui& ui, Cmd c) {
         Arr<wchar_t> paths;
         if (int n = Targets(t, paths)) {
             wchar_t b[64];
-            ClipboardPutFiles(ui.hwnd, paths, c == cCut);
+            if (t.arc) ClipboardPutPacked(ui.hwnd, paths); else ClipboardPutFiles(ui.hwnd, paths, c == cCut);
             ui.Toast(Fmt(b, L"%s %d %s, ready to paste", c == cCut ? L"Cut" : L"Copied", n, n == 1 ? L"item" : L"items"), info.icon);
         }
         paths.Free();
@@ -1559,7 +1671,32 @@ static void Exec(Ui& ui, Cmd c) {
     }
     case cCopyPath: ui.SetClipboard(e ? p : t.path); ui.Toast(L"Path copied", icon::Copy); break;
     case cOpen: Open(ui, t, t.cursor); break;
-    case cOpenTab: if (e && e->dir) NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1); break;
+    case cOpenWith: Open(ui, t, t.cursor, true); break;
+    case cUnpack: {
+        // The marked archives, or the one under the cursor, or else the one that this is in.
+        Arr<wchar_t> list;
+        auto add = [&](const wchar_t* a) { int n = (int)wcslen(a) + 1; memcpy(list.Grow(n), a, n * sizeof(wchar_t)); };
+        if (!t.arc) Targets(t, list);
+        else { wcsncpy_s(p, t.path, t.arc); add(p); list.Push(0); }
+        int done = 0;
+        for (const wchar_t* a = list.data; a && *a; a += wcslen(a) + 1) {
+            wchar_t to[kMaxPath];
+            const wchar_t* leaf = wcsrchr(a, L'\\');
+            if (!leaf || !IsArchive(leaf + 1, true) || !ParentOf(a, to)) continue;
+            size_t n = wcslen(a);
+            g_op_paths.Clear();
+            memcpy(g_op_paths.Grow((int)n), a, n * sizeof(wchar_t));
+            memcpy(g_op_paths.Grow(4), L"\\*\0", 4 * sizeof(wchar_t));
+            g_op_count = 1;
+            GiveOp(ui, Op::Copy, to);
+            done++;
+        }
+        list.Free();
+        if (!done) ui.Toast(L"Move the cursor to an archive first, such as a zip file", icon::Info);
+        else ClearMarks(t);
+        break;
+    }
+    case cOpenTab: if (e && Enterable(*t.list, *e, true)) NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1); break;
     case cExplorer: {
         wchar_t arg[kMaxPath + 16];
         Fmt(arg, e ? L"/select,\"%s\"" : L"\"%s\"", e ? p : t.path);
@@ -1641,7 +1778,7 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     r.CutRight(4);
 
     // The branch, how far it is from the one it follows, and how much has changed.
-    const GitMsg* git = InBinTab(t) || t.editing_path ? nullptr : GitOf(t.path);
+    const GitMsg* git = InBinTab(t) || t.arc || t.editing_path ? nullptr : GitOf(t.path);
     if (git && git->branch[0] && r.W() > 220) {
         wchar_t b[160], ahead[24] = {}, behind[24] = {}, tip[200];
         if (git->ahead) Fmt(ahead, L" \u2191%d", git->ahead);
@@ -1870,24 +2007,24 @@ static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
     }
     if (s.held && !t.list->bin && !g_drag.from && !mods && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
         Arr<wchar_t> paths;
-        if (Targets(t, paths)) { g_drag.from = &t; ui.DragFiles(paths); }
+        if (Targets(t, paths)) { g_drag.from = &t; if (t.arc) ui.DragFiles(paths, Fetch); else ui.DragFiles(paths); }
         else paths.Free();
     }
     if (s.clicked && !mods && t.marked) ClearMarks(t);
     if (s.right_clicked) {
         if (!e.marked) ClearMarks(t);
         t.cursor = t.anchor = i;
-        if (mods & ModShift) WindowsMenu(ui, false, ui.mouse);
-        else { ui.OpenMenu(kContext, ui.mouse); if (!t.list->bin) WarmShellMenu(t.path, g_skip); }
+        if (mods & ModShift && !t.arc) WindowsMenu(ui, false, ui.mouse);
+        else { ui.OpenMenu(kContext, ui.mouse); if (!t.list->bin && !t.arc) WarmShellMenu(t.path, g_skip); }
     }
     if (t.list->bin) return false;
-    if (s.middle_clicked && e.dir) {
+    if (s.middle_clicked && Enterable(*t.list, e)) {
         wchar_t p[kMaxPath];
         JoinPath(t.path, t.list->Name(e), p);
         NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1);
         return true;
     }
-    if (g_dropping && e.dir && !(g_drag.from == &t && (e.marked || t.cursor == i)) && r.Contains(ui.mouse)) {
+    if (g_dropping && e.dir && !t.arc && !(g_drag.from == &t && (e.marked || t.cursor == i)) && r.Contains(ui.mouse)) {
         JoinPath(t.path, t.list->Name(e), g_drag.target);
         g_drag.hl = r;
     }
@@ -1895,6 +2032,7 @@ static bool ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
 }
 
 static Str SizeText(const Entry& e, wchar_t (&buf)[32]) {
+    if (e.vague) return {};
     if (!e.dir || e.sized == Entry::Sized) return FormatSize(e.size, buf);
     if (e.sized == Entry::NoSize) return {};
     if (e.sized == Entry::Sizing && !e.size) return L"\u2026";
@@ -2098,6 +2236,10 @@ message:
     if (!t.list) {
         if (ui.time - t.load_started > 0.15) EmptyState(ui, r, icon::Folder, L"Loading\u2026", t.path);
         else ui.WakeIn(0.16);
+    } else if (ArcError arc = (ArcError)t.list->arc; arc != ArcError::None) {
+        bool word = arc == ArcError::Password || arc == ArcError::Wrong;
+        EmptyState(ui, r, word || arc == ArcError::NoCrypt ? icon::Lock : icon::Zip, word ? L"This archive has a password" : ArcText(arc),
+                   word ? L"Press Enter to type it." : arc == ArcError::NotOne || arc == ArcError::Odd || arc == ArcError::NoCrypt ? L"Go up, and Shift+Enter opens it with its own app." : L"What is in it can't be listed.");
     } else if (t.list->error) {
         if (t.path[1] == ':' && !(DriveMask() >> ((FoldCase(t.path[0]) - 'a') & 31) & 1)) {
             wchar_t b[64];
@@ -2112,6 +2254,8 @@ message:
     else if (t.dupes && (t.job || t.unsorted)) EmptyState(ui, r, icon::Copy, L"Looking for duplicates\u2026", t.path);
     else if (t.dupes && !t.filter.len) EmptyState(ui, r, icon::Check, L"No duplicates", t.list->skipped ? L"Files ignored by git were left out. Ctrl+I includes them." : L"No two files here or below have the same content.");
     else if (t.job || t.unsorted) EmptyState(ui, r, icon::Search, L"Searching\u2026", t.path);
+    else if (t.arc && t.filter.len && t.search) EmptyState(ui, r, icon::Search, L"No matches in this archive", L"Press Esc to leave the search.");
+    else if (t.arc && !t.filter.len) EmptyState(ui, r, icon::Zip, L"There is nothing in here", {});
     else if (t.filter.len && t.search) EmptyState(ui, r, icon::Search, L"No matches",
         t.list->skipped ? g_hidden ? L"Files ignored by git were skipped. Ctrl+I includes them." : L"Hidden and git-ignored files were skipped. Ctrl+H and Ctrl+I include them." :
         g_hidden ? L"Press Esc to leave the search." : L"Hidden folders were skipped. Ctrl+H includes them.");
@@ -2288,7 +2432,7 @@ static void ListKeys(Ui& ui, Tab& t) {
     if (!grid) {
         Entry* e = At(t, t.cursor);
         if (ui.Key(VK_LEFT)) { Exec(ui, cUp); return; }
-        if (ui.Key(VK_RIGHT) && e && e->dir && !t.list->bin) { Open(ui, t, t.cursor); return; }
+        if (ui.Key(VK_RIGHT) && e && Enterable(*t.list, *e) && !t.list->bin) { Open(ui, t, t.cursor); return; }
     }
     if (ui.Key(VK_SPACE)) { Exec(ui, cMark); return; }
     // Typing anywhere starts filtering; the field picks the characters up when it is drawn this frame.
@@ -2311,6 +2455,7 @@ static void Shortcuts(Ui& ui) {
     bool numpad = false;
     for (const CmdInfo& c : kCmds) {
         if (!c.vk || (typing && c.when & NotTyping)) continue;
+        if (NotInArc(c, Cur()) && !side && (ui.Key(c.vk, c.mods) || (c.vk2 && ui.Key(c.vk2, c.mods)))) { ui.Toast(L"That doesn't work inside an archive. Copy the files out first", icon::Info); continue; }
         if (!Allowed(c, Cur()) || (side && !FromSidebar(c))) continue;
         if (!ui.Key(c.vk, c.mods) && !(c.vk2 && ui.Key(c.vk2, c.mods))) continue;
         numpad |= c.vk == VK_ADD;
@@ -2346,17 +2491,33 @@ static void Popups(Ui& ui) {
         static const Cmd cmds[] = {cRestore, cDelete, cCopyPath, cNone, cEmptyBin};
         int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
         if (pick >= 0) { Exec(ui, cmds[pick]); return; }
+    } else if (ui.IsOpen(kContext) && t.arc) {
+        Entry* e = At(t, t.cursor);
+        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cNone, Across(false), Other() ? cCopyTo : cNone, cCopy, cUnpack, cNone, cCopyPath};
+        MenuItem items[ARRAYSIZE(cmds)];
+        Cmd used[ARRAYSIZE(cmds)];
+        int n = 0;
+        for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
+            const CmdInfo& c = *FindCmd(cmds[i]);
+            if (!cmds[i] && i == 5) continue;
+            used[n] = cmds[i];
+            if (!cmds[i]) { items[n++] = {0, {}, {}, true}; continue; }
+            bool off = (!e && cmds[i] != cUnpack && cmds[i] != cCopyPath) || ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !(e && Enterable(*t.list, *e, true)));
+            items[n++] = {c.icon, cmds[i] == cUnpack ? L"Unpack the whole archive next to it" : c.name, c.keys ? Str{c.keys} : Str{}, false, off};
+        }
+        int pick = ui.Menu(kContext, items, n);
+        if (pick >= 0) { Exec(ui, used[pick]); return; }
     } else if (ui.IsOpen(kContext)) {
         Entry* e = At(t, t.cursor);
-        bool dir = e && e->dir;
-        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cEdit, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
+        bool dir = e && e->dir, arc = e && !dir && IsArchive(t.list->Name(*e), true);
+        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, arc ? cUnpack : cEdit, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
                                    cNewFolder, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone, cWinMenu};
         MenuItem items[ARRAYSIZE(cmds)];
         for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
             const CmdInfo& c = *FindCmd(cmds[i]);
             if (!cmds[i]) { items[i] = {0, {}, {}, true}; continue; }
             bool off = (!e && cmds[i] != cPaste && cmds[i] != cNewFolder && cmds[i] != cTerminal && cmds[i] != cExplorer && cmds[i] != cProperties && cmds[i] != cCopyPath) ||
-                       ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !dir) || (cmds[i] == cEdit && dir);
+                       ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !dir && !arc) || (cmds[i] == cEdit && dir);
             items[i] = {c.icon, c.name, c.keys ? Str{c.keys} : Str{}, false, off};
         }
         int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
@@ -2491,6 +2652,32 @@ static void Popups(Ui& ui) {
         }
     }
 
+    if (g_word.wanted && !g_word.open && !ui.AnyOpen() && !ui.Typing()) {
+        g_word_buf.secret = true;
+        g_word_buf.Set({});
+        ui.OpenDialog(kPassword, &g_word_buf);
+        g_word.open = true;
+    }
+    if (g_word.wanted && g_word.open) {
+        wchar_t title[200];
+        const wchar_t* leaf = wcsrchr(g_word.archive, L'\\');
+        Fmt(title, L"Password for \u201C%.90s\u201D", leaf ? leaf + 1 : g_word.archive);
+        int a = ui.IsOpen(kPassword) ? ui.Dialog(kPassword, title, g_word.wrong ? L"That one doesn't fit, or the file is damaged. Try again:" : L"It is remembered until Dirk is closed.", L"OK", &g_word_buf) : 0;
+        if (a >= 0) {
+            auto w = g_word;
+            g_word = {};
+            bool typed = a == 1 && g_word_buf.len;
+            if (typed) { SetPassword(w.archive, g_word_buf.data); g_unlocked++; }
+            SecureZeroMemory(g_word_text, sizeof g_word_text);
+            g_word_buf.Set({});
+            if (w.job && !typed) DropJob(w.job);
+            else if (w.job) RetryOp(w.job);
+            if (typed && w.then == After::Open) FetchPacked(w.path);
+            if (typed) for (Pane* p : g_panes) for (Tab* x : p->tabs) if (x->list && x->list->arc && x->arc && Inside(w.archive, x->path)) Load(ui, *x);
+            if (typed && w.then == After::Nothing) ui.Toast(L"Now it can be dragged or pasted", icon::Check);
+        }
+    }
+
     if (ui.Dialog(kNewFolder, L"New folder", t.path, L"Create", &g_edit) == 1) {
         wchar_t p[kMaxPath];
         JoinPath(t.path, g_edit.View(), p);
@@ -2602,7 +2789,7 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     p->rect = r;
     if (!p->tabs.n) return;
     if (ui.Pressed(r)) SetFocus(ui, p);
-    if (g_dropping && r.Contains(ui.mouse) && (IsFiles(p) || InBinTab(Cur(p))) && !(g_drag.from == &Cur(p))) {
+    if (g_dropping && r.Contains(ui.mouse) && (IsFiles(p) || (p->tabs.n && InBinTab(Cur(p)))) && !(g_drag.from == &Cur(p))) {
         wcscpy_s(g_drag.target, Cur(p).path);       // rows drawn below may narrow this to a folder
         g_drag.hl = r;
     }
@@ -2734,7 +2921,7 @@ static bool CanDrop(const wchar_t* paths, const wchar_t* to, bool move) {
 
 static void DropFiles(Ui& ui) {
     FileDrop& d = ui.Drop();
-    if (!d.over || !g_drag.target[0]) return;
+    if (!d.over || !g_drag.target[0] || ArchiveAt(g_drag.target)) return;
     if (IsBin(g_drag.target)) {     // only from here: other programs would not expect their files to go there
         if (!d.own || !d.count || !d.move_ok) return;
         d.effect = Effect::Move;
@@ -2764,7 +2951,7 @@ static void DropFiles(Ui& ui) {
     g_op_count = d.count;
     if (IsBin(g_drag.target)) { GiveOp(ui, Op::Delete, nullptr); return; }
     // Within the app a plain drop asks, as does the right button. The target stays valid for the menu.
-    if (d.right || (d.own && !(d.mods & (ModCtrl | ModShift)))) ui.OpenMenu(kDropMenu, ui.mouse);
+    if (d.move_ok && (d.right || (d.own && !(d.mods & (ModCtrl | ModShift))))) ui.OpenMenu(kDropMenu, ui.mouse);
     else GiveOp(ui, move ? Op::Move : Op::Copy, g_drag.target, d.own ? nullptr : ui.TakeDrop());
 }
 
@@ -2783,8 +2970,13 @@ static void Inspector(Ui& ui, Rect r) {
     if (!e) { EmptyState(ui, r, icon::Eye, L"Nothing to show", L"Move the cursor to an item."); ui.PopId(); return; }
 
     Str name = t.list->Name(*e);
-    bool pic = HasThumb(*t.list, *e) && LookFor(*t.list, *e).icon != icon::Document;
-    u64 key = (HashName(t.path) * 31 + HashItem(*t.list, *e) + e->time) | 1;
+    bool pic = HasThumb(*t.list, *e, true) && LookFor(*t.list, *e).icon != icon::Document;
+    // An archive shows what is in it, unless finding that out takes reading through a lot.
+    Look look = LookFor(*t.list, *e);
+    Str ext = t.list->Ext(*e);
+    bool quick = ext.size() < 5 && ext.size() > 1 && (FoldCase(ext[0]) == '7' || FoldCase(ext[0]) == 'i' || FoldCase(ext[0]) == 'r' || (FoldCase(ext[0]) == 'z' && FoldCase(ext[1]) == 'i'));      // zip, 7z, rar, iso
+    bool arc = !e->dir && !t.arc && !t.list->bin && !e->cloud && IsArchive(name) && look.icon == icon::Zip && (quick || e->size < 32 << 20);
+    u64 key = (HashName(t.path) * 31 + HashItem(*t.list, *e) + e->time + (t.arc || arc ? g_unlocked : 0)) | 1;
     if (key != g_preview_key) {
         g_preview_key = key;
         g_preview_gen = (g_preview_gen + 1) & 0x7FFFFFFF;
@@ -2793,7 +2985,7 @@ static void Inspector(Ui& ui, Rect r) {
         FreeMsg(g_peek); g_peek = nullptr;
         wchar_t p[kMaxPath];
         RealPath(*t.list, *e, p);
-        if (e->dir) LoadListing(0, g_preview_gen | 0x80000000, p);
+        if (e->dir || arc) LoadListing(0, g_preview_gen | 0x80000000, p);
         else if (!pic && !e->cloud) LoadPreview(g_preview_gen, p);
     }
     Rect info = r.CutBottom(82).Inset(12, 8);
@@ -2801,12 +2993,16 @@ static void Inspector(Ui& ui, Rect r) {
     wchar_t a[32], b[96];
     Str sz = FormatSize(e->size, a);
     ui.Text(info.CutTop(20), name, {Font::Semibold, 12.5f}, th.text);
-    ui.Text(info.CutTop(18), e->dir ? (g_peek ? Fmt(b, L"Folder, %d %s", g_peek_view.n, g_peek_view.n == 1 ? L"item" : L"items") : Str{L"Folder"})
+    if (arc && g_peek && !g_peek->arc) ui.Text(info.CutTop(18), Fmt(b, L"%.*s, %d %s", (int)sz.size(), sz.data(), g_peek_view.n, g_peek_view.n == 1 ? L"item" : L"items"), {Font::Text, 12}, th.muted);
+    else ui.Text(info.CutTop(18), e->dir ? (g_peek ? Fmt(b, L"Folder, %d %s", g_peek_view.n, g_peek_view.n == 1 ? L"item" : L"items") : Str{L"Folder"})
                                     : Fmt(b, L"%.*s", (int)sz.size(), sz.data()), {Font::Text, 12}, th.muted);
     ui.Text(info.CutTop(18), FormatTime(e->time, a), {Font::Text, 12}, th.muted);
 
     Id sid = ui.MakeId(7);
-    if (e->dir) {
+    if (arc && g_peek && g_peek->arc) {
+        ArcError why = (ArcError)g_peek->arc;
+        EmptyState(ui, r, why == ArcError::Password ? icon::Lock : icon::Zip, why == ArcError::Password ? L"This archive has a password" : ArcText(why), {});
+    } else if (e->dir || arc) {
         if (g_peek) {
             double content = g_peek_view.n * 22.0 + 8;
             ui.BeginScroll(r, sid, content, g_preview_scroll);
@@ -3145,6 +3341,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app.width = 1240;
     app.on_post = OnPost;
     app.on_drives = [](Ui&) { ReadDrives(true); };
+    app.on_render = [](Ui&, u32 format) { ClipboardRender(format, [](Arr<wchar_t>& paths) { return Fetch(*g_ui, paths); }); };
     app.on_activate = [](Ui& ui) {
         ReadDrives(false);
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && IsLoose(t->path)) t->changed_at = ui.time - 1;     // these are not watched
@@ -3154,7 +3351,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         static bool init;
         if (!init) {
             init = true;
+            g_ui = &ui;
             ReadDrives(true);
+            TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void*) { CleanTemp(false); }, nullptr, nullptr);
             ui.SetTheme((ThemeMode)g_theme);
             ui.SetZoom(g_scale / 100.0f);
             g_focus = NewPane();
@@ -3184,5 +3383,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!g_keep_session && g_focus && g_focus->tabs.n) { g_session.Clear(); PutPanes(g_session); g_session.Push(0); }
     if (!plain) SaveSettings();
     FinishOps();
+    CleanTemp(true);
     return code;
 }

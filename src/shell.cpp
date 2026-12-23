@@ -1,11 +1,13 @@
 // Shell integration: icons and thumbnails, previews, file operations, file clipboard.
 #include "copy.h"
+#include "archive.h"
 #include <windows.h>
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl_core.h>
 #include <sherrors.h>
 #include <stdio.h>
+#include <new>
 
 using namespace haft;
 
@@ -16,10 +18,51 @@ static SRWLOCK s_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE s_more = CONDITION_VARIABLE_INIT;
 static int s_threads, s_idle;
 
+// Tells the shell about a file, so that it does not look for it.
+struct FakeFile final : IFileSystemBindData {
+    LONG refs = 1;
+    WIN32_FIND_DATAW data{};
+    STDMETHODIMP QueryInterface(REFIID r, void** p) override {
+        if (r == IID_IUnknown || r == IID_IFileSystemBindData) { *p = this; AddRef(); return S_OK; }
+        *p = nullptr;
+        return E_NOINTERFACE;
+    }
+    STDMETHODIMP_(ULONG) AddRef() override { return InterlockedIncrement(&refs); }
+    STDMETHODIMP_(ULONG) Release() override { LONG n = InterlockedDecrement(&refs); if (!n) free(this); return n; }
+    STDMETHODIMP SetFindData(const WIN32_FIND_DATAW* d) override { data = *d; return S_OK; }
+    STDMETHODIMP GetFindData(WIN32_FIND_DATAW* d) override { *d = data; return S_OK; }
+};
+static HRESULT TypeItem(const wchar_t* name, bool dir, IShellItemImageFactory** f) {
+    wchar_t p[MAX_PATH];
+    if (_snwprintf_s(p, _TRUNCATE, L"C:\\%s", name) < 0) return E_FAIL;
+    IBindCtx* b = nullptr;
+    HRESULT hr = CreateBindCtx(0, &b);
+    if (FAILED(hr)) return hr;
+    void* m = malloc(sizeof(FakeFile));
+    if (!m) abort();
+    FakeFile* fake = ::new (m) FakeFile;
+    fake->data.dwFileAttributes = dir ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
+    hr = b->RegisterObjectParam((LPOLESTR)STR_FILE_SYS_BIND_DATA, fake);
+    fake->Release();
+    if (SUCCEEDED(hr)) hr = SHCreateItemFromParsingName(p, b, IID_PPV_ARGS(f));
+    b->Release();
+    return hr;
+}
+
 static void Extract(const Job& j, ImageMsg* m) {
     IShellItemImageFactory* f = nullptr;
     HBITMAP bmp = nullptr;
-    if (FAILED(SHCreateItemFromParsingName(IsBin(j.path) ? L"shell:RecycleBinFolder" : j.path, nullptr, IID_PPV_ARGS(&f)))) return;
+    wchar_t file[kMaxPath], locked[kMaxPath];
+    const wchar_t* path = IsBin(j.path) ? L"shell:RecycleBinFolder" : j.path;
+    HRESULT hr;
+    if (path[0] == '?') hr = TypeItem(path[1] ? path + 1 : L"folder", !path[1], &f);
+    else if (InArchive(path)) {
+        const wchar_t* leaf = wcsrchr(path, L'\\') + 1;
+        if (!j.thumb) hr = TypeItem(leaf, !IsArchive(leaf), &f);        // where a tab is
+        else if (UnpackTemp(path, file, locked) != ArcError::None) return;
+        else hr = SHCreateItemFromParsingName(file, nullptr, IID_PPV_ARGS(&f));
+    } else hr = SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&f));
+    if (FAILED(hr)) return;
     // The shell answers E_PENDING while it is still working an icon out.
     for (int tries = 0; tries < 60 && f->GetImage({j.px, j.px}, j.thumb ? SIIGBF_RESIZETOFIT : SIIGBF_ICONONLY, &bmp) == E_PENDING; tries++) Sleep(20);
     f->Release();
@@ -99,7 +142,15 @@ static void CALLBACK PreviewWork(PTP_CALLBACK_INSTANCE, void* ctx) {
     constexpr DWORD kMax = 128 * 1024;
     u8* buf = (u8*)malloc(kMax);
     DWORD n = 0;
-    HANDLE f = CreateFileW(j->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    bool packed = InArchive(j->path);
+    if (packed && buf) {
+        u32 got = 0;
+        u64 size = 0;
+        ReadPacked(j->path, buf, kMax, got, size);
+        n = got;
+        m->cut = size > n;
+    }
+    HANDLE f = packed ? INVALID_HANDLE_VALUE : CreateFileW(j->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
     if (f != INVALID_HANDLE_VALUE) {
         if (buf) ReadFile(f, buf, kMax, &n, nullptr);
         LARGE_INTEGER size;
@@ -168,7 +219,13 @@ struct OpJob {
     bool asked; Clash how;
     volatile bool own;
     ULONGLONG since, spent;
+    // For copies out of an archive: they are unpacked to a hidden folder next to where they go, and then moved.
+    wchar_t* temp;
+    ArcError arc;
+    int bad, odd;
+    wchar_t* locked;
 };
+static Arr<wchar_t*> s_temps;       // the same folders, for FinishOps
 static volatile LONG s_busy;        // operations that are not waiting for Windows
 static volatile bool s_closing;
 
@@ -294,16 +351,85 @@ static void RunOwn(OpJob* j) {
     j->own = false;
 }
 
+static void DropTemp(OpJob* j) {
+    if (!j->temp) return;
+    EraseTree(j->temp);
+    AcquireSRWLockExclusive(&s_lock);
+    for (int i = 0; i < s_temps.n; i++) if (s_temps[i] == j->temp) { s_temps.Remove(i); break; }
+    ReleaseSRWLockExclusive(&s_lock);
+    free(j->temp);
+    j->temp = nullptr;
+}
+static HRESULT FromArchive(OpJob* j) {
+    Copier& c = j->copy;
+    wchar_t dir[kMaxPath], deep[kMaxPath + 8];
+    static volatile long runs;
+    u32 id = GetCurrentProcessId() * 1000 + InterlockedIncrement(&runs);
+    size_t n = wcslen(j->arg);
+    while (n && j->arg[n - 1] == '\\') n--;
+    auto make = [&] {
+        swprintf_s(deep, dir[0] == '\\' ? L"\\\\?\\UNC%s" : L"\\\\?\\%s", dir[0] == '\\' ? dir + 1 : dir);
+        if (!CreateDirectoryW(deep, nullptr)) return false;
+        SetFileAttributesW(deep, FILE_ATTRIBUTE_HIDDEN);
+        return true;
+    };
+    if (_snwprintf_s(dir, _TRUNCATE, L"%.*s\\~dirk-%x", (int)n, j->arg, id) < 0) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    if (!make()) {      // what may not be written to at all, such as Program Files, is left to Windows, which can ask
+        DWORD err = GetLastError();
+        wchar_t t[MAX_PATH];
+        DWORD k = err == ERROR_ACCESS_DENIED ? GetTempPathW(MAX_PATH, t) : 0;
+        if (!k || k >= MAX_PATH) return HRESULT_FROM_WIN32(err);
+        swprintf_s(dir, L"%s~dirk-%x", t, id);
+        if (!make()) return HRESULT_FROM_WIN32(GetLastError());
+    }
+    j->temp = _wcsdup(deep);
+    AcquireSRWLockExclusive(&s_lock);
+    s_temps.Push(j->temp);
+    ReleaseSRWLockExclusive(&s_lock);
+
+    Unpacking* u = (Unpacking*)calloc(1, sizeof(Unpacking));
+    if (!u) abort();
+    u->stop = &c.stop; u->bytes = &c.bytes; u->total = &c.total; u->files = &c.files; u->of = &c.of;
+    Arr<wchar_t> outs;
+    j->since = GetTickCount64();
+    j->own = true;
+    j->arc = Unpack(j->paths.data, dir, *u, outs);
+    j->spent += GetTickCount64() - j->since;
+    j->own = false;
+    j->bad = u->bad;
+    j->odd = u->odd;
+    c.lost += u->links;
+    c.gone += u->gone;
+    free(j->locked);
+    j->locked = _wcsdup(u->locked);
+    free(u);
+    size_t len = wcslen(j->paths.data);
+    bool all = len > 2 && !wcscmp(j->paths.data + len - 2, L"\\*");
+    if (j->arc == ArcError::None && !c.stop) for (const wchar_t* p = outs.data; *p; p += wcslen(p) + 1) {
+        const wchar_t* leaf = wcsrchr(p, L'\\');
+        wchar_t to[kMaxPath], own[kMaxPath];
+        if (_snwprintf_s(to, _TRUNCATE, L"%.*s%s", (int)n, j->arg, leaf) < 0) { c.gone++; continue; }
+        if (all && Exists(to) && UniqueName(to, false, own)) wcscpy_s(to, own);
+        if (Exists(p)) AddCopy(c, p, to);       // or it was damaged
+    }
+    outs.Free();
+    if (c.stop || j->arc == ArcError::Stopped) { c.stop = 1; j->arc = ArcError::None; return S_OK; }
+    return j->arc == ArcError::None ? S_OK : j->arc == ArcError::Full ? HRESULT_FROM_WIN32(ERROR_DISK_FULL) : j->arc == ArcError::Write ? HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) : E_FAIL;
+}
+
 // Copies and moves, except for what only Windows can do.
 static HRESULT Transfer(OpJob* j) {
     Copier& c = j->copy;
-    c.move = j->op == Op::Move;
+    bool packed = j->temp || (!j->asked && (InArchive(j->paths.data)));
+    if (packed && j->op == Op::Move) return HRESULT_FROM_WIN32(ERROR_WRITE_PROTECT);
+    c.move = j->op == Op::Move || packed;
     if (!j->asked) {
         DWORD a = GetFileAttributesW(j->arg);
         if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
+        if (packed) if (HRESULT hr = FromArchive(j); FAILED(hr) || c.stop) return hr;
         size_t n = wcslen(j->arg);
         while (n && j->arg[n - 1] == '\\') n--;
-        for (const wchar_t* p = j->paths.data; *p && !c.stop; p += wcslen(p) + 1) {
+        if (!packed) for (const wchar_t* p = j->paths.data; *p && !c.stop; p += wcslen(p) + 1) {
             const wchar_t* leaf = wcsrchr(p, L'\\');
             wchar_t to[kMaxPath];
             if (!leaf || !leaf[1] || _snwprintf_s(to, _TRUNCATE, L"%.*s%s", (int)n, j->arg, leaf) < 0) { c.gone++; continue; }
@@ -372,6 +498,15 @@ static HRESULT FromBin(OpJob* j) {
     else RunOwn(j);
     return c.hr;
 }
+// What came out of somewhere it can't go back to: undoing that puts it into the Recycle Bin.
+static void Recycled(UndoSet& set) {
+    int keep = 0;
+    for (UndoStep& s : set.steps) {
+        if (s.kind == UndoStep::Move) { s.kind = UndoStep::Recycle; free(s.to); s.to = nullptr; }
+        if (s.kind == UndoStep::MakeFolder) FreeStep(s); else set.steps[keep++] = s;
+    }
+    set.steps.n = keep;
+}
 // A record goes once what it describes has gone.
 static void TidyBin(OpJob* j) {
     wchar_t record[kMaxPath];
@@ -380,14 +515,7 @@ static void TidyBin(OpJob* j) {
         p += wcslen(p) + 1;
         p += wcslen(p) + 1;
     }
-    // Undoing a restore puts things into the bin again, instead of back under their old names there.
-    Arr<UndoStep>& steps = j->set->steps;
-    int keep = 0;
-    for (UndoStep& s : steps) {
-        if (s.kind == UndoStep::Move) { s.kind = UndoStep::Recycle; free(s.to); s.to = nullptr; }
-        if (s.kind == UndoStep::MakeFolder) FreeStep(s); else steps[keep++] = s;
-    }
-    steps.n = keep;
+    Recycled(*j->set);      // not back under their old names there
 }
 
 // Makes two folders alike. What gets replaced was agreed to beforehand; a name that has turned up since is asked about.
@@ -573,6 +701,7 @@ static DWORD WINAPI OpThread(void* ctx) {
     if (!j->undo && SUCCEEDED(m->hr) && !m->aborted) m->clashes = c.clash.n;
     if (!m->clashes) {
         if (!j->undo && (j->op == Op::Restore || j->op == Op::Erase)) TidyBin(j);
+        if (j->temp) { Recycled(*j->set); DropTemp(j); }
         // Links into a folder that was moved or renamed would lead nowhere now.
         if (j->op == Op::RenameAll) RelinkRenamed(c, *j->set);
         else if (!c.crossed) for (UndoStep& s : j->set->steps) if (s.kind == UndoStep::Move) AddRelink(c, s.to, s.from);
@@ -589,6 +718,12 @@ static DWORD WINAPI OpThread(void* ctx) {
         m->lost = c.lost;
         m->inside = c.inside;
         m->here = c.here;
+        m->arc = (u8)j->arc;
+        m->bad = j->bad;
+        m->odd = j->odd;
+        m->locked = j->locked;
+        size_t len = j->paths.data ? wcslen(j->paths.data) : 0;
+        m->unpacked = j->op == Op::Copy && len > 2 && !wcscmp(j->paths.data + len - 2, L"\\*");
     }
     PostMsg(m);
     InterlockedDecrement(&s_busy);
@@ -635,30 +770,42 @@ OpState GetOp(OpJob* j) {
     return {own, c.scanning > 0, !j->undo, c.stop != 0, j->op, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
 }
 void StopOp(OpJob* j) { j->copy.stop = 1; WakeAllConditionVariable((CONDITION_VARIABLE*)&j->copy.more); }
+void RetryOp(OpJob* j) {
+    FreeCopy(j->copy);
+    j->copy = {};
+    j->arc = ArcError::None;
+    j->spent = 0;
+    StartJob(j);
+}
 void EndOp(OpJob* j) {
     FreeCopy(j->copy);
     j->paths.Free();
+    free(j->locked);
     free(j);
 }
 void FinishOps() {
     s_closing = true;
     while (s_busy > 0) Sleep(10);
+    for (wchar_t* t : s_temps) EraseTree(t);        // of those that were waiting for an answer
 }
 
 // ----------------------------------------------------------------- clipboard
+static HGLOBAL DropList(const Arr<wchar_t>& paths) {
+    HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + paths.n * sizeof(wchar_t));
+    if (!h) return nullptr;
+    DROPFILES* d = (DROPFILES*)GlobalLock(h);
+    d->pFiles = sizeof(DROPFILES);
+    d->fWide = TRUE;
+    memcpy(d + 1, paths.data, paths.n * sizeof(wchar_t));
+    GlobalUnlock(h);
+    return h;
+}
 static UINT EffectFormat() { return RegisterClipboardFormatW(L"Preferred DropEffect"); }
 
 void ClipboardPutFiles(HWND__* owner, const Arr<wchar_t>& paths, bool cut) {
     if (!OpenClipboard(owner)) return;
     EmptyClipboard();
-    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, sizeof(DROPFILES) + paths.n * sizeof(wchar_t))) {
-        DROPFILES* d = (DROPFILES*)GlobalLock(h);
-        d->pFiles = sizeof(DROPFILES);
-        d->fWide = TRUE;
-        memcpy(d + 1, paths.data, paths.n * sizeof(wchar_t));
-        GlobalUnlock(h);
-        if (!SetClipboardData(CF_HDROP, h)) GlobalFree(h);
-    }
+    if (HGLOBAL h = DropList(paths)) if (!SetClipboardData(CF_HDROP, h)) GlobalFree(h);
     if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD))) {
         *(DWORD*)GlobalLock(h) = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
         GlobalUnlock(h);
@@ -667,12 +814,51 @@ void ClipboardPutFiles(HWND__* owner, const Arr<wchar_t>& paths, bool cut) {
     CloseClipboard();
 }
 
+static UINT PackedFormat() { return RegisterClipboardFormatW(L"Dirk Packed Files"); }
+
+void ClipboardPutPacked(HWND__* owner, const Arr<wchar_t>& paths) {
+    if (!OpenClipboard(owner)) return;
+    EmptyClipboard();
+    if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, paths.n * sizeof(wchar_t))) {
+        memcpy(GlobalLock(h), paths.data, paths.n * sizeof(wchar_t));
+        GlobalUnlock(h);
+        if (!SetClipboardData(PackedFormat(), h)) GlobalFree(h);
+        else SetClipboardData(CF_HDROP, nullptr);
+    }
+    CloseClipboard();
+}
+static bool PackedPaths(Arr<wchar_t>& paths, int& count) {     // the clipboard is open
+    HANDLE h = GetClipboardData(PackedFormat());
+    const wchar_t* p = h ? (const wchar_t*)GlobalLock(h) : nullptr;
+    int n = p ? int(GlobalSize(h) / sizeof(wchar_t)) : 0;
+    count = 0;
+    for (int i = 0; i < n && p[i];) {       // whoever put it there: stay within it
+        int b = i;
+        while (i < n && p[i]) i++;
+        if (i == n || i - b >= kMaxPath) break;
+        i++;
+        memcpy(paths.Grow(i - b), p + b, (i - b) * sizeof(wchar_t));
+        count++;
+    }
+    if (count) paths.Push(0);
+    if (p) GlobalUnlock(h);
+    return count > 0;
+}
+void ClipboardRender(u32 format, bool (*fetch)(Arr<wchar_t>& paths)) {
+    Arr<wchar_t> paths;
+    int count;
+    if (format == CF_HDROP && PackedPaths(paths, count) && fetch(paths))
+        if (HGLOBAL h = DropList(paths)) if (!SetClipboardData(CF_HDROP, h)) GlobalFree(h);
+    paths.Free();
+}
+
 void ClipboardClear(HWND__* owner) { if (OpenClipboard(owner)) { EmptyClipboard(); CloseClipboard(); } }
 
 bool ClipboardGetFiles(HWND__* owner, Arr<wchar_t>& paths, int& count, bool& cut) {
     count = 0;
     cut = false;
     if (!OpenClipboard(owner)) return false;
+    if (PackedPaths(paths, count)) { CloseClipboard(); return true; }
     if (HDROP d = (HDROP)GetClipboardData(CF_HDROP)) {
         count = (int)DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
         for (int i = 0; i < count; i++) {
