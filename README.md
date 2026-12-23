@@ -1,8 +1,22 @@
 # Dirk
 
-A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 440 KB that needs nothing installed.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 450 KB that needs nothing installed.
 
 It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
+
+![Two panes, one with a list and one with thumbnails](docs/panes.png)
+
+| Commands, in the light theme | What takes up space |
+|---|---|
+| ![The command list](docs/commands.png) | ![A map of the files in a folder by size](docs/disk-space.png) |
+
+## Download
+
+Get `dirk-x64.exe` from the [latest release](https://github.com/Fubar83/dirk/releases/latest) and run it; there is nothing to install.
+`dirk-x86.exe` is for 32-bit Windows only.
+
+The files are not signed yet, so Windows may warn the first time: choose "More info" and then "Run anyway". To remove Dirk, delete the file
+and the folder `%LOCALAPPDATA%\dirk`, where its settings are.
 
 ## Build
 
