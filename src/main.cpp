@@ -620,6 +620,7 @@ static bool HasHash(const Arr<u64>& sorted, u64 h) {
 static Listing* g_go_list;          // folder being completed in the Go to palette
 static wchar_t g_go_dir[kMaxPath];
 static u32 g_go_gen;
+static double g_go_since;           // when it was asked for
 static PreviewMsg* g_preview;
 static u32 g_preview_gen;
 static u64 g_preview_key;
@@ -2577,6 +2578,12 @@ static void Popups(Ui& ui) {
         struct Hit { int score, order; u64 marks; Str text, path; wchar_t icon; };
         static Arr<Hit> hits;
         static Arr<PaletteItem> items;
+        // What was shown last. It stays until the next folder has been read, or the list would blink empty at every step.
+        static Arr<PaletteItem> held;
+        static Arr<wchar_t> held_text;
+        static Scroll held_scroll;
+        static int held_sel;
+        bool wait = false;
         hits.Clear();
         items.Clear();
         Str q = g_pal.query.View();
@@ -2594,8 +2601,9 @@ static void Popups(Ui& ui) {
             size_t n = Min(slash == 2 ? slash + 1 : slash, (size_t)kMaxPath - 1);
             memcpy(dir, q.data(), n * sizeof(wchar_t));
             dir[n] = 0;
-            if (n && wcscmp(dir, g_go_dir)) { wcscpy_s(g_go_dir, dir); g_go_gen = (g_go_gen + 1) & 0x7FFFFFFF; LoadListing(0, g_go_gen, dir); }
+            if (n && wcscmp(dir, g_go_dir)) { wcscpy_s(g_go_dir, dir); g_go_gen = (g_go_gen + 1) & 0x7FFFFFFF; g_go_since = ui.time; LoadListing(0, g_go_gen, dir); }
             Str rest = q.substr(slash + 1);
+            wait = held.n && !(g_go_list && !wcscmp(g_go_list->path, dir)) && ui.time - g_go_since < 0.3;
             if (g_go_list && !wcscmp(g_go_list->path, dir))
                 for (int i : g_go_view) {
                     Entry& e = g_go_list->items[i];
@@ -2610,13 +2618,40 @@ static void Popups(Ui& ui) {
         Sort(hits.data, hits.n, [](const Hit& a, const Hit& b) { return a.score != b.score ? a.score > b.score : a.order < b.order; });
         for (int i = 0; i < Min(hits.n, 200); i++)
             items.Push({hits[i].icon, 0, hits[i].text, hits[i].path.empty() ? (typed_path ? Str{} : Str{L"in this folder"}) : hits[i].path, {}, hits[i].marks});
-        int pick = ui.Palette(kGoTo, g_pal, L"Go to a folder, or type a path", items.data, items.n);
+        if (wait) {
+            g_pal.sel = held_sel;
+            g_pal.scroll = held_scroll;
+            ui.WakeIn(0.3);
+        } else {        // a copy, since the names belong to listings that may go at any time
+            held.Clear();
+            held_text.Clear();
+            for (PaletteItem& i : items) {
+                held.Push(i);
+                for (Str s : {i.text, i.detail}) if (!s.empty()) memcpy(held_text.Grow((int)s.size()), s.data(), s.size() * sizeof(wchar_t));
+            }
+            const wchar_t* at = held_text.data;
+            for (PaletteItem& i : held) for (Str* s : {&i.text, &i.detail}) { *s = {at, s->size()}; at += s->size(); }
+        }
+        Arr<PaletteItem>& shown = wait ? held : items;
+        int pick = ui.Palette(kGoTo, g_pal, L"Go to a folder, or type a path", shown.data, shown.n);
+        held_sel = g_pal.sel;
+        held_scroll = g_pal.scroll;
         wchar_t p[kMaxPath] = {};
         auto resolve = [&](const Hit& h) {
             if (!h.path.empty()) Fmt(p, L"%.*s", (int)h.path.size(), h.path.data());
             else JoinPath(typed_path ? g_go_dir : t.path, h.text, p);
         };
-        if (g_pal.complete && g_pal.sel < items.n) {
+        if (wait) {     // Enter means what is typed; the rows are those of the folder before
+            g_pal.sel = 0;
+            g_pal.scroll = {};
+            if (pick >= 0) {
+                size_t end = g_pal.query.View().size();
+                if (end > 3 && q[end - 1] == '\\') end--;
+                Fmt(p, L"%.*s", (int)end, q.data());
+                if (t.kind == Kind::Files) Navigate(ui, t, p); else NewTab(ui, g_focus, Kind::Files, p);
+                return;
+            }
+        } else if (g_pal.complete && g_pal.sel < items.n) {
             resolve(hits[g_pal.sel]);
             size_t n = wcslen(p);
             if (n && p[n - 1] != '\\') wcscat_s(p, L"\\");
