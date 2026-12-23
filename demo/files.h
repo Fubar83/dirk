@@ -213,6 +213,7 @@ struct GitMsg : Msg {
     int ahead, behind, changes, deleted;    // deleted: part of the changes, but in no list
     fl::Arr<GitItem> items;             // sorted by key
 };
+bool HasGit();                                  // is it installed? If not, nothing about git is shown and nothing counts as ignored
 fl::u64 GitKey(fl::u64 h, fl::Str path);        // of a path relative to the root; start with 0
 GitState GitLookup(const GitMsg& m, fl::u64 key);
 void GitShow(const wchar_t* const* folders, int n, bool again);      // the folders on screen. again: something may have changed

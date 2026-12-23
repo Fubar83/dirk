@@ -122,7 +122,7 @@ enum Cmd : u8 {
     cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
     cMillion, cGallery, cCount
 };
-enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8 };     // InBin: a FilesOnly command that also works in the Recycle Bin
+enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16 };     // InBin: a FilesOnly command that also works in the Recycle Bin
 struct CmdInfo { Cmd id; wchar_t icon; const wchar_t* name; const wchar_t* keys; int vk; u32 mods; u8 when; int vk2 = 0; };
 static const CmdInfo kCmds[] = {
     {cPalette, icon::Bolt, L"Show all commands", L"F1|Ctrl+Shift+P", VK_F1, 0, Always},
@@ -179,7 +179,7 @@ static const CmdInfo kCmds[] = {
     {cFlat, icon::Layers, L"Flatten subfolders", L"Ctrl+G", 'G', ModCtrl, FilesOnly},
     {cSizes, icon::Speed, L"Calculate folder sizes", L"Ctrl+Shift+S", 'S', ModCtrl | ModShift, FilesOnly},
     {cHidden, icon::Eye, L"Show hidden files", L"Ctrl+H", 'H', ModCtrl, Always},
-    {cIgnored, icon::Eye, L"Show files ignored by git", L"Ctrl+I", 'I', ModCtrl, Always},
+    {cIgnored, icon::Eye, L"Show files ignored by git", L"Ctrl+I", 'I', ModCtrl, NeedsGit},
     {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly | InBin},
     {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly | InBin},
     {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly | InBin},
@@ -201,7 +201,7 @@ static const CmdInfo kCmds[] = {
     {cSync, icon::Refresh, L"Sync the two panes", L"Ctrl+Shift+M", 'M', ModCtrl | ModShift, FilesOnly},
     {cDupes, icon::Copy, L"Find duplicates in this folder and below", L"Ctrl+Shift+D", 'D', ModCtrl | ModShift, FilesOnly},
     {cSpace, icon::Drive, L"Show what takes up space here", L"Ctrl+Shift+U", 'U', ModCtrl | ModShift, FilesOnly},
-    {cChanged, icon::Filter, L"Show only what git sees as changed", nullptr, 0, 0, FilesOnly},
+    {cChanged, icon::Filter, L"Show only what git sees as changed", nullptr, 0, 0, FilesOnly | NeedsGit},
     {cMarkExtras, icon::Check, L"Mark all duplicates but the oldest", nullptr, 0, 0, FilesOnly},
     {cBin, icon::Delete, L"Open the Recycle Bin", nullptr, 0, 0, Always},
     {cRestore, icon::Undo, L"Restore from the Recycle Bin", L"Enter", 0, 0, BinOnly},
@@ -224,6 +224,7 @@ static bool IsFiles(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Fil
 static bool Allowed(const CmdInfo& c, const Tab& t) {
     bool bin = InBinTab(t);
     if (c.when & BinOnly) return bin;
+    if (c.when & NeedsGit && !HasGit()) return false;
     if (c.id == cMarkExtras && !t.dupes) return false;
     if (c.id == cEject && !IsLoose(t.path)) return false;
     return !(c.when & FilesOnly) || (t.kind == Kind::Files && (!bin || c.when & InBin));
@@ -3064,6 +3065,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
                 NewTab(ui, g_focus, Kind::Files, start[0]);
                 NewTab(ui, NewPane(), Kind::Files, start[1]);
             }
+#ifndef _WIN64
+            // Windows shows 32-bit programs other files in System32, and a menu without the 64-bit extensions.
+            SYSTEM_INFO si;
+            GetNativeSystemInfo(&si);
+            if (si.wProcessorArchitecture == PROCESSOR_ARCHITECTURE_AMD64) ui.Toast(L"This is the 32-bit version. The 64-bit one works better on this PC", icon::Info);
+#endif
         }
         Frame(ui);
         if (g_focus && g_focus->tabs.n) WatchSession(ui);

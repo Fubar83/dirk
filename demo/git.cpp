@@ -73,11 +73,19 @@ static bool FindGit(wchar_t (&out)[MAX_PATH]) {
         while (*e && *e != ';') e++;
         int len = int(e - p);
         while (len && p[len - 1] == '\\') len--;
-        if (len > 2 && p[1] == ':' && _snwprintf_s(out, _TRUNCATE, L"%.*s\\git.exe", len, p) > 0 && GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return true;
+        wchar_t drive[] = {*p, ':', '\\', 0};     // a network drive may take seconds to answer
+        if (len > 2 && p[1] == ':' && GetDriveTypeW(drive) != DRIVE_REMOTE && _snwprintf_s(out, _TRUNCATE, L"%.*s\\git.exe", len, p) > 0 && GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return true;
         p = *e ? e + 1 : e;
     }
     n = GetEnvironmentVariableW(L"ProgramFiles", path, MAX_PATH);
     return n && n < MAX_PATH && _snwprintf_s(out, _TRUNCATE, L"%s\\Git\\cmd\\git.exe", path) > 0 && GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
+}
+
+static wchar_t s_exe[MAX_PATH];
+bool HasGit() {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, [](PINIT_ONCE, void*, void**) -> BOOL { if (!FindGit(s_exe)) s_exe[0] = 0; return TRUE; }, nullptr, nullptr);
+    return s_exe[0];
 }
 
 static char* ReadSmall(const wchar_t* path, bool& there) {
@@ -146,6 +154,15 @@ static bool s_again;
 static volatile LONG s_round;
 static HANDLE s_event;
 
+static bool Wanted(const Repo& r) {      // is it still on screen?
+    size_t n = wcslen(r.top);
+    AcquireSRWLockShared(&s_lock);
+    bool in = false;
+    for (auto& s : s_shown) in |= !_wcsnicmp(s, r.top, n) && (!s[n] || s[n] == '\\');
+    ReleaseSRWLockShared(&s_lock);
+    return in;
+}
+
 // Null if git had no answer.
 static char* RunGit(const wchar_t* exe, const Repo& r, int& size) {
     size = 0;
@@ -202,13 +219,9 @@ static char* RunGit(const wchar_t* exe, const Repo& r, int& size) {
             }
             WaitForSingleObject(pi.hProcess, 5);
             if (GetTickCount64() - start > 60000) { ok = false; break; }
-            if (round != s_round) {         // is it still wanted?
+            if (round != s_round) {
                 round = s_round;
-                AcquireSRWLockShared(&s_lock);
-                bool in = false;
-                for (auto& s : s_shown) in |= !_wcsnicmp(s, r.top, n) && (!s[n] || s[n] == '\\');
-                ReleaseSRWLockShared(&s_lock);
-                if (!in) { ok = false; break; }
+                if (!Wanted(r)) { ok = false; break; }
             }
         }
         if (ok) { WaitForSingleObject(pi.hProcess, 5000); GetExitCodeProcess(pi.hProcess, &code); }
@@ -228,12 +241,10 @@ static void Ask(Repo& r) {
     if (!m) return;
     m->kind = MsgKind::Git;
     wcscpy_s(m->root, r.top);
-    static wchar_t exe[MAX_PATH];
-    static bool looked, found;
-    if (!looked) { looked = true; found = FindGit(exe); }
     m->unsafe = !Safe(r.git, r.common);
     int size = 0;
-    char* text = found && !m->unsafe ? RunGit(exe, r, size) : nullptr;
+    char* text = !m->unsafe ? RunGit(s_exe, r, size) : nullptr;
+    if (!text && !m->unsafe && !Wanted(r)) { FreeMsg(m); return; }      // it was stopped; what is known of it stays
     if (text) { ReadStatus(m, text, size); Tidy(m); }
     else {
         m->off = true;
@@ -334,6 +345,7 @@ static DWORD WINAPI GitThread(void*) {
 }
 
 void GitShow(const wchar_t* const* folders, int n, bool again) {
+    if (!HasGit()) return;
     static bool started;
     if (!started) {
         started = true;

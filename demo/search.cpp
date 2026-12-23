@@ -103,7 +103,7 @@ static void AddOperator(Query& q, Str t, bool exclude) {
         for (int i = 0; i < kKindCount; i++) if (IsPrefix(t, kKinds[i].name)) { kind = 1u << i; break; }
         if (!kind && IsPrefix(t, L"folder")) kind = kFolder;
         if (!kind && IsPrefix(t, L"file")) kind = kFile;
-        if (!kind && IsPrefix(t, L"changed")) kind = kChanged;
+        if (!kind && IsPrefix(t, L"changed") && HasGit()) kind = kChanged;
         if (kind) { (exclude ? q.not_kinds : q.kinds) |= kind; return; }
         int days = IsPrefix(t, L"today") ? 0 : IsPrefix(t, L"week") ? 7 : IsPrefix(t, L"month") ? 31 : IsPrefix(t, L"year") ? 365 : -1;
         if (days < 0 || exclude) return;
@@ -649,7 +649,7 @@ static SearchJob* Start(u32 tab, u32 gen, const wchar_t* path, const Query& q, b
     if (!s || !first) abort();
     s->q = q;
     s->hidden = hidden;
-    s->ignores = ignored ? nullptr : NewIgnores();
+    s->ignores = ignored || !HasGit() ? nullptr : NewIgnores();
     s->dupes = dupes;
     s->tab = tab;
     s->gen = gen;

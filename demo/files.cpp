@@ -85,7 +85,7 @@ static bool ListInto(Listing* l, const wchar_t* root, Str prefix, IgnoreSet* set
     } while (FindNextFileW(h, &d));
     FindClose(h);
     size_t dn = wcslen(pattern) - 1;            // without the star
-    rules = EnterFolder(set, rules, {pattern, dn}, git, file);
+    if (set) rules = EnterFolder(set, rules, {pattern, dn}, git, file);
     for (int i = first; i < l->items.n; i++) {
         Entry& e = l->items[i];
         const Rules* r = rules;
@@ -120,12 +120,12 @@ static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
                                                 FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES);
         l->watch = w == INVALID_HANDLE_VALUE ? nullptr : w;
     }
-    IgnoreSet* set = NewIgnores();
+    IgnoreSet* set = HasGit() ? NewIgnores() : nullptr;
     Arr<const Rules*> inside;
     wchar_t top[kMaxPath + 8];
     size_t pn = wcslen(l->path);
     swprintf_s(top, L"%s%s%s", l->path[0] == '\\' && l->path[1] == '\\' ? L"" : L"\\\\?\\", l->path, pn && l->path[pn - 1] == '\\' ? L"" : L"\\");
-    if (!ListInto(l, l->path, {}, set, RulesAbove(set, top), inside)) {
+    if (!ListInto(l, l->path, {}, set, set ? RulesAbove(set, top) : nullptr, inside)) {
         l->error = GetLastError();
         if (l->error == ERROR_FILE_NOT_FOUND) l->error = 0;     // empty drive root
     }

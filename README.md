@@ -12,6 +12,12 @@ cmake --build build --config Release
 .\build\Release\flint_demo.exe
 ```
 
+`build-all.cmd` builds `dist\flint-x64.exe` and `dist\flint-x86.exe`. Each is a single file that needs nothing installed. Use the 64-bit one on
+64-bit Windows: there, Windows shows a 32-bit program other files in `System32` and leaves 64-bit extensions out of its menu. The app says so if
+you start the wrong one.
+
+Runs on Windows 10 version 1703 and later.
+
 Needs Visual Studio 2022 and a Windows 10/11 SDK. Mica needs Windows 11 22H2 or later; elsewhere the window is opaque.
 
 ## A minimal app
@@ -112,7 +118,7 @@ changes inside. The branch is next to the path, with how many commits it is ahea
 files. Deleted files are only counted. It comes from the `git` you have installed, run in the background, and is read again when a listing changes, after
 a commit, and when you come back to the window. An edit deeper down shows then, or with F5. Opening a folder never runs programs that a repository brings along: if its
 own settings define filters (Git LFS set up for one repository does), include other files or point to a server, only the branch is shown.
-Network drives are left out.
+Network drives are left out. Without git installed, nothing about git is shown, and no files are hidden for being ignored. It is looked for once, at the start.
 
 There are one or two panes, side by side. Copying and moving across starts at once, since it can be undone; the only question
 is about names that are already taken. With a single pane it asks for a folder. "Copy to a folder" and "Move to a folder" in the
