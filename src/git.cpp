@@ -8,7 +8,7 @@
 #include <windows.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 // ------------------------------------------------------------------- lookup
 u64 GitKey(u64 h, Str path) {

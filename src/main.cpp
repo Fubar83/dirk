@@ -1,4 +1,4 @@
-// flint demo: a split-pane, keyboard-first file manager. Also hosts a million-row table and a component gallery.
+// Dirk: a split-pane, keyboard-first file manager. Also hosts a million-row table and a component gallery.
 #include "files.h"
 #include <windows.h>
 #include <shellapi.h>
@@ -7,7 +7,7 @@
 #include <math.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 enum class Kind : u8 { Files, Million, Gallery };
 
@@ -96,7 +96,7 @@ static IdList g_skip;               // what to leave out of the Windows menu
 static struct { bool folder; int x, y; } g_menu;       // for the Windows menu about to open
 static Arr<MenuExt> g_exts;
 
-// Benchmark: flint_demo.exe --bench results.txt
+// Benchmark: dirk.exe --bench results.txt
 static wchar_t g_bench[MAX_PATH];
 static Arr<float> g_samples;
 
@@ -2985,9 +2985,9 @@ static bool SettingsPath(wchar_t (&out)[MAX_PATH]) {
     if (g_settings[0]) { wcscpy_s(out, g_settings); return true; }
     DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, MAX_PATH);
     if (!n || n > MAX_PATH - 32) return false;
-    wcscat_s(out, L"\\flint");
+    wcscat_s(out, L"\\dirk");
     CreateDirectoryW(out, nullptr);
-    wcscat_s(out, L"\\demo.txt");
+    wcscat_s(out, L"\\settings.txt");
     return true;
 }
 static int g_theme, g_scale = 100;
@@ -3070,10 +3070,18 @@ static void WatchSession(Ui& ui) {
     first = false;
 }
 
+// Before it was called Dirk, this program kept its settings here.
+static bool OldSettingsPath(wchar_t (&out)[MAX_PATH]) {
+    DWORD n = GetEnvironmentVariableW(L"LOCALAPPDATA", out, MAX_PATH);
+    if (g_settings[0] || !n || n > MAX_PATH - 32) return false;
+    wcscat_s(out, L"\\flint\\demo.txt");
+    return true;
+}
 static void LoadSettings() {
     wchar_t p[MAX_PATH], line[kMaxPath + 8];
     FILE* f = nullptr;
-    if (!SettingsPath(p) || _wfopen_s(&f, p, L"r, ccs=UTF-8") || !f) return;
+    if (!SettingsPath(p)) return;
+    if ((_wfopen_s(&f, p, L"r, ccs=UTF-8") || !f) && (!OldSettingsPath(p) || _wfopen_s(&f, p, L"r, ccs=UTF-8") || !f)) return;
     while (fgetws(line, ARRAYSIZE(line), f)) {
         size_t n = wcslen(line);
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
@@ -3133,7 +3141,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!start[1]) start[1] = paths ? start[0] : g_places[Min(2, g_places.n - 1)].path;
 
     AppDesc app;
-    app.title = L"Flint";
+    app.title = L"Dirk";
     app.width = 1240;
     app.on_post = OnPost;
     app.on_drives = [](Ui&) { ReadDrives(true); };

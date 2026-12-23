@@ -3,7 +3,7 @@
 #include <winioctl.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 // --------------------------------------------------------------------- paths
 // Everything in here works on \\?\ paths, which have no length limit; steps for undo are written without the prefix.
@@ -249,7 +249,7 @@ static bool RepairLink(const Copier& c, const wchar_t* p, bool folder) {
     if (moved && r.tag == IO_REPARSE_TAG_MOUNT_POINT) ok = SetJunction(r, moved) && WriteLink(p, r);
     else if (moved) {
         // Make the new one first, so that a failure loses nothing.
-        wchar_t* fresh = Glue(p, L".flint-new");
+        wchar_t* fresh = Glue(p, L".dirk-new");
         ok = CreateSymbolicLinkW(fresh, moved, (folder ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) &&
              (folder ? RemoveDirectoryW(p) : DeleteFileW(p)) && MoveFileExW(fresh, p, 0);
         free(fresh);
@@ -322,7 +322,7 @@ static bool CopyData(Copier& c, const CopyTask& t, const wchar_t* to) {
 
 // The new one is complete before the old one goes.
 static void DoReplace(Copier& c, CopyTask& t) {
-    wchar_t* fresh = Glue(t.to, L".flint-new");
+    wchar_t* fresh = Glue(t.to, L".dirk-new");
     bool link = t.kind == CopyTask::Link, slid = false;
     DWORD a = Attr(t.to);
     if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(t.to, a & ~FILE_ATTRIBUTE_READONLY);

@@ -2,7 +2,7 @@
 #include "copy.h"
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 // --------------------------------------------------------------------- cache
 // Folders are found by a hash of their path. One that was moved or deleted takes everything below it along, since other

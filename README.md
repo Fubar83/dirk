@@ -1,57 +1,45 @@
-# flint
+# Dirk
 
-A small, fast, immediate-mode UI library for native Windows apps, in C++20.
-Direct3D 11 draws everything in one instanced draw call, DirectWrite rasterises glyphs into an atlas,
-and nothing is drawn while nothing changes. No dependencies beyond Windows itself.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 350 KB that needs nothing installed.
+
+It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
 
 ## Build
 
 ```powershell
+git clone --recurse-submodules https://github.com/Fubar83/dirk.git
+cd dirk
 cmake -S . -B build
 cmake --build build --config Release
-.\build\Release\flint_demo.exe
+.\build\Release\dirk.exe
 ```
 
-`build-all.cmd` builds `dist\flint-x64.exe` and `dist\flint-x86.exe`. Each is a single file that needs nothing installed. Use the 64-bit one on
+`build-all.cmd` builds `dist\dirk-x64.exe` and `dist\dirk-x86.exe`. Use the 64-bit one on
 64-bit Windows: there, Windows shows a 32-bit program other files in `System32` and leaves 64-bit extensions out of its menu. The app says so if
 you start the wrong one.
 
-Runs on Windows 10 version 1703 and later.
+Runs on Windows 10 version 1703 and later. Needs Visual Studio 2022 and a Windows 10/11 SDK to build.
 
-Needs Visual Studio 2022 and a Windows 10/11 SDK. Mica needs Windows 11 22H2 or later; elsewhere the window is opaque.
+### Haft
 
-## A minimal app
+The folder `haft` is a git submodule: this repository records exactly which version of the library it was built with. In a copy made without
+it, run `git submodule update --init`. To move to the newest version:
 
-```cpp
-#include "flint.h"
-using namespace fl;
-
-int __stdcall wWinMain(struct HINSTANCE__*, struct HINSTANCE__*, wchar_t*, int) {
-    AppDesc app;
-    app.title = L"Hello";
-    app.frame = [](Ui& ui) {
-        Rect r = ui.window;
-        ui.Fill(r, ui.theme.window);
-        Rect bar = r.CutTop(40);            // layout: cut pieces off a rectangle
-        ui.CaptionArea(bar);
-        ui.CaptionButtons(bar);
-        if (ui.Button(r.Center(120, 34), L"Close", ButtonKind::Primary)) ui.Quit();
-    };
-    return Run(app);
-}
+```powershell
+git submodule update --remote haft
+git commit -am "Update Haft"
 ```
 
-Release builds start at `src/entry.cpp` instead of the C runtime's startup code, so `main` and functions registered
-with `atexit` are not run. Global constructors are.
+To change both together, keep them next to each other and build against that copy: `cmake -S . -B build -DHAFT_DIR=../haft`.
 
-## The demo: a two-pane file manager
+## Use
 
 ```
-flint_demo.exe [folder] [folder] [--theme 0-4] [--plain] [--million] [--gallery] [--bench results.txt]
+dirk.exe [folder] [folder] [--theme 0-4] [--plain] [--million] [--gallery] [--bench results.txt]
 ```
 
-`--plain` neither reads nor writes the settings in `%LOCALAPPDATA%\flint\demo.txt`; `--settings <file>` uses another file. `--bench` scrolls the
-million-row table and records CPU time per frame.
+`--plain` neither reads nor writes the settings in `%LOCALAPPDATA%\dirk\settings.txt`; `--settings <file>` uses another file. `--gallery` shows
+all of Haft's components, and `--bench` scrolls a million-row table and records CPU time per frame.
 
 Everything is on the keyboard. F1 lists and searches every command. Operations act on the marked items, or on the item
 under the cursor if nothing is marked.
@@ -186,29 +174,18 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 
 | File | What it does |
 |---|---|
-| `include/flint.h` | The whole public API |
-| `src/gfx.cpp`, `src/ui.hlsl` | Renderer |
-| `src/text.cpp` | Fonts, fallback, glyph atlas |
-| `src/images.cpp` | Image cache in one texture |
-| `src/ui.cpp` | Ids, input, focus, animation, themes |
-| `src/widgets.cpp`, `src/tabs.cpp` | Widgets, tab strip |
-| `src/popup.cpp` | Menus, palette, dialogs, toasts, fuzzy matching |
-| `src/drag.cpp` | Drag and drop with other programs |
-| `src/app.cpp`, `src/entry.cpp` | Window, message loop, frame scheduling; startup |
-| `demo/files.cpp` | Listing, sorting, folder sizes, previews |
-| `demo/search.cpp` | Query language, searching subfolders |
-| `demo/ignore.cpp` | Git's ignore rules |
-| `demo/git.cpp` | Git status |
-| `demo/tree.cpp`, `demo/tree.h` | Folder listings kept in memory, adding up disk space |
-| `demo/copy.cpp` | Copying and moving, links |
-| `demo/tools.cpp`, `demo/tools.inl` | Renaming many items, folder sync, disk space: the work, and the views |
-| `demo/drives.cpp` | Drives, eject, Recycle Bin |
-| `demo/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
-| `demo/main.cpp` | Panes, tabs, commands |
+| `src/files.cpp` | Listing, sorting, folder sizes, previews |
+| `src/search.cpp` | Query language, searching subfolders |
+| `src/ignore.cpp` | Git's ignore rules |
+| `src/git.cpp` | Git status |
+| `src/tree.cpp`, `src/tree.h` | Folder listings kept in memory, adding up disk space |
+| `src/copy.cpp` | Copying and moving, links |
+| `src/tools.cpp`, `src/tools.inl` | Renaming many items, folder sync, disk space: the work, and the views |
+| `src/drives.cpp` | Drives, eject, Recycle Bin |
+| `src/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
+| `src/main.cpp` | Panes, tabs, commands |
+| `haft` | The UI library |
 
 ## Not done yet
 
-- UI Automation (screen readers cannot see the controls)
-- Complex text shaping (Arabic, Indic scripts, ligatures) and colour emoji
-- Multi-line text editing, multiple windows
-- Searching inside files
+- Opening zip files as folders

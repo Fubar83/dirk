@@ -5,12 +5,12 @@
 #include "files.h"
 
 struct CopyTask {
-    enum Kind : fl::u8 { File, Folder, Link, Relink } kind;
+    enum Kind : haft::u8 { File, Folder, Link, Relink } kind;
     bool folder;            // Link: to a folder
     bool replace;           // whatever has the name goes
     bool fresh;             // inside a folder that this run created
     int unit;               // index into Copier::units, or -1
-    fl::u64 size, time;
+    haft::u64 size, time;
     wchar_t *from, *to;
 };
 struct CopyRoot { wchar_t *from, *real, *to; };                 // real: from without links on the way
@@ -22,8 +22,8 @@ struct Copier {
     volatile long stop;             // set from any thread to cancel
     volatile long long bytes, total, files, of;
     volatile long scanning;         // folders not listed yet
-    fl::Arr<CopyTask> clash;        // the name is taken
-    fl::Arr<CopyTask> failed;       // left to Windows
+    haft::Arr<CopyTask> clash;        // the name is taken
+    haft::Arr<CopyTask> failed;       // left to Windows
     int kept;                       // could not be moved completely, so the originals are still there
     int gone, lost;                 // sources that disappeared; links that could not be made
     int here;                       // already where they should go
@@ -31,10 +31,10 @@ struct Copier {
     long hr;                        // why everything stopped, such as a full disk
 
     // Internal
-    fl::Arr<CopyTask> folders, work;
-    fl::Arr<CopyRoot> roots;
-    fl::Arr<CopyUnit> units;
-    fl::Arr<wchar_t*> emptied;      // folders that were merged into others, innermost first
+    haft::Arr<CopyTask> folders, work;
+    haft::Arr<CopyRoot> roots;
+    haft::Arr<CopyUnit> units;
+    haft::Arr<wchar_t*> emptied;      // folders that were merged into others, innermost first
     int active, listing, threads;
     void *lock, *more;              // SRWLOCK, CONDITION_VARIABLE
 };

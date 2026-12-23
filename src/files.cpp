@@ -2,7 +2,7 @@
 #include <windows.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 static wchar_t Fold(wchar_t c) { return FoldCase(c); }
 static bool Digit(wchar_t c) { return c >= '0' && c <= '9'; }

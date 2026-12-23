@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 static bool Exists(const wchar_t* p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
 // As Windows compares names, which covers more than the letters of English.
@@ -45,7 +45,7 @@ void RenamePairs(Copier& c, const wchar_t* paths) {
             if (!Compare(x.from, x.to) || !Exists(x.to)) continue;      // only upper and lower case changes, or the name is free
             wchar_t temp[kMaxPath];
             const wchar_t* leaf = wcsrchr(x.from, '\\');
-            if (!listed(x.to) || !leaf || _snwprintf_s(temp, _TRUNCATE, L"%.*s\\~flint-%llx-%d", (int)(leaf - x.from), x.from, stamp, i) < 0 || !move(x.from, temp)) { c.kept++; x.to = nullptr; }
+            if (!listed(x.to) || !leaf || _snwprintf_s(temp, _TRUNCATE, L"%.*s\\~dirk-%llx-%d", (int)(leaf - x.from), x.from, stamp, i) < 0 || !move(x.from, temp)) { c.kept++; x.to = nullptr; }
             else x.temp = _wcsdup(temp);
         }
         for (int temps = 0; temps < 2; temps++) for (int i = a; i < b; i++) {

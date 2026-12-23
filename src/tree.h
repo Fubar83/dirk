@@ -15,8 +15,8 @@ struct FolderReader {
     int at;
     HANDLE find;
     WIN32_FIND_DATAW ahead;     // what opening it returned
-    fl::Arr<fl::u8> record;
-    fl::u64 key, token;
+    haft::Arr<haft::u8> record;
+    haft::u64 key, token;
     bool first, ok;             // ok: read to the end without an error
 };
 bool OpenFolder(FolderReader& r, Cache* cache, const wchar_t* dir);        // like the root; cache may be null

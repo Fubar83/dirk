@@ -10,7 +10,7 @@
 #include <objbase.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 // -------------------------------------------------------------------- drives
 static HANDLE OpenVolume(wchar_t letter, DWORD access) {

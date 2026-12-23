@@ -7,7 +7,7 @@
 #include <sherrors.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 // ------------------------------------------------------- icons and thumbnails
 struct Job { u64 key; int px; bool thumb; wchar_t* path; };

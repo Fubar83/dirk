@@ -1,33 +1,33 @@
 // The demo's backend. Everything that touches a disk or the shell runs off the UI thread and posts a Msg back.
 #pragma once
-#include "flint.h"
+#include "haft.h"
 
 constexpr int kMaxPath = 1024;
 
-enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git };
+enum class MsgKind : haft::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git };
 struct Msg { MsgKind kind; };
 
 struct Entry {
-    fl::u32 name;       // offset into Listing::names
-    fl::u16 tail;       // where the name proper starts, after any relative path
-    fl::u16 len, ext;   // ext: offset of the extension within the name, or len
+    haft::u32 name;       // offset into Listing::names
+    haft::u16 tail;       // where the name proper starts, after any relative path
+    haft::u16 len, ext;   // ext: offset of the extension within the name, or len
     bool dir, hidden, marked;
     bool special;       // the folder has its own icon (desktop.ini)
     bool ignored;       // by git
     bool link;          // a junction or symbolic link to a folder
     bool cloud;         // reading it would download it
-    enum : fl::u8 { NoSize, Sizing, Sized, Partial } sized;     // folders only; Partial = some of it was not readable
-    fl::u8 rank;        // how well it fits the filter; lower is better
-    fl::u64 size, time;
-    fl::u8 git;         // a GitState; GitUnknown while searching
-    fl::u32 group;      // copies of the same file, in a list of duplicates
+    enum : haft::u8 { NoSize, Sizing, Sized, Partial } sized;     // folders only; Partial = some of it was not readable
+    haft::u8 rank;        // how well it fits the filter; lower is better
+    haft::u64 size, time;
+    haft::u8 git;         // a GitState; GitUnknown while searching
+    haft::u32 group;      // copies of the same file, in a list of duplicates
 };
 
 struct Listing : Msg {
-    fl::u32 tab, gen;
+    haft::u32 tab, gen;
     wchar_t path[kMaxPath];
-    fl::Arr<Entry> items;
-    fl::Arr<wchar_t> names;
+    haft::Arr<Entry> items;
+    haft::Arr<wchar_t> names;
     unsigned long error;
     float ms;
     bool flat, truncated;
@@ -36,44 +36,44 @@ struct Listing : Msg {
     bool search;        // the results of a search; then flat is set as well
     bool skipped;       // that search left out what git ignores
     bool bin;           // the Recycle Bin: names are the paths things had, and times when they were deleted
-    fl::Arr<fl::u32> real;      // for each item there, where in names its present path starts, ending with a null
+    haft::Arr<haft::u32> real;      // for each item there, where in names its present path starts, ending with a null
     bool dupes;         // files with the same content; then flat is set as well
     void* watch;        // change notification handle, owned by the receiver
-    fl::Str Name(const Entry& e) const { return {names.data + e.name, e.len}; }
-    fl::Str Ext(const Entry& e) const { return Name(e).substr(e.ext); }
+    haft::Str Name(const Entry& e) const { return {names.data + e.name, e.len}; }
+    haft::Str Ext(const Entry& e) const { return Name(e).substr(e.ext); }
 };
-struct ChangedMsg : Msg { fl::u32 tab; };
-struct ImageMsg : Msg { fl::u64 key; int w, h; fl::u32* px; bool dropped; };
+struct ChangedMsg : Msg { haft::u32 tab; };
+struct ImageMsg : Msg { haft::u64 key; int w, h; haft::u32* px; bool dropped; };
 struct PreviewMsg : Msg {
-    fl::u32 gen;
+    haft::u32 gen;
     bool binary, cut;
-    fl::Arr<wchar_t> text;
-    fl::Arr<int> lines;     // start of each line, plus one past the end
+    haft::Arr<wchar_t> text;
+    haft::Arr<int> lines;     // start of each line, plus one past the end
 };
-struct SizeMsg : Msg { fl::u32 tab, gen, id; int index; fl::u64 size; bool partial, done, last; float ms; };
+struct SizeMsg : Msg { haft::u32 tab, gen, id; int index; haft::u64 size; bool partial, done, last; float ms; };
 struct SearchMsg : Msg {
-    fl::u32 tab, gen;
-    fl::Arr<Entry> items;       // new matches; names hold paths relative to where the search began
-    fl::Arr<wchar_t> names;
-    fl::u64 scanned;
+    haft::u32 tab, gen;
+    haft::Arr<Entry> items;       // new matches; names hold paths relative to where the search began
+    haft::Arr<wchar_t> names;
+    haft::u64 scanned;
     bool done, truncated;
     bool skipped;               // something was left out because git ignores it
     int percent;                // of the reading, when looking for duplicates
     float ms;
 };
-struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; fl::u64 total, free; float used; };    // loose: can be ejected
+struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; haft::u64 total, free; float used; };    // loose: can be ejected
 struct DrivesMsg : Msg { int n; DriveInfo drives[26]; };
 struct EjectMsg : Msg { wchar_t letter; bool ok, busy; };
-enum class Op : fl::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync };
+enum class Op : haft::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync };
 // How to reverse one finished operation. Reversing it gives another set, which is how redo works.
 struct UndoStep {
-    enum Kind : fl::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
+    enum Kind : haft::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
     wchar_t *from, *to;             // Restore: from is null and id names the item in the Recycle Bin
     struct _ITEMIDLIST* id;
     bool dir;                       // for a Move: from is a folder
 };
-struct UndoSet { Op op; int count; int replaced; fl::Arr<UndoStep> steps; };   // replaced: files overwritten for good
-enum class Turn : fl::u8 { First, Undo, Redo };
+struct UndoSet { Op op; int count; int replaced; haft::Arr<UndoStep> steps; };   // replaced: files overwritten for good
+enum class Turn : haft::u8 { First, Undo, Redo };
 struct OpJob;
 struct DoneMsg : Msg {
     OpJob* job;             // give it to EndOp, or to AnswerClash if clashes is set
@@ -93,8 +93,8 @@ enum SortColumn { SortName, SortDate, SortType, SortSize };
 void PostMsg(Msg* m);                                               // frees the message if the window is gone
 void FreeMsg(Msg* m);
 
-void LoadListing(fl::u32 tab, fl::u32 gen, const wchar_t* path, bool flat = false, bool skip_ignored = false);
-int NaturalCompare(fl::Str a, fl::Str b);                           // case-insensitive, "file2" < "file10"
+void LoadListing(haft::u32 tab, haft::u32 gen, const wchar_t* path, bool flat = false, bool skip_ignored = false);
+int NaturalCompare(haft::Str a, haft::Str b);                           // case-insensitive, "file2" < "file10"
 struct _WIN32_FIND_DATAW;
 Entry MakeEntry(const _WIN32_FIND_DATAW& d, int prefix, int len);   // without Entry::name
 
@@ -106,116 +106,116 @@ Entry MakeEntry(const _WIN32_FIND_DATAW& d, int prefix, int len);   // without E
 //   :changed                                       git sees a change; not known yet while searching
 //   :today :week :month :year                      modified since
 struct Query {
-    struct Term { fl::u16 at, len; fl::u8 group; bool exclude, wild, path, exact, dir; };     // terms in one group are alternatives
+    struct Term { haft::u16 at, len; haft::u8 group; bool exclude, wild, path, exact, dir; };     // terms in one group are alternatives
     wchar_t text[160];
     Term terms[24];
     int n;
-    fl::u32 words;                  // one bit per group
-    fl::u32 kinds, not_kinds;
-    fl::u64 min_size, max_size, since;
-    fl::Str Text(const Term& t) const { return {text + t.at, t.len}; }
+    haft::u32 words;                  // one bit per group
+    haft::u32 kinds, not_kinds;
+    haft::u64 min_size, max_size, since;
+    haft::Str Text(const Term& t) const { return {text + t.at, t.len}; }
     bool Empty() const { return !n && !kinds && !not_kinds && !min_size && max_size == ~0ull && !since; }
 };
-Query ParseQuery(fl::Str s);
-fl::u32 MatchFolder(const Query& q, fl::Str folder);                // the words found in it
-int MatchItem(const Query& q, const Entry& e, fl::Str full, size_t name_at, fl::u32 folder, bool fuzzy = false);    // rank, or -1
-fl::u64 MatchMarks(const Query& q, fl::Str name);                   // characters to highlight
+Query ParseQuery(haft::Str s);
+haft::u32 MatchFolder(const Query& q, haft::Str folder);                // the words found in it
+int MatchItem(const Query& q, const Entry& e, haft::Str full, size_t name_at, haft::u32 folder, bool fuzzy = false);    // rank, or -1
+haft::u64 MatchMarks(const Query& q, haft::Str name);                   // characters to highlight
 bool Narrows(const Query& q, const Query& base);
 bool WantsGit(const Query& q);
-bool Wild(fl::Str pattern, fl::Str s);
-bool WildPath(fl::Str pattern, fl::Str path);
+bool Wild(haft::Str pattern, haft::Str s);
+bool WildPath(haft::Str pattern, haft::Str path);
 
 // Git's ignore rules. Paths are absolute and folders end in a backslash. A set owns all the rules made from it and may
 // be used from several threads.
 struct IgnoreSet;
 struct Rules;                                   // null: nothing is ignored
-enum class Ignore : fl::u8 { No, Yes, Tracked };        // Tracked: a pattern fits, but git tracks it or something in it
+enum class Ignore : haft::u8 { No, Yes, Tracked };        // Tracked: a pattern fits, but git tracks it or something in it
 IgnoreSet* NewIgnores();
 void FreeIgnores(IgnoreSet* s);
-const Rules* RulesAbove(IgnoreSet* s, fl::Str dir);     // in force where dir is, before looking into dir
-const Rules* EnterFolder(IgnoreSet* s, const Rules* up, fl::Str dir, bool has_git, bool has_gitignore);
+const Rules* RulesAbove(IgnoreSet* s, haft::Str dir);     // in force where dir is, before looking into dir
+const Rules* EnterFolder(IgnoreSet* s, const Rules* up, haft::Str dir, bool has_git, bool has_gitignore);
 const Rules* EnterIgnored(IgnoreSet* s, const Rules* up);       // for a folder that came back as Tracked
-Ignore Ignored(const Rules* r, fl::Str path, size_t name_at, bool dir);
+Ignore Ignored(const Rules* r, haft::Str path, size_t name_at, bool dir);
 
 // The .git folder of the working tree at top, and the one with what all its worktrees share. No slash at the end.
 bool GitFolders(const wchar_t* top, wchar_t (&git)[kMaxPath], wchar_t (&common)[kMaxPath]);
 
 // Searches everything below path, posting SearchMsgs until one says done.
 struct SearchJob;
-SearchJob* StartSearch(fl::u32 tab, fl::u32 gen, const wchar_t* path, const Query& q, bool hidden, bool ignored);
+SearchJob* StartSearch(haft::u32 tab, haft::u32 gen, const wchar_t* path, const Query& q, bool hidden, bool ignored);
 void EndSearch(SearchJob* s);
 // The same, for files with equal content. The matches come all at once at the end, with those that take the most space first.
-SearchJob* StartDupes(fl::u32 tab, fl::u32 gen, const wchar_t* path, bool hidden, bool ignored);
+SearchJob* StartDupes(haft::u32 tab, haft::u32 gen, const wchar_t* path, bool hidden, bool ignored);
 
-void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn col, bool asc, fl::Arr<int>& view);
+void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn col, bool asc, haft::Arr<int>& view);
 
 // Adds up whole folder trees on several threads. Items are indices of folders in l. Posts a SizeMsg carrying id for
 // each of them, and remembers the total of every folder below them, which FillSizes then puts into any listing.
 struct SizeBatch;
-SizeBatch* StartSizes(const Listing& l, const fl::Arr<int>& items, fl::u32 id);
+SizeBatch* StartSizes(const Listing& l, const haft::Arr<int>& items, haft::u32 id);
 void EndSizes(SizeBatch* b);                    // cancels it if it is still running
 void FillSizes(Listing& l, bool running);       // running: folders without a total yet are still being added up
 
 // Compares two folders and everything below them. Links, and what is both hidden and a system file, are left out.
 struct SyncRow {
-    fl::u32 name;       // the path relative to both folders, in SyncMsg::names, ending with a null
+    haft::u32 name;       // the path relative to both folders, in SyncMsg::names, ending with a null
     int len;
     bool dir;           // everything in it, too
-    enum State : fl::u8 { LeftOnly, RightOnly, LeftNewer, RightNewer, Differ, Mismatch } state;     // Differ: from the same moment; Mismatch: a file and a folder
-    enum Act : fl::u8 { Skip, ToRight, ToLeft, Remove } act;
-    fl::u64 size[2], time[2];
+    enum State : haft::u8 { LeftOnly, RightOnly, LeftNewer, RightNewer, Differ, Mismatch } state;     // Differ: from the same moment; Mismatch: a file and a folder
+    enum Act : haft::u8 { Skip, ToRight, ToLeft, Remove } act;
+    haft::u64 size[2], time[2];
 };
 struct SyncMsg : Msg {
-    fl::u32 id;
+    haft::u32 id;
     bool done, failed;                  // failed: one of the folders can't be read at all
     int same, links, unread;            // equal files; links left out; folders left out because they could not be read
-    fl::u64 scanned;
-    fl::Arr<SyncRow> rows;
-    fl::Arr<wchar_t> names;
-    fl::Str Name(const SyncRow& r) const { return {names.data + r.name, (size_t)r.len}; }
+    haft::u64 scanned;
+    haft::Arr<SyncRow> rows;
+    haft::Arr<wchar_t> names;
+    haft::Str Name(const SyncRow& r) const { return {names.data + r.name, (size_t)r.len}; }
 };
 struct SyncJob;
-SyncJob* StartSync(fl::u32 id, const wchar_t* left, const wchar_t* right);      // posts SyncMsgs until one says done
+SyncJob* StartSync(haft::u32 id, const wchar_t* left, const wchar_t* right);      // posts SyncMsgs until one says done
 void EndSync(SyncJob* s);
-enum class SyncMode : fl::u8 { Both, UpdateRight, MirrorRight, UpdateLeft, MirrorLeft };
+enum class SyncMode : haft::u8 { Both, UpdateRight, MirrorRight, UpdateLeft, MirrorLeft };
 void PlanSync(SyncMsg& m, SyncMode mode);       // sets what to do with each row
 
 // Adds up everything below a folder for the view of the disk space. The children of a node are next to each other.
 struct SpaceNode {
-    fl::u32 name, up, first, count;     // the first node is the folder itself
-    fl::u16 len;
+    haft::u32 name, up, first, count;     // the first node is the folder itself
+    haft::u16 len;
     bool dir, unread, gone;
-    fl::u32 files;
-    fl::u64 size;
+    haft::u32 files;
+    haft::u64 size;
 };
 struct SpaceMsg : Msg {
-    fl::u32 id;
+    haft::u32 id;
     bool done, failed;
     int unread;                         // folders that could not be read to the end
-    fl::u64 scanned, bytes;
-    fl::Arr<SpaceNode> nodes;
-    fl::Arr<wchar_t> names;
-    fl::Arr<fl::u32> order;             // from first on: the children, the largest first
-    fl::Str Name(const SpaceNode& x) const { return {names.data + x.name, x.len}; }
+    haft::u64 scanned, bytes;
+    haft::Arr<SpaceNode> nodes;
+    haft::Arr<wchar_t> names;
+    haft::Arr<haft::u32> order;             // from first on: the children, the largest first
+    haft::Str Name(const SpaceNode& x) const { return {names.data + x.name, x.len}; }
 };
 struct SpaceJob;
-SpaceJob* StartSpace(fl::u32 id, const wchar_t* path);      // posts SpaceMsgs until one says done
+SpaceJob* StartSpace(haft::u32 id, const wchar_t* path);      // posts SpaceMsgs until one says done
 void EndSpace(SpaceJob* s);
 void KeepCaches(const wchar_t* const* paths, int n);        // lets go of listings that none of these folders is in
 
 // What git thinks of the files. Runs git itself, in the background.
-enum GitState : fl::u8 { GitNone, GitModified, GitStaged, GitAdded, GitNew, GitConflict, GitWithin, GitUnknown = 255 };     // Within: a folder with changes below
-struct GitItem { fl::u64 key; GitState state; };
+enum GitState : haft::u8 { GitNone, GitModified, GitStaged, GitAdded, GitNew, GitConflict, GitWithin, GitUnknown = 255 };     // Within: a folder with changes below
+struct GitItem { haft::u64 key; GitState state; };
 struct GitMsg : Msg {
     wchar_t root[kMaxPath], branch[64];
     bool off;                           // git was not asked, or gave no answer
     bool unsafe;                        // because the repository's own settings may start programs
     int ahead, behind, changes, deleted;    // deleted: part of the changes, but in no list
-    fl::Arr<GitItem> items;             // sorted by key
+    haft::Arr<GitItem> items;             // sorted by key
 };
 bool HasGit();                                  // is it installed? If not, nothing about git is shown and nothing counts as ignored
-fl::u64 GitKey(fl::u64 h, fl::Str path);        // of a path relative to the root; start with 0
-GitState GitLookup(const GitMsg& m, fl::u64 key);
+haft::u64 GitKey(haft::u64 h, haft::Str path);        // of a path relative to the root; start with 0
+GitState GitLookup(const GitMsg& m, haft::u64 key);
 void GitShow(const wchar_t* const* folders, int n, bool again);      // the folders on screen. again: something may have changed
 
 // Drives. A loose one is never watched for changes, since that would keep it from being ejected, by us or anyone.
@@ -230,16 +230,16 @@ bool IsBin(const wchar_t* path);
 void ListBin(Listing* l);
 bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]);      // the file that describes it; false if real is not in the bin
 
-void RequestImage(fl::u64 key, const wchar_t* path, int px, bool thumbnail);
-void LoadPreview(fl::u32 gen, const wchar_t* path);
+void RequestImage(haft::u64 key, const wchar_t* path, int px, bool thumbnail);
+void LoadPreview(haft::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
 // RenameAll takes pairs of paths, old and new. Sync takes threes: "c" to copy, "r" to replace or "d" to delete, then from and to.
 // Copies and moves are done here, see copy.h; what needs more rights or is in use goes to Windows, like all other operations.
-OpJob* StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
+OpJob* StartOp(HWND__* owner, Op op, haft::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
 OpJob* StartUndo(HWND__* owner, UndoSet* set, Turn turn);           // takes over set
-enum class Clash : fl::u8 { Skip, Replace, Newer, KeepBoth };
+enum class Clash : haft::u8 { Skip, Replace, Newer, KeepBoth };
 void AnswerClash(OpJob* j, Clash how);          // goes on with it; another DoneMsg follows
-struct OpState { bool own, scanning, can_stop, stopping; Op op; fl::u64 bytes, total; int files, of; float seconds; };    // own: not in the hands of Windows
+struct OpState { bool own, scanning, can_stop, stopping; Op op; haft::u64 bytes, total; int files, of; float seconds; };    // own: not in the hands of Windows
 OpState GetOp(OpJob* j);
 void StopOp(OpJob* j);
 void EndOp(OpJob* j);
@@ -248,19 +248,19 @@ UndoSet* NewUndo(Op op, int count);
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id = nullptr);     // takes over id
 void FreeUndo(UndoSet* set);
 void ClipboardClear(HWND__* owner);
-void ClipboardPutFiles(HWND__* owner, const fl::Arr<wchar_t>& paths, bool cut);
-bool ClipboardGetFiles(HWND__* owner, fl::Arr<wchar_t>& paths, int& count, bool& cut);
+void ClipboardPutFiles(HWND__* owner, const haft::Arr<wchar_t>& paths, bool cut);
+bool ClipboardGetFiles(HWND__* owner, haft::Arr<wchar_t>& paths, int& count, bool& cut);
 
 // Windows' own right-click menu, with everything other programs add to it. Paths are the items, all in one folder, or
 // empty for the menu of the folder itself. What to leave out is a list of ids: "{class id}" for an extension, which is
 // then never loaded, or "=verb" for a single entry.
 struct MenuExt { wchar_t id[96], name[80], from[64]; bool windows; };
-using IdList = fl::Arr<wchar_t*>;
-enum class MenuDo : fl::u8 { Nothing, Open, Rename, Delete, Copy, Cut, Paste };      // chosen, but better done by the app
+using IdList = haft::Arr<wchar_t*>;
+enum class MenuDo : haft::u8 { Nothing, Open, Rename, Delete, Copy, Cut, Paste };      // chosen, but better done by the app
 MenuDo ShowShellMenu(HWND__* owner, const wchar_t* folder, const wchar_t* paths, int x, int y, bool dark, const IdList& skip);
 void WarmShellMenu(const wchar_t* folder, const IdList& skip);      // loads extensions in the background, once
-void ListMenuExts(const wchar_t* folder, const wchar_t* item, fl::Arr<MenuExt>& out);
+void ListMenuExts(const wchar_t* folder, const wchar_t* item, haft::Arr<MenuExt>& out);
 
-fl::Str FormatSize(fl::u64 bytes, wchar_t (&buf)[32]);
-fl::Str FormatTime(fl::u64 filetime, wchar_t (&buf)[32]);
-fl::Str FormatCount(fl::u64 n, wchar_t (&buf)[32]);
+haft::Str FormatSize(haft::u64 bytes, wchar_t (&buf)[32]);
+haft::Str FormatTime(haft::u64 filetime, wchar_t (&buf)[32]);
+haft::Str FormatCount(haft::u64 n, wchar_t (&buf)[32]);

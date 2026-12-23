@@ -3,7 +3,7 @@
 #include <windows.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 struct Pattern { u32 at; u16 len; bool negate, dir_only, anchored; };
 

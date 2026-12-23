@@ -1,0 +1,4 @@
+[submodule "haft"]
+	path = haft
+	url = ../haft.git
+	branch = main

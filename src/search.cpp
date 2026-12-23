@@ -5,7 +5,7 @@
 #include <bcrypt.h>
 #include <stdio.h>
 
-using namespace fl;
+using namespace haft;
 
 // ------------------------------------------------------------------- queries
 static const struct { const wchar_t* name; const wchar_t* exts; } kKinds[] = {
