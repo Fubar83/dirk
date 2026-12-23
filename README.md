@@ -74,6 +74,7 @@ under the cursor if nothing is marked.
 | Ctrl+Shift+D | Find duplicates in this folder and below |
 | Ctrl+Shift+U | Show what takes up space here |
 | Ctrl+Shift+S | Add up folder sizes: the marked folders, or all of them |
+| Alt+1, Alt+2, Alt+3 | Into the sidebar: bookmarks, drives, places. Up and Down choose, Enter opens, Esc or Tab goes back. Keys that act on files do nothing there |
 | Ctrl+P, Ctrl+L | Go to a folder, edit the path (also F4, Alt+D) |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab | New, close, reopen, next tab |
 | Ctrl+\\, Ctrl+Shift+W | Open a second pane, close this one |

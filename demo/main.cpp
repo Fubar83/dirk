@@ -64,6 +64,9 @@ static Arr<wchar_t*> g_bookmarks, g_recent, g_closed;
 static float g_side_w = 196, g_info_w = 300;
 static bool g_side = true, g_info, g_hidden, g_ignored, g_fbar = true, g_perf;     // g_ignored: show what git ignores
 static bool g_open_marks = true, g_open_drives = true, g_open_places = true;
+static bool g_side_keys, g_side_reveal;     // the keyboard is in the sidebar, on this row of it:
+static int g_side_at, g_side_sec;
+static wchar_t g_side_path[MAX_PATH];
 static u64 g_million = 1000000;
 
 static wchar_t g_settings[MAX_PATH];     // another file to use, for testing
@@ -113,7 +116,7 @@ enum Cmd : u8 {
     cNone, cPalette, cUndo, cRedo, cRename, cView, cEdit, cCopyRight, cCopyLeft, cMoveRight, cMoveLeft, cCopyTo, cMoveTo, cNewFolder, cDelete, cContext, cWinMenu, cQuit,
     cOtherPane, cSplit, cClosePane, cSwap, cMirror, cOpenOther, cCompare,
     cNewTab, cCloseTab, cReopen, cNextTab, cPrevTab,
-    cGoTo, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
+    cGoTo, cGoMarks, cGoDrives, cGoPlaces, cPath, cBack, cForward, cUp, cRefresh, cBookmark, cFilter, cSearch,
     cMark, cMarkAll, cInvert, cSameType, cCopy, cCut, cPaste, cCopyPath,
     cOpen, cOpenTab, cExplorer, cTerminal, cProperties,
     cFlat, cSizes, cHidden, cIgnored, cGrid, cBigger, cSmaller, cSidebar, cFBar, cPerf, cAnim,
@@ -155,6 +158,9 @@ static const CmdInfo kCmds[] = {
     {cNextTab, icon::Forward, L"Next tab", L"Ctrl+Tab", VK_TAB, ModCtrl, Always},
     {cPrevTab, icon::Back, L"Previous tab", L"Ctrl+Shift+Tab", VK_TAB, ModCtrl | ModShift, Always},
     {cGoTo, icon::Search, L"Go to folder", L"Ctrl+P", 'P', ModCtrl, Always},
+    {cGoMarks, icon::Star, L"Go to the bookmarks", L"Alt+1", '1', ModAlt, Always},
+    {cGoDrives, icon::Drive, L"Go to the drives", L"Alt+2", '2', ModAlt, Always},
+    {cGoPlaces, icon::Home, L"Go to the places", L"Alt+3", '3', ModAlt, Always},
     {cPath, icon::Rename, L"Edit path", L"Ctrl+L|F4", 'L', ModCtrl, FilesOnly | InBin},
     {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly | InBin},
     {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly | InBin},
@@ -1245,12 +1251,80 @@ static void Eject(Ui& ui, wchar_t letter) {
 static void OpenRename(Ui& ui, Tab& t);
 static void OpenSync(Ui& ui);
 static void OpenSpace(Ui& ui, const wchar_t* path);
+constexpr float kSideMin = 620;         // a narrower window has no sidebar
+struct SideRow { const wchar_t* path; int sec; double y; float h; };
+// What is listed in the sidebar, from top to bottom. Closed sections have no rows.
+static Arr<SideRow>& SideRows() {
+    static Arr<SideRow> rows;
+    rows.Clear();
+    double y = 26;
+    if (g_open_marks) for (wchar_t* b : g_bookmarks) { rows.Push({b, 0, y, 24}); y += 24; }
+    if (g_open_marks && !g_bookmarks.n) y += 24;
+    y += 26;
+    if (g_open_drives) for (Place& p : g_places) if (p.drive) { rows.Push({p.path, 1, y, 32}); y += 32; }
+    y += 26;
+    if (g_open_places) for (Place& p : g_places) if (!p.drive) { rows.Push({p.path, 2, y, 24}); y += 24; }
+    return rows;
+}
+static void SideTo(Ui& ui, const SideRow& row, int at) {
+    g_side_at = at;
+    g_side_sec = row.sec;
+    wcsncpy_s(g_side_path, row.path, _TRUNCATE);
+    g_side_reveal = true;
+    ui.Redraw();
+}
+static void EnterSidebar(Ui& ui, int sec) {
+    if (ui.window.W() <= kSideMin) { ui.Toast(L"The window is too narrow for the sidebar", icon::Info); return; }
+    if (sec == 0 && !g_bookmarks.n) { ui.Toast(L"No bookmarks yet. Ctrl+D adds this folder", icon::Star); return; }
+    g_side = true;
+    (sec == 0 ? g_open_marks : sec == 1 ? g_open_drives : g_open_places) = true;
+    Arr<SideRow>& rows = SideRows();
+    int at = -1;
+    for (int i = 0; i < rows.n; i++) {
+        if (rows[i].sec != sec) continue;
+        if (!_wcsicmp(rows[i].path, Cur().path)) { at = i; break; }        // start where we are, or at the top
+        if (at < 0) at = i;
+    }
+    if (at < 0) return;
+    ui.Focus(0);
+    g_side_keys = true;
+    SideTo(ui, rows[at], at);
+}
+static void OpenPlace(Ui& ui, const wchar_t* path) {
+    Tab& t = Cur();
+    if (t.kind != Kind::Files) NewTab(ui, g_focus, Kind::Files, path);
+    else if (_wcsicmp(t.path, path)) Navigate(ui, t, path);
+}
+static void SideKeys(Ui& ui) {
+    Arr<SideRow>& rows = SideRows();
+    if (!g_side || ui.window.W() <= kSideMin || !rows.n || ui.Typing() || ui.Pressed(ui.window)) { g_side_keys = false; ui.Redraw(); return; }
+    // Drives come and go: stay on the same one, not on the same row.
+    int at = -1;
+    for (int i = 0; i < rows.n; i++) if (rows[i].sec == g_side_sec && !_wcsicmp(rows[i].path, g_side_path)) { at = i; break; }
+    if (at < 0) SideTo(ui, rows[at = Clamp(g_side_at, 0, rows.n - 1)], at);
+    g_side_at = at;
+    if (ui.Key(VK_DOWN)) at++;
+    if (ui.Key(VK_UP)) at--;
+    if (ui.Key(VK_NEXT)) at += 8;
+    if (ui.Key(VK_PRIOR)) at -= 8;
+    if (ui.Key(VK_HOME)) at = 0;
+    if (ui.Key(VK_END)) at = rows.n - 1;
+    at = Clamp(at, 0, rows.n - 1);
+    if (at != g_side_at) SideTo(ui, rows[at], at);
+    bool open = ui.Key(VK_RETURN), leave = ui.Key(VK_ESCAPE);
+    leave |= ui.Key(VK_TAB);
+    leave |= ui.Key(VK_TAB, ModShift);
+    if (open || leave) { g_side_keys = false; ui.Redraw(); }
+    if (open) OpenPlace(ui, rows[at].path);
+}
+
 static void Exec(Ui& ui, Cmd c) {
     if (!g_focus->tabs.n) return;
     Tab& t = Cur();
     const CmdInfo& info = *FindCmd(c);
     if (!Allowed(info, t)) return;
     if (c != cPalette) CloseTool();
+    g_side_keys = false;
     bool bin = InBinTab(t);
     if (bin && (!t.list || !t.list->bin) && c != cBack && c != cForward && info.when & (FilesOnly | BinOnly)) return;      // still loading
     Entry* e = At(t, t.cursor);
@@ -1263,6 +1337,7 @@ static void Exec(Ui& ui, Cmd c) {
     switch (c) {
     case cPalette: ui.OpenPalette(kCmdPalette, g_pal); break;
     case cGoTo: ui.OpenPalette(kGoTo, g_pal); break;
+    case cGoMarks: case cGoDrives: case cGoPlaces: EnterSidebar(ui, c - cGoMarks); break;
     case cRenameAll: OpenRename(ui, t); break;
     case cSync: OpenSync(ui); break;
     case cSpace: OpenSpace(ui, t.path); break;
@@ -1656,7 +1731,7 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
 }
 
 static void Eject(Ui& ui, wchar_t letter);
-static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_t* path, wchar_t glyph, const Place* drive) {
+static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_t* path, wchar_t glyph, const Place* drive, bool cursor) {
     const Theme& th = ui.theme;
     Tab& t = Cur();
     // The button lies on the row, so it has to ask for the mouse first.
@@ -1665,7 +1740,8 @@ static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_
     if (loose) eject = ui.Interact(ui.MakeId(id + 0x10000), button).clicked;
     Signal s = ui.Interact(ui.MakeId(id), row);
     bool here = t.kind == Kind::Files && !_wcsicmp(t.path, path);
-    if (here) ui.Fill(row, th.selection);
+    if (cursor) ui.Box(row, Fade(th.accent, th.dark ? 0.42f : 0.28f), th.accent, 0);     // like the cursor in a list
+    else if (here) ui.Fill(row, th.selection);
     else if (s.hot) ui.Fill(row, s.held ? th.press : th.hover);
     if (g_dropping && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
     if (loose) {
@@ -1696,10 +1772,7 @@ static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_
         ui.Text(top, name, {Font::Text, 12}, th.text);
         ui.Progress({in.x0, row.y1 - 8, in.x1, row.y1 - 5}, drive->used, full ? th.faint : drive->used > 0.9f ? th.danger : th.accent);
     } else ui.Text(in, name, {Font::Text, 12}, here || s.hot ? th.text : Mix(th.muted, th.text, 0.5f));
-    if (s.clicked) {
-        if (t.kind == Kind::Files) { if (!here) Navigate(ui, t, path); }
-        else NewTab(ui, g_focus, Kind::Files, path);
-    }
+    if (s.clicked) OpenPlace(ui, path);
     if (s.middle_clicked) NewTab(ui, g_focus, Kind::Files, path);
 }
 
@@ -1741,6 +1814,15 @@ static void SidebarView(Ui& ui, Rect r) {
     double content = 3 * 26 + 12 + (g_open_marks ? Max(1, g_bookmarks.n) * 24 : 0) + (g_open_drives ? drives * 32 : 0) +
                      (g_open_places ? (g_places.n - drives) * 24 : 0);
     static Scroll scroll;
+    int row = 0, at = g_side_keys ? g_side_at : -1;
+    if (g_side_reveal && at >= 0) {
+        Arr<SideRow>& rows = SideRows();
+        if (at < rows.n) {
+            bool first = !at || rows[at - 1].sec != rows[at].sec;       // with the heading above it
+            ui.ScrollTo(scroll, rows[at].y - (first ? 26 : 0), rows[at].y + rows[at].h + 8, r.H());
+        }
+    }
+    g_side_reveal = false;
     ui.BeginScroll(r, ui.MakeId(1), content, scroll);
     Rect in = r.Offset(0, 4 - (float)scroll.pos);
     in.y1 = in.y0 + 10000;
@@ -1749,15 +1831,15 @@ static void SidebarView(Ui& ui, Rect r) {
         if (!g_bookmarks.n) ui.Text(in.CutTop(24).Inset(30, 0), L"Ctrl+D adds this folder", {Font::Text, 11.5f}, th.faint);
         for (int i = 0; i < g_bookmarks.n; i++) {
             const wchar_t *p = g_bookmarks[i], *s = wcsrchr(p, L'\\');
-            PlaceRow(ui, in.CutTop(24), 5000 + i, s && s[1] ? s + 1 : p, p, icon::Folder, nullptr);
+            PlaceRow(ui, in.CutTop(24), 5000 + i, s && s[1] ? s + 1 : p, p, icon::Folder, nullptr, row++ == at);
         }
     }
     ui.Section(in.CutTop(26), L"Drives", icon::Drive, g_open_drives);
     if (g_open_drives) for (int i = 0; i < g_places.n; i++)
-        if (g_places[i].drive) PlaceRow(ui, in.CutTop(32), 100 + i, g_places[i].name, g_places[i].path, g_places[i].icon, &g_places[i]);
+        if (g_places[i].drive) PlaceRow(ui, in.CutTop(32), 100 + i, g_places[i].name, g_places[i].path, g_places[i].icon, &g_places[i], row++ == at);
     ui.Section(in.CutTop(26), L"Places", icon::Home, g_open_places);
     if (g_open_places) for (int i = 0; i < g_places.n; i++)
-        if (!g_places[i].drive) PlaceRow(ui, in.CutTop(24), 100 + i, g_places[i].name, g_places[i].path, g_places[i].icon, nullptr);
+        if (!g_places[i].drive) PlaceRow(ui, in.CutTop(24), 100 + i, g_places[i].name, g_places[i].path, g_places[i].icon, nullptr, row++ == at);
     ui.EndScroll(r, ui.MakeId(1), content, scroll);
     ui.PopId();
 }
@@ -2214,14 +2296,22 @@ static void ListKeys(Ui& ui, Tab& t) {
     if (s.size() && s[0] > ' ') { ui.Focus(FilterId(t), t.filter.len, -1); }
 }
 
+// Commands for the folder are fine from the sidebar; those for the files in it are not, since the cursor is elsewhere.
+static bool FromSidebar(const CmdInfo& c) {
+    if (!(c.when & (FilesOnly | BinOnly))) return true;
+    for (Cmd k : {cPath, cBack, cForward, cRefresh, cBookmark, cFilter, cSearch}) if (c.id == k) return true;
+    return false;
+}
 static void Shortcuts(Ui& ui) {
     if (ui.MouseButton(3)) Exec(ui, cBack);
     if (ui.MouseButton(4)) Exec(ui, cForward);
+    bool side = g_side_keys;        // then keys that act on files must not reach them
+    if (side) SideKeys(ui);
     bool typing = ui.Typing();
     bool numpad = false;
     for (const CmdInfo& c : kCmds) {
         if (!c.vk || (typing && c.when & NotTyping)) continue;
-        if (!Allowed(c, Cur())) continue;
+        if (!Allowed(c, Cur()) || (side && !FromSidebar(c))) continue;
         if (!ui.Key(c.vk, c.mods) && !(c.vk2 && ui.Key(c.vk2, c.mods))) continue;
         numpad |= c.vk == VK_ADD;
         Exec(ui, c.id);
@@ -2229,12 +2319,17 @@ static void Shortcuts(Ui& ui) {
     }
     for (auto& k : kMoreKeys) {
         const CmdInfo& c = *FindCmd(k.c);
-        if ((typing && c.when & NotTyping) || !Allowed(c, Cur()) || !ui.Key(k.vk, k.mods)) continue;
+        if ((typing && c.when & NotTyping) || !Allowed(c, Cur()) || (side && !FromSidebar(c)) || !ui.Key(k.vk, k.mods)) continue;
         numpad |= k.vk == VK_MULTIPLY;
         Exec(ui, k.c);
         if (!g_focus->tabs.n) return;
     }
     if (!typing) for (int i = 0; i < 9; i++) if (ui.Key('1' + i, ModCtrl)) g_focus->active = i == 8 ? g_focus->tabs.n - 1 : Min(i, g_focus->tabs.n - 1);
+    if (side) {
+        Str s = ui.Typed();         // typing filters, from here too
+        if (g_side_keys && Cur().kind == Kind::Files && s.size() && s[0] > ' ') { g_side_keys = false; ui.Focus(FilterId(Cur()), Cur().filter.len, -1); }
+        return;
+    }
     if (Cur().kind == Kind::Files && !numpad) ListKeys(ui, Cur());
 }
 
@@ -2556,7 +2651,7 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
         Rect foot = r.CutBottom(25);
         if (t.kind == Kind::Files) {
             if (ui.ModsDown() & ModCtrl) if (float w = ui.Wheel(r)) SetZoom(ui, t, t.zoom + (w > 0 ? 1 : -1));
-            FilesView(ui, r, t, p == g_focus);
+            FilesView(ui, r, t, p == g_focus && !g_side_keys);
             // What the rows did not take is the folder itself.
             if (p->tabs.n && &Cur(p) == &t && ui.Interact(ui.MakeId(L"rest"), r).right_clicked) { SetFocus(ui, p); WindowsMenu(ui, true, ui.mouse); }
             // Holding files near the top or bottom scrolls.
@@ -2564,7 +2659,7 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
                 float edge = ui.mouse.y < r.y0 + 44 ? -1.0f : ui.mouse.y > r.y1 - 24 ? 1.0f : 0.0f;
                 if (edge != 0) { t.scroll.target += edge * 500 * ui.dt; ui.Redraw(); }
             }
-        } else if (t.kind == Kind::Million) MillionView(ui, r, t, p == g_focus);
+        } else if (t.kind == Kind::Million) MillionView(ui, r, t, p == g_focus && !g_side_keys);
         else GalleryView(ui, r, t);
         if (&Cur(p) == &t) {
             Footer(ui, foot, t);
@@ -2860,7 +2955,7 @@ static void Frame(Ui& ui) {
     ui.Fill(all, ui.theme.panel);
     if (g_fbar && !tool) ShortcutBar(ui, all.CutBottom(26));
     OpBars(ui, all);
-    if (g_side && all.W() > 620) {
+    if (g_side && all.W() > kSideMin) {
         Rect s = all.CutLeft(g_side_w);
         Rect line = all.CutLeft(1);
         ui.Splitter({line.x0 - 3, line.y0, line.x1 + 3, line.y1}, ui.MakeId(L"side"), g_side_w, 150, 340);
