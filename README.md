@@ -63,7 +63,9 @@ under the cursor if nothing is marked.
 | F2, F5, Del | Rename, refresh (also Ctrl+R), delete to the Recycle Bin |
 | Ctrl+Shift+N, Ctrl+E, Alt+P | New folder, edit, inspector |
 | Space, Ctrl+A, Ctrl+Shift+A, Num + | Mark, mark all, invert, mark by pattern |
-| Ctrl+M | Mark what is new or changed compared with the other pane |
+| Ctrl+M, Ctrl+Shift+M | Mark what is new or changed compared with the other pane; sync the two panes |
+| Ctrl+Shift+R, or F2 with several marked | Rename them together |
+| Ctrl+Shift+D | Find duplicates in this folder and below |
 | Ctrl+Shift+S | Add up folder sizes: the marked folders, or all of them |
 | Ctrl+P, Ctrl+L | Go to a folder, edit the path (also F4, Alt+D) |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab | New, close, reopen, next tab |
@@ -109,6 +111,18 @@ are read again when you come back to the window, or with F5. A mounted disc imag
 The Recycle Bin is a place like any other: it lists what was deleted, latest first, with the folder it came from, and can be
 filtered, sorted and marked. Enter restores, Del deletes for good after asking, and the button at the top right empties it. Only bins
 on fixed drives are shown.
+
+**Renaming several items** shows each new name before anything happens. `*` stands for the old name, `##` for a number and
+`{date}` for the day the file was changed. Names may swap places. It only starts when every name can be used.
+
+**Finding duplicates** compares content, not names. Only files of equal size are read. The list keeps sets together, the most
+wasteful first, and "Mark extras" marks all but the oldest of each. Hard links to one file do not count as copies, and
+empty files and files that are only online are left out.
+
+**Sync** compares the folders in the two panes with everything below, and lists what would happen before it does it. Each
+row can be changed with Left, Right, Space and Del. "Both ways" and "Update" never delete; "Mirror" does, to the Recycle Bin
+and only after all copying went well. Replaced files can't be brought back, so it asks first. Links are left out, and so is
+any folder that can't be read, which is never taken for an empty one.
 
 Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that were
 replaced by a copy or move cannot be brought back.
@@ -159,6 +173,7 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `demo/search.cpp` | Query language, searching subfolders |
 | `demo/ignore.cpp` | Git's ignore rules |
 | `demo/copy.cpp` | Copying and moving, links |
+| `demo/tools.cpp`, `demo/tools.inl` | Renaming many items and folder sync: the work, and the views |
 | `demo/drives.cpp` | Drives, eject, Recycle Bin |
 | `demo/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
 | `demo/main.cpp` | Panes, tabs, commands |

@@ -1,6 +1,7 @@
 // The filter's query language, and searching a whole folder tree with it.
-#include "files.h"
+#include "copy.h"
 #include <windows.h>
+#include <bcrypt.h>
 #include <stdio.h>
 
 using namespace fl;
@@ -315,6 +316,14 @@ struct SearchJob {
     ULONGLONG posted;
     u64 scanned;
     bool finished, skipped;
+    bool sorted;                    // the rest is for duplicates
+    struct Span { int at, n; };
+    Arr<Span> spans;                // files of the same size
+    struct Same { u32 id; u64 waste; };
+    Arr<Same> same;                 // files of the same content
+    int next, left, readers, max_readers;
+    u64 read, total;
+    bool dupes;
 
     Query q;
     bool hidden;
@@ -328,6 +337,8 @@ static void Unref(SearchJob* s) {
     if (InterlockedDecrement(&s->refs)) return;
     for (int i = s->head; i < s->dirs.n; i++) free(s->dirs[i].path);
     s->dirs.Free();
+    s->spans.Free();
+    s->same.Free();
     FreeMsg(s->out);
     FreeIgnores(s->ignores);
     free(s);
@@ -347,9 +358,155 @@ static void Send(SearchJob* s, bool truncated) {        // with the lock held
     m->done = s->finished;
     m->truncated = truncated;
     m->skipped = s->skipped;
+    m->percent = s->total ? (int)(s->read * 100 / s->total) : 0;
     m->ms = float(now.QuadPart - s->start.QuadPart) * 1000 / f.QuadPart;
     s->posted = GetTickCount64();
     PostMsg(m);
+}
+
+// ---------------------------------------------------------------- duplicates
+// Only files of the same size are read, and most of those differ within the first few kilobytes. The rest is read once,
+// and its SHA-256 compared.
+struct Digest { int item; u8 hash[32]; u64 id; u32 volume; };
+constexpr u32 kHead = 16 << 10;
+
+static void Progress(SearchJob* s) {        // without the files collected so far
+    SearchMsg* keep = s->out;
+    s->out = nullptr;
+    Send(s, false);
+    s->out = keep;
+}
+
+static bool ReadDigest(SearchJob* s, const Entry& e, Digest& d, bool whole, u8* buf, u32 cap) {
+    wchar_t p[kMaxPath * 2 + 16];
+    AcquireSRWLockShared(&s->lock);
+    int n = _snwprintf_s(p, _TRUNCATE, L"%s%.*s", s->root, (int)e.len, s->out->names.data + e.name);
+    ReleaseSRWLockShared(&s->lock);
+    HANDLE f = n < 0 ? INVALID_HANDLE_VALUE : CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, whole ? FILE_FLAG_SEQUENTIAL_SCAN : 0, nullptr);
+    if (f == INVALID_HANDLE_VALUE) return false;
+    BY_HANDLE_FILE_INFORMATION info;
+    bool ok = GetFileInformationByHandle(f, &info) && ((u64)info.nFileSizeHigh << 32 | info.nFileSizeLow) == e.size;
+    d.id = (u64)info.nFileIndexHigh << 32 | info.nFileIndexLow;
+    d.volume = info.dwVolumeSerialNumber;
+    BCRYPT_HASH_HANDLE h = nullptr;
+    ok = ok && BCryptCreateHash(BCRYPT_SHA256_ALG_HANDLE, &h, nullptr, 0, nullptr, 0, 0) >= 0;
+    u64 left = whole ? e.size : Min(e.size, (u64)kHead);
+    while (ok && left && !s->cancel) {
+        DWORD got = 0;
+        ok = ReadFile(f, buf, (DWORD)Min(left, (u64)cap), &got, nullptr) && got && BCryptHashData(h, buf, got, 0) >= 0;
+        left -= got;
+        if (whole) InterlockedAdd64((volatile LONG64*)&s->read, got);
+    }
+    ok = ok && !left && BCryptFinishHash(h, d.hash, sizeof d.hash, 0) >= 0;
+    if (h) BCryptDestroyHash(h);
+    CloseHandle(f);
+    return ok;
+}
+
+// Keeps the digests that occur more than once, next to each other.
+static void KeepEqual(Arr<Digest>& a) {
+    Sort(a.data, a.n, [](const Digest& x, const Digest& y) { return memcmp(x.hash, y.hash, 32) < 0; });
+    int keep = 0;
+    for (int i = 0, j; i < a.n; i = j) {
+        for (j = i + 1; j < a.n && !memcmp(a[i].hash, a[j].hash, 32);) j++;
+        if (j - i > 1) for (int k = i; k < j; k++) a[keep++] = a[k];
+    }
+    a.n = keep;
+}
+
+static void FinishDupes(SearchJob* s) {      // with the lock held
+    SearchMsg* m = s->out;
+    s->out = (SearchMsg*)calloc(1, sizeof(SearchMsg));
+    if (!s->out) abort();
+    // The groups that waste the most come first.
+    Sort(s->same.data, s->same.n, [](const SearchJob::Same& a, const SearchJob::Same& b) { return a.waste != b.waste ? a.waste > b.waste : a.id < b.id; });
+    Arr<u32> place;
+    place.Grow(s->same.n + 1);
+    for (int i = 0; i < s->same.n; i++) place[s->same[i].id] = i + 1;
+    if (m) for (Entry e : m->items) if (e.group) {
+        const wchar_t* n = m->names.data + e.name;
+        e.name = (u32)s->out->names.n;
+        e.group = place[e.group];
+        memcpy(s->out->names.Grow(e.len), n, e.len * sizeof(wchar_t));
+        s->out->items.Push(e);
+    }
+    place.Free();
+    if (m) { m->kind = MsgKind::Search; FreeMsg(m); }
+    s->finished = true;
+    Send(s, false);
+}
+
+static void FindDupes(SearchJob* s) {
+    AcquireSRWLockExclusive(&s->lock);
+    if (!s->sorted) {
+        s->sorted = true;
+        s->max_readers = ThreadsFor(s->root);
+        if (s->out) {
+            Arr<Entry>& a = s->out->items;
+            Sort(a.data, a.n, [](const Entry& x, const Entry& y) { return x.size != y.size ? x.size > y.size : x.name < y.name; });
+            for (int i = 0, j; i < a.n; i = j) {
+                for (j = i + 1; j < a.n && a[j].size == a[i].size;) j++;
+                if (j - i > 1) { s->spans.Push({i, j - i}); s->total += a[i].size * (j - i); }
+            }
+        }
+        s->left = s->spans.n;
+        if (!s->left) FinishDupes(s);
+    }
+    bool join = s->readers < s->max_readers && s->spans.n;
+    s->readers += join;
+    ReleaseSRWLockExclusive(&s->lock);
+    if (!join) return;
+
+    constexpr u32 kChunk = 1 << 20;
+    u8* buf = (u8*)malloc(kChunk);
+    if (!buf) abort();
+    Arr<Digest> a;
+    for (;;) {
+        AcquireSRWLockExclusive(&s->lock);
+        int i = s->next++;
+        bool stop = i >= s->spans.n || s->cancel;
+        SearchJob::Span span = stop ? SearchJob::Span{} : s->spans[i];
+        Entry* files = stop ? nullptr : s->out->items.data + span.at;       // each span belongs to one thread, and nothing is added any more
+        ReleaseSRWLockExclusive(&s->lock);
+        if (stop) break;
+        u64 size = files[0].size;
+        a.Clear();
+        for (int k = 0; k < span.n && !s->cancel; k++) {
+            Digest d{};
+            d.item = k;
+            if (ReadDigest(s, files[k], d, false, buf, kChunk)) a.Push(d);
+        }
+        // Several names for one file take no extra space.
+        Sort(a.data, a.n, [](const Digest& x, const Digest& y) { return x.volume != y.volume ? x.volume < y.volume : x.id != y.id ? x.id < y.id : x.item < y.item; });
+        int keep = 0;
+        for (int k = 0; k < a.n; k++) if (!keep || a[k].volume != a[keep - 1].volume || a[k].id != a[keep - 1].id) a[keep++] = a[k];
+        a.n = keep;
+        KeepEqual(a);
+        int skipped = span.n - (size > kHead ? a.n : 0);
+        InterlockedAdd64((volatile LONG64*)&s->read, (LONG64)(size * skipped));
+        if (size > kHead) {
+            keep = 0;
+            for (int k = 0; k < a.n && !s->cancel; k++) {
+                if (ReadDigest(s, files[a[k].item], a[k], true, buf, kChunk)) a[keep++] = a[k];
+                if (GetTickCount64() - s->posted > 100) { AcquireSRWLockExclusive(&s->lock); Progress(s); ReleaseSRWLockExclusive(&s->lock); }
+            }
+            a.n = keep;
+            KeepEqual(a);
+        }
+        AcquireSRWLockExclusive(&s->lock);
+        if (!s->cancel) {
+            for (int k = 0; k < a.n; k++) {
+                if (!k || memcmp(a[k].hash, a[k - 1].hash, 32)) s->same.Push({(u32)s->same.n + 1, 0});
+                else s->same[s->same.n - 1].waste += size;
+                files[a[k].item].group = (u32)s->same.n;
+            }
+            if (!--s->left) FinishDupes(s);
+            else if (GetTickCount64() - s->posted > 100) Progress(s);
+        }
+        ReleaseSRWLockExclusive(&s->lock);
+    }
+    a.Free();
+    free(buf);
 }
 
 static DWORD WINAPI SearchThread(void* ctx) {
@@ -401,7 +558,8 @@ static DWORD WINAPI SearchThread(void* ctx) {
                     sub[pn + n + 1] = 0;
                     subs.Push({sub, nullptr});
                 }
-                if (MatchItem(s->q, e, {rel, pn + n}, pn, folder) < 0) continue;
+                if (s->dupes && (e.dir || !e.size || e.cloud || d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                if (!s->dupes && MatchItem(s->q, e, {rel, pn + n}, pn, folder) < 0) continue;
                 e.name = (u32)names.n;
                 memcpy(names.Grow(int(pn + n)), rel, (pn + n) * sizeof(wchar_t));
                 items.Push(e);
@@ -451,10 +609,13 @@ static DWORD WINAPI SearchThread(void* ctx) {
                 memcpy(s->out->items.Grow(items.n), items.data, items.n * sizeof(Entry));
                 s->found += items.n;
             }
-            bool full = s->found >= kMaxFound;
-            s->finished = !s->pending || full;
-            if (s->finished || GetTickCount64() - s->posted > 60) Send(s, full);
-            if (full) s->cancel = 1;
+            if (s->dupes) { if (GetTickCount64() - s->posted > 60) Progress(s); }
+            else {
+                bool full = s->found >= kMaxFound;
+                s->finished = !s->pending || full;
+                if (s->finished || GetTickCount64() - s->posted > 60) Send(s, full);
+                if (full) s->cancel = 1;
+            }
         }
         bool wake = subs.n || !s->pending || s->cancel;
         ReleaseSRWLockExclusive(&s->lock);
@@ -463,17 +624,19 @@ static DWORD WINAPI SearchThread(void* ctx) {
     subs.Free();
     items.Free();
     names.Free();
+    if (s->dupes && !s->cancel) FindDupes(s);
     Unref(s);
     return 0;
 }
 
-SearchJob* StartSearch(u32 tab, u32 gen, const wchar_t* path, const Query& q, bool hidden, bool ignored) {
+static SearchJob* Start(u32 tab, u32 gen, const wchar_t* path, const Query& q, bool hidden, bool ignored, bool dupes) {
     SearchJob* s = (SearchJob*)calloc(1, sizeof(SearchJob));
     wchar_t* first = (wchar_t*)calloc(1, sizeof(wchar_t));
     if (!s || !first) abort();
     s->q = q;
     s->hidden = hidden;
     s->ignores = ignored ? nullptr : NewIgnores();
+    s->dupes = dupes;
     s->tab = tab;
     s->gen = gen;
     s->refs = 1;
@@ -492,6 +655,9 @@ SearchJob* StartSearch(u32 tab, u32 gen, const wchar_t* path, const Query& q, bo
     }
     return s;
 }
+
+SearchJob* StartSearch(u32 tab, u32 gen, const wchar_t* path, const Query& q, bool hidden, bool ignored) { return Start(tab, gen, path, q, hidden, ignored, false); }
+SearchJob* StartDupes(u32 tab, u32 gen, const wchar_t* path, bool hidden, bool ignored) { return Start(tab, gen, path, ParseQuery({}), hidden, ignored, true); }
 
 void EndSearch(SearchJob* s) {
     AcquireSRWLockExclusive(&s->lock);      // so that no thread can check the flag and then miss the wake-up

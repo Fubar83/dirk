@@ -179,8 +179,9 @@ UndoSet* NewUndo(Op op, int count) {
     s->count = count;
     return s;
 }
+static bool Folder(const wchar_t* p) { DWORD a = GetFileAttributesW(p); return a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY; }
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id) {
-    set->steps.Push({kind, from ? _wcsdup(from) : nullptr, to ? _wcsdup(to) : nullptr, id});
+    set->steps.Push({kind, from ? _wcsdup(from) : nullptr, to ? _wcsdup(to) : nullptr, id, kind == UndoStep::Move && Folder(from)});
 }
 static void FreeStep(UndoStep& s) { free(s.from); free(s.to); CoTaskMemFree(s.id); }
 void FreeUndo(UndoSet* set) {
@@ -389,10 +390,54 @@ static void TidyBin(OpJob* j) {
     steps.n = keep;
 }
 
+// Makes two folders alike. What gets replaced was agreed to beforehand; a name that has turned up since is asked about.
+static HRESULT SyncOwn(OpJob* j) {
+    Copier& c = j->copy;
+    if (j->asked) { RunOwn(j); return c.hr; }
+    for (const wchar_t* pass : {L"r", L"c"}) {
+        for (const wchar_t* p = j->paths.data; *p && !c.stop;) {
+            const wchar_t *from = p + wcslen(p) + 1, *to = from + wcslen(from) + 1;
+            if (*p == *pass) AddCopy(c, from, to);
+            p = to + wcslen(to) + 1;
+        }
+        RunOwn(j);
+        if (*pass == 'r' && c.clash.n && !c.stop && !c.hr) {
+            j->asked = true;
+            j->how = Clash::Replace;
+            RunOwn(j);
+            j->asked = false;
+        }
+        if (FAILED(c.hr)) break;
+    }
+    return c.hr;
+}
+static HRESULT SyncDelete(OpJob* j, Recorder& rec, bool& aborted) {
+    IFileOperation* op = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
+    if (FAILED(hr)) return hr;
+    hr = op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_ADDUNDORECORD);
+    if (SUCCEEDED(hr)) hr = op->SetOwnerWindow(j->owner);
+    int queued = 0;
+    for (const wchar_t* p = j->paths.data; SUCCEEDED(hr) && *p;) {
+        const wchar_t *from = p + wcslen(p) + 1, *to = from + wcslen(from) + 1;
+        if (*p == 'd') {
+            IShellItem* it = nullptr;
+            if (FAILED(SHCreateItemFromParsingName(from, nullptr, IID_PPV_ARGS(&it)))) j->copy.gone++;
+            else { hr = op->DeleteItem(it, nullptr); it->Release(); queued++; }
+        }
+        p = to + wcslen(to) + 1;
+    }
+    if (SUCCEEDED(hr) && queued) hr = Finish(op, rec, aborted);
+    op->Release();
+    return hr;
+}
+
 static HRESULT Perform(OpJob* j, Recorder& rec, bool& aborted) {
-    bool bin = j->op == Op::Restore || j->op == Op::Erase, own = bin || j->op == Op::Copy || j->op == Op::Move;
-    HRESULT hr = bin ? FromBin(j) : own ? Transfer(j) : S_OK;
+    bool bin = j->op == Op::Restore || j->op == Op::Erase, own = bin || j->op == Op::Copy || j->op == Op::Move || j->op == Op::RenameAll || j->op == Op::Sync;
+    if (j->op == Op::RenameAll) RenamePairs(j->copy, j->paths.data);
+    HRESULT hr = bin ? FromBin(j) : j->op == Op::Sync ? SyncOwn(j) : j->op == Op::RenameAll ? S_OK : own ? Transfer(j) : S_OK;
     aborted = j->copy.stop && SUCCEEDED(hr);
+    if (j->op == Op::Sync && SUCCEEDED(hr) && !aborted && !j->copy.clash.n && !s_closing) hr = SyncDelete(j, rec, aborted);
     if (FAILED(hr) || aborted || (own && (!j->copy.failed.n || s_closing))) return hr;
     IFileOperation* op = nullptr;
     hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
@@ -529,7 +574,8 @@ static DWORD WINAPI OpThread(void* ctx) {
     if (!m->clashes) {
         if (!j->undo && (j->op == Op::Restore || j->op == Op::Erase)) TidyBin(j);
         // Links into a folder that was moved or renamed would lead nowhere now.
-        if (!c.crossed) for (UndoStep& s : j->set->steps) if (s.kind == UndoStep::Move) AddRelink(c, s.to, s.from);
+        if (j->op == Op::RenameAll) RelinkRenamed(c, *j->set);
+        else if (!c.crossed) for (UndoStep& s : j->set->steps) if (s.kind == UndoStep::Move) AddRelink(c, s.to, s.from);
         j->asked = false;
         c.stop = 0;
         if (c.folders.n) RunOwn(j);

@@ -4,7 +4,7 @@
 
 constexpr int kMaxPath = 1024;
 
-enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject };
+enum class MsgKind : fl::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync };
 struct Msg { MsgKind kind; };
 
 struct Entry {
@@ -19,6 +19,7 @@ struct Entry {
     enum : fl::u8 { NoSize, Sizing, Sized, Partial } sized;     // folders only; Partial = some of it was not readable
     fl::u8 rank;        // how well it fits the filter; lower is better
     fl::u64 size, time;
+    fl::u32 group;      // copies of the same file, in a list of duplicates
 };
 
 struct Listing : Msg {
@@ -35,6 +36,7 @@ struct Listing : Msg {
     bool skipped;       // that search left out what git ignores
     bool bin;           // the Recycle Bin: names are the paths things had, and times when they were deleted
     fl::Arr<fl::u32> real;      // for each item there, where in names its present path starts, ending with a null
+    bool dupes;         // files with the same content; then flat is set as well
     void* watch;        // change notification handle, owned by the receiver
     fl::Str Name(const Entry& e) const { return {names.data + e.name, e.len}; }
     fl::Str Ext(const Entry& e) const { return Name(e).substr(e.ext); }
@@ -55,17 +57,19 @@ struct SearchMsg : Msg {
     fl::u64 scanned;
     bool done, truncated;
     bool skipped;               // something was left out because git ignores it
+    int percent;                // of the reading, when looking for duplicates
     float ms;
 };
 struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; fl::u64 total, free; float used; };    // loose: can be ejected
 struct DrivesMsg : Msg { int n; DriveInfo drives[26]; };
 struct EjectMsg : Msg { wchar_t letter; bool ok, busy; };
-enum class Op : fl::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase };
+enum class Op : fl::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync };
 // How to reverse one finished operation. Reversing it gives another set, which is how redo works.
 struct UndoStep {
     enum Kind : fl::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
     wchar_t *from, *to;             // Restore: from is null and id names the item in the Recycle Bin
     struct _ITEMIDLIST* id;
+    bool dir;                       // for a Move: from is a folder
 };
 struct UndoSet { Op op; int count; int replaced; fl::Arr<UndoStep> steps; };   // replaced: files overwritten for good
 enum class Turn : fl::u8 { First, Undo, Redo };
@@ -134,6 +138,8 @@ Ignore Ignored(const Rules* r, fl::Str path, size_t name_at, bool dir);
 struct SearchJob;
 SearchJob* StartSearch(fl::u32 tab, fl::u32 gen, const wchar_t* path, const Query& q, bool hidden, bool ignored);
 void EndSearch(SearchJob* s);
+// The same, for files with equal content. The matches come all at once at the end, with those that take the most space first.
+SearchJob* StartDupes(fl::u32 tab, fl::u32 gen, const wchar_t* path, bool hidden, bool ignored);
 
 void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn col, bool asc, fl::Arr<int>& view);
 
@@ -143,6 +149,30 @@ struct SizeBatch;
 SizeBatch* StartSizes(const Listing& l, const fl::Arr<int>& items, fl::u32 id);
 void EndSizes(SizeBatch* b);                    // cancels it if it is still running
 void FillSizes(Listing& l, bool running);       // running: folders without a total yet are still being added up
+
+// Compares two folders and everything below them. Links, and what is both hidden and a system file, are left out.
+struct SyncRow {
+    fl::u32 name;       // the path relative to both folders, in SyncMsg::names, ending with a null
+    int len;
+    bool dir;           // everything in it, too
+    enum State : fl::u8 { LeftOnly, RightOnly, LeftNewer, RightNewer, Differ, Mismatch } state;     // Differ: from the same moment; Mismatch: a file and a folder
+    enum Act : fl::u8 { Skip, ToRight, ToLeft, Remove } act;
+    fl::u64 size[2], time[2];
+};
+struct SyncMsg : Msg {
+    fl::u32 id;
+    bool done, failed;                  // failed: one of the folders can't be read at all
+    int same, links, unread;            // equal files; links left out; folders left out because they could not be read
+    fl::u64 scanned;
+    fl::Arr<SyncRow> rows;
+    fl::Arr<wchar_t> names;
+    fl::Str Name(const SyncRow& r) const { return {names.data + r.name, (size_t)r.len}; }
+};
+struct SyncJob;
+SyncJob* StartSync(fl::u32 id, const wchar_t* left, const wchar_t* right);      // posts SyncMsgs until one says done
+void EndSync(SyncJob* s);
+enum class SyncMode : fl::u8 { Both, UpdateRight, MirrorRight, UpdateLeft, MirrorLeft };
+void PlanSync(SyncMsg& m, SyncMode mode);       // sets what to do with each row
 
 // Drives. A loose one is never watched for changes, since that would keep it from being ejected, by us or anyone.
 int FixedDrives(DriveInfo (&out)[26]);
@@ -159,6 +189,7 @@ bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]);      // the file 
 void RequestImage(fl::u64 key, const wchar_t* path, int px, bool thumbnail);
 void LoadPreview(fl::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
+// RenameAll takes pairs of paths, old and new. Sync takes threes: "c" to copy, "r" to replace or "d" to delete, then from and to.
 // Copies and moves are done here, see copy.h; what needs more rights or is in use goes to Windows, like all other operations.
 OpJob* StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
 OpJob* StartUndo(HWND__* owner, UndoSet* set, Turn turn);           // takes over set

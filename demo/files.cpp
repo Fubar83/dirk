@@ -171,6 +171,7 @@ void FreeMsg(Msg* m) {
         if (l->watch) FindCloseChangeNotification(l->watch);
     }
     if (m->kind == MsgKind::Search) { ((SearchMsg*)m)->items.Free(); ((SearchMsg*)m)->names.Free(); }
+    if (m->kind == MsgKind::Sync) { ((SyncMsg*)m)->rows.Free(); ((SyncMsg*)m)->names.Free(); }
     if (m->kind == MsgKind::Image) free(((ImageMsg*)m)->px);
     if (m->kind == MsgKind::Preview) { ((PreviewMsg*)m)->text.Free(); ((PreviewMsg*)m)->lines.Free(); }
     if (m->kind == MsgKind::Done) { FreeUndo(((DoneMsg*)m)->back); FreeUndo(((DoneMsg*)m)->rest); }
@@ -220,6 +221,7 @@ void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn
             k |= (u64)e.rank << 56;
         }
         if (!e.dir) k |= 1ull << 48;            // folders first, whatever the direction
+        if (l.dupes) k = e.group;
         keys.Push({k, i});
     }
     Sort(keys.data, keys.n, [&](const Key& ka, const Key& kb) {

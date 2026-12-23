@@ -42,5 +42,5 @@ target_link_libraries(flint PUBLIC d3d11 dxgi dcomp dwrite dwmapi user32 gdi32 i
 target_link_options(flint PUBLIC
   $<$<CONFIG:Release>:/LTCG /OPT:REF /OPT:ICF /INCREMENTAL:NO /ENTRY:flint_entry /MERGE:.pdata=.rdata /MERGE:_RDATA=.rdata /MERGE:.CRT=.rdata /NODEFAULTLIB:libucrt.lib /DEFAULTLIB:ucrt.lib /DEFAULTLIB:libvcruntime.lib /DEFAULTLIB:libcmt.lib>)
 
-add_executable(flint_demo WIN32 demo/main.cpp demo/files.cpp demo/search.cpp demo/ignore.cpp demo/shell.cpp demo/copy.cpp demo/drives.cpp demo/files.h demo/copy.h demo/app.manifest)
-target_link_libraries(flint_demo PRIVATE flint shell32 ole32 psapi version cfgmgr32)
+add_executable(flint_demo WIN32 demo/main.cpp demo/files.cpp demo/search.cpp demo/ignore.cpp demo/shell.cpp demo/copy.cpp demo/drives.cpp demo/tools.cpp demo/files.h demo/copy.h demo/app.manifest)
+target_link_libraries(flint_demo PRIVATE flint shell32 ole32 psapi version cfgmgr32 bcrypt)

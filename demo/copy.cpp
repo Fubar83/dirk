@@ -442,7 +442,7 @@ static DWORD WINAPI CopyThread(void* ctx) {
 }
 
 // Several files at once is much faster on an SSD or a network, and much slower where a disk head has to move.
-static int ThreadsFor(const wchar_t* path) {
+int ThreadsFor(const wchar_t* path) {
     wchar_t root[kMaxPath], vol[64];
     SYSTEM_INFO si;
     GetSystemInfo(&si);
@@ -614,17 +614,51 @@ void ResolveCopy(Copier& c, Clash how) {
     RunCopy(c);
 }
 
-void AddRelink(Copier& c, const wchar_t* was, const wchar_t* now) {
+static void Relink(Copier& c, const wchar_t* was, const wchar_t* now, bool look) {
     wchar_t *a = Long(was), *b = Long(now);
     DWORD at = Attr(b);
     if (at != INVALID_FILE_ATTRIBUTES && at & FILE_ATTRIBUTE_DIRECTORY && !LinkAt(b)) {
         wchar_t* real = RealParent(a);
         c.roots.Push({_wcsdup(was), Plain(real), _wcsdup(now)});
         free(real);
-        c.folders.Push({CopyTask::Relink, true, false, true, -1, 0, 0, b, nullptr});
-        c.scanning++;
+        if (look) { c.folders.Push({CopyTask::Relink, true, false, true, -1, 0, 0, b, nullptr}); c.scanning++; }
+        else free(b);
     } else free(b);
     free(a);
+}
+void AddRelink(Copier& c, const wchar_t* was, const wchar_t* now) { Relink(c, was, now, true); }
+
+// Folders that swap names go through a temporary one, and a folder may be renamed after what is in it. So first find out
+// where each was before all of this and where it is now. Every folder is then looked into once: a second look would take
+// a link that is right already for an old one.
+void RelinkRenamed(Copier& c, const UndoSet& set) {
+    struct Net { wchar_t *was, *now; int was_n, now_n; };
+    Arr<Net> net;
+    auto within = [](const wchar_t* dir, int n, const wchar_t* p, int pn) {
+        return n <= pn && (!p[n] || p[n] == '\\') && FoldCase(dir[n - 1]) == FoldCase(p[n - 1]) && !_wcsnicmp(dir, p, n);
+    };
+    for (const UndoStep& s : set.steps) {
+        if (s.kind != UndoStep::Move || !s.dir) continue;
+        int was_n = (int)wcslen(s.to), best = -1;
+        for (int i = 0; i < net.n; i++) if (within(net[i].now, net[i].now_n, s.to, was_n) && (best < 0 || net[i].now_n > net[best].now_n)) best = i;
+        wchar_t* was = best < 0 ? _wcsdup(s.to) : Glue(net[best].was, s.to + net[best].now_n);
+        bool known = best >= 0 && net[best].now_n == was_n;
+        for (Net& e : net) if (within(s.to, was_n, e.now, e.now_n)) {
+            wchar_t* now = Glue(s.from, e.now + was_n);
+            free(e.now);
+            e.now = now;
+            e.now_n = (int)wcslen(now);
+        }
+        if (known) free(was);
+        else net.Push({was, _wcsdup(s.from), (int)wcslen(was), (int)wcslen(s.from)});
+    }
+    for (int i = 0; i < net.n; i++) {
+        bool inner = false;
+        for (int k = 0; k < net.n && !inner; k++) inner = net[k].now_n < net[i].now_n && within(net[k].now, net[k].now_n, net[i].now, net[i].now_n);
+        Relink(c, net[i].was, net[i].now, !inner);
+    }
+    for (Net& e : net) { free(e.was); free(e.now); }
+    net.Free();
 }
 
 int CountLinks(const wchar_t* folder) {

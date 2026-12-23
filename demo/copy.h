@@ -43,6 +43,9 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to);    // for a mov
 void RunCopy(Copier& c);
 void ResolveCopy(Copier& c, Clash how);
 void AddRelink(Copier& c, const wchar_t* was, const wchar_t* now);  // repairs links into a folder that has moved
+void RelinkRenamed(Copier& c, const UndoSet& set);                  // the same for moves that build on each other
+int ThreadsFor(const wchar_t* path);      // how many make sense: one for a hard disk
+void RenamePairs(Copier& c, const wchar_t* paths);         // pairs of the old and the new path, within one folder each
 bool EraseTree(const wchar_t* path);     // deletes for good, never following a link
 int CountLinks(const wchar_t* folder);
 void FreeCopy(Copier& c);
