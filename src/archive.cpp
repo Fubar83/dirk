@@ -317,9 +317,7 @@ static void ZipName(const u8* p, int n, bool utf8, Arr<wchar_t>& out) {
     if (!k) k = MultiByteToWideChar(CP_OEMCP, 0, (const char*)p, n, out.data, n);      // before there was a flag for UTF-8, not all programs that used it said so
     out.n = k;
 }
-struct ZipRec { u32 at, item; u16 flags; u64 off, size, packed; };       // at: its record in the list. item: 0 if its name is of no use
-struct ZipMap { Arr<u8> list, comment; Arr<ZipRec> recs; u64 begin; };      // begin: where the list is in the file
-static ArcError ListZip(Archive& a, Bytes& f, ZipMap* map = nullptr) {
+static ArcError ListZip(Archive& a, Bytes& f) {
     // The end holds the way to the list. A comment may follow it.
     u32 tail = (u32)Min(f.size, (u64)65557 + 20);
     if (tail < 22) return ArcError::NotOne;
@@ -336,7 +334,6 @@ static ArcError ListZip(Archive& a, Bytes& f, ZipMap* map = nullptr) {
         if (f.Read(at, b, 56) != 56 || U32(b) != 0x06064B50) { at = end >= 76 ? end - 76 : 0; if (f.Read(at, b, 56) != 56) b[0] = 0; }
         if (U32(b) == 0x06064B50) { end = at; count = U64(b + 32); size = U64(b + 40); off = U64(b + 48); }
     }
-    if (map && U16(t + e + 20)) memcpy(map->comment.Grow(U16(t + e + 20)), t + e + 22, U16(t + e + 20));
     free(t);
     if (split) return ArcError::Odd;
     if (size > end || size > 1u << 30) return ArcError::Damaged;
@@ -390,9 +387,7 @@ static ArcError ListZip(Archive& a, Bytes& f, ZipMap* map = nullptr) {
         bool dir = name.n && (name[name.n - 1] == '/' || (name[name.n - 1] == '\\' && !v.size));
         if (!v.size && !(made >> 8) && attr & FILE_ATTRIBUTE_DIRECTORY) dir = true;
         v.link = !dir && made >> 8 == 3 && (attr >> 16 & 0xF000) == 0xA000;
-        u32 i = Enter(a, {name.data, (size_t)name.n}, dir);
-        if (map) map->recs.Push({u32(p - c), i, v.flags, v.off, v.size, v.packed});
-        if (i) {
+        if (u32 i = Enter(a, {name.data, (size_t)name.n}, dir)) {
             Item& it = a.items[i];
             Item was = it;
             it = v;
@@ -408,7 +403,6 @@ static ArcError ListZip(Archive& a, Bytes& f, ZipMap* map = nullptr) {
     }
     a.cut = nth < count && nth != (count & 0xFFFF);
     name.Free();
-    if (map) { map->begin = list; if (size) memcpy(map->list.Grow((int)size), c, (size_t)size); }
     free(c);
     return ArcError::None;
 }
@@ -1241,8 +1235,6 @@ void ListArchive(Listing* l) {
     const Archive& a = *s.a;
     l->direct = a.kind == Kind::Zip;
     l->truncated = a.cut;
-    size_t end = wcslen(a.file);
-    l->editable = l->direct && !a.cut && !_wcsicmp(a.file, a.key) && end > 4 && wcscmp(a.file + end - 4, L".001");       // not one inside another
     auto add = [&](u32 i) {
         const Item& x = a.items[i];
         wchar_t buf[kMaxPath];

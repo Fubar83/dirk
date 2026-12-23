@@ -1,4 +1,4 @@
-// Archives as folders. A path may go on inside an archive: C:\a.zip\sub\b.txt, or C:\a.zip\inner.7z\c.txt.
+// Archives as folders, read only, and making zip files. A path may go on inside an archive: C:\a.zip\sub\b.txt, or C:\a.zip\inner.7z\c.txt.
 // Zip files are read here. For everything else Windows has a library of its own, archiveint.dll, which is libarchive.
 // It has no passwords for 7z; seven.cpp takes that layer off first.
 #pragma once
@@ -9,7 +9,7 @@ enum class ArcError : haft::u8 {
     NoCrypt,                                    // has a password, in a format where that is not supported
     Damaged, Odd,                               // Odd: packed in an unknown way
     Stopped, Full, Write,                       // Full: the drive it goes to. Write: that can't be written to
-    Fixed, Taken, Changed, Busy, Empty          // for changes. Fixed: only zip files can be changed. Taken: the name. Changed: by someone else. Busy: in use, or write protected
+    Taken, Empty                                // for a new one. Taken: the name. Empty: nothing could be read
 };
 
 bool IsArchive(haft::Str name, bool any = false);     // by its extension. any: also files that are archives underneath, such as docx and jar
@@ -34,22 +34,13 @@ ArcError UnpackTemp(const wchar_t* paths, haft::Arr<wchar_t>& outs, wchar_t (&lo
 void FetchPacked(const wchar_t* path);           // the same for one file, in the background. Posts a PackedMsg
 haft::u64 PackedSize(const wchar_t* paths, wchar_t (&locked)[kMaxPath], int& files);        // once unpacked. locked: set if a password is missing
 
-// Changes to zip files. Each is finished or did not happen; until then the zip stays as it was.
+// A new zip file. It gets its name when it is complete.
 struct Packing {
     volatile long *stop, *scanning;
     volatile long long *bytes, *total, *files, *of;
-    Clash how;                                  // for names that are taken
-    int clashes, skipped;                       // how many are; how many of those stayed out
     int unread, links, gone;                    // left out: what could not be read; links; paths that lead nowhere
-    bool changed;
-    wchar_t locked[kMaxPath], undo[kMaxPath];   // undo: a file for ReverseZip, or empty if there was no room for one
 };
 ArcError MakeZip(const wchar_t* paths, const wchar_t* zip, Packing& p);     // with the password set for it, if there is one
-ArcError AddToZip(const wchar_t* paths, const wchar_t* folder, bool ask, Packing& p);      // folder: the zip or a folder in it. ask: do nothing if there are clashes
-ArcError DeleteFromZip(const wchar_t* paths, Packing& p);
-ArcError RenameInZip(const wchar_t* path, const wchar_t* name, Packing& p);
-ArcError FolderInZip(const wchar_t* path, Packing& p);
-ArcError ReverseZip(const wchar_t* zip, const wchar_t* undo, Packing& p);
 void CleanTemp(bool end);                       // what this program unpacked for others, or at the start, what earlier ones left behind
 
 struct Bytes {
