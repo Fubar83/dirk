@@ -1,0 +1,643 @@
+#include "copy.h"
+#include <windows.h>
+#include <winioctl.h>
+#include <stdio.h>
+
+using namespace fl;
+
+// --------------------------------------------------------------------- paths
+// Everything in here works on \\?\ paths, which have no length limit; steps for undo are written without the prefix.
+static wchar_t* Glue(const wchar_t* a, const wchar_t* b, const wchar_t* c = L"") {
+    size_t x = wcslen(a), y = wcslen(b), z = wcslen(c);
+    wchar_t* p = (wchar_t*)malloc((x + y + z + 1) * sizeof(wchar_t));
+    if (!p) abort();
+    memcpy(p, a, x * sizeof(wchar_t));
+    memcpy(p + x, b, y * sizeof(wchar_t));
+    memcpy(p + x + y, c, (z + 1) * sizeof(wchar_t));
+    return p;
+}
+static wchar_t* Under(const wchar_t* dir, const wchar_t* name) {
+    size_t n = wcslen(dir);
+    return Glue(dir, n && dir[n - 1] == '\\' ? L"" : L"\\", name);
+}
+static wchar_t* Long(const wchar_t* p) {
+    if (!wcsncmp(p, L"\\\\?\\", 4)) return _wcsdup(p);
+    return p[0] == '\\' && p[1] == '\\' ? Glue(L"\\\\?\\UNC", p + 1) : Glue(L"\\\\?\\", p);
+}
+static wchar_t* Plain(const wchar_t* p) {
+    if (!_wcsnicmp(p, L"\\\\?\\UNC\\", 8)) return Glue(L"\\", p + 7);
+    return _wcsdup(!wcsncmp(p, L"\\\\?\\", 4) ? p + 4 : p);
+}
+// Either path as a prefix: the length matched, or 0.
+static size_t Within(const wchar_t* dir, const wchar_t* p) {
+    size_t n = wcslen(dir);
+    while (n && dir[n - 1] == '\\') n--;
+    return n && !_wcsnicmp(dir, p, n) && (!p[n] || p[n] == '\\') ? n : 0;
+}
+static DWORD Attr(const wchar_t* p) { return GetFileAttributesW(p); }
+static bool Taken(const wchar_t* p) { return Attr(p) != INVALID_FILE_ATTRIBUTES; }
+
+static HANDLE OpenAt(const wchar_t* p, DWORD access, DWORD flags) {
+    return CreateFileW(p, access, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | flags, nullptr);
+}
+// Where p really is, with links and substituted drives resolved. Falls back to p.
+static wchar_t* Real(const wchar_t* p) {
+    wchar_t b[kMaxPath * 2];
+    HANDLE h = OpenAt(p, 0, 0);
+    DWORD n = h == INVALID_HANDLE_VALUE ? 0 : GetFinalPathNameByHandleW(h, b, ARRAYSIZE(b), 0);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return _wcsdup(n && n < ARRAYSIZE(b) ? b : p);
+}
+// The same, but only for the folder it is in, so a link stays itself.
+static wchar_t* RealParent(const wchar_t* p) {
+    wchar_t* dir = _wcsdup(p);
+    wchar_t* slash = wcsrchr(dir, '\\');
+    if (!slash) return dir;
+    slash[1] = 0;
+    wchar_t* real = Real(dir);
+    wchar_t* out = Under(real, p + (slash - dir) + 1);
+    free(dir);
+    free(real);
+    return out;
+}
+
+static bool Surrogate(DWORD attr, DWORD tag) { return attr & FILE_ATTRIBUTE_REPARSE_POINT && IsReparseTagNameSurrogate(tag); }
+static bool Probe(const wchar_t* p, WIN32_FIND_DATAW& d) {
+    HANDLE h = FindFirstFileExW(p, FindExInfoBasic, &d, FindExSearchNameMatch, nullptr, 0);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    FindClose(h);
+    return true;
+}
+static bool LinkAt(const wchar_t* p) {
+    WIN32_FIND_DATAW d;
+    DWORD a = Attr(p);
+    return a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_REPARSE_POINT && Probe(p, d) && Surrogate(d.dwFileAttributes, d.dwReserved0);
+}
+static u64 Stamp(FILETIME t) { return (u64)t.dwHighDateTime << 32 | t.dwLowDateTime; }
+
+template <class F> static bool Each(const wchar_t* dir, F f) {
+    wchar_t* pattern = Under(dir, L"*");
+    WIN32_FIND_DATAW d;
+    HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &d, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    free(pattern);
+    if (h == INVALID_HANDLE_VALUE) return GetLastError() == ERROR_FILE_NOT_FOUND;
+    bool more = true;
+    while (more) {
+        const wchar_t* s = d.cFileName;
+        if (!(s[0] == '.' && (!s[1] || (s[1] == '.' && !s[2])))) f(d);
+        more = FindNextFileW(h, &d);
+    }
+    bool ok = GetLastError() == ERROR_NO_MORE_FILES;
+    FindClose(h);
+    return ok;
+}
+
+bool UniqueName(const wchar_t* path, bool copy, wchar_t (&out)[kMaxPath]) {
+    const wchar_t* name = wcsrchr(path, '\\');
+    const wchar_t* dot = name ? wcsrchr(name, '.') : nullptr;
+    DWORD a = Attr(path);
+    size_t stem = dot && dot > name + 1 && !(a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY) ? dot - path : wcslen(path);
+    for (int i = 1; i < 10000; i++) {
+        wchar_t n[16] = {};
+        if (i > 1) swprintf_s(n, L" (%d)", i);
+        else if (!copy) continue;
+        if (_snwprintf_s(out, _TRUNCATE, L"%.*s%s%s%s", (int)stem, path, copy ? L" - Copy" : L"", n, path + stem) < 0) return false;
+        if (!Taken(out)) return true;
+    }
+    return false;
+}
+
+// --------------------------------------------------------------------- links
+struct Reparse {        // REPARSE_DATA_BUFFER, which only the driver kit declares
+    DWORD tag;
+    WORD size, unused;
+    WORD sub_at, sub_len, print_at, print_len;
+    union {
+        wchar_t junction[1];
+        struct { DWORD flags; wchar_t text[1]; } symlink;
+        BYTE raw[MAXIMUM_REPARSE_DATA_BUFFER_SIZE - 16];
+    };
+};
+
+static bool ReadLink(const wchar_t* p, Reparse& r) {
+    HANDLE h = OpenAt(p, FILE_READ_ATTRIBUTES, FILE_FLAG_OPEN_REPARSE_POINT);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD n;
+    bool ok = DeviceIoControl(h, FSCTL_GET_REPARSE_POINT, nullptr, 0, &r, sizeof r, &n, nullptr);
+    CloseHandle(h);
+    return ok;
+}
+static bool WriteLink(const wchar_t* p, Reparse& r) {
+    HANDLE h = OpenAt(p, GENERIC_WRITE, FILE_FLAG_OPEN_REPARSE_POINT);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    DWORD n;
+    bool ok = DeviceIoControl(h, FSCTL_SET_REPARSE_POINT, &r, r.size + 8, nullptr, 0, &n, nullptr);
+    DWORD err = GetLastError();
+    CloseHandle(h);
+    SetLastError(err);
+    return ok;
+}
+// Turns r into a junction to the plain path target.
+static bool SetJunction(Reparse& r, const wchar_t* target) {
+    size_t n = wcslen(target), sub = n + 4;
+    if ((sub + n + 2) * sizeof(wchar_t) > sizeof r.raw) return false;
+    r = {};
+    r.tag = IO_REPARSE_TAG_MOUNT_POINT;
+    memcpy(r.junction, L"\\??\\", 4 * sizeof(wchar_t));
+    memcpy(r.junction + 4, target, (n + 1) * sizeof(wchar_t));
+    memcpy(r.junction + sub + 1, target, (n + 1) * sizeof(wchar_t));
+    r.sub_len = WORD(sub * sizeof(wchar_t));
+    r.print_at = WORD(r.sub_len + sizeof(wchar_t));
+    r.print_len = WORD(n * sizeof(wchar_t));
+    r.size = WORD(8 + (sub + n + 2) * sizeof(wchar_t));
+    return true;
+}
+// The target as a plain path; null for kinds of link that have none.
+static wchar_t* Target(const Reparse& r, bool& relative) {
+    relative = false;
+    if (r.tag != IO_REPARSE_TAG_MOUNT_POINT && r.tag != IO_REPARSE_TAG_SYMLINK) return nullptr;
+    const wchar_t* text = r.tag == IO_REPARSE_TAG_SYMLINK ? r.symlink.text : r.junction;
+    relative = r.tag == IO_REPARSE_TAG_SYMLINK && r.symlink.flags & 1;
+    size_t n = r.sub_len / sizeof(wchar_t);
+    wchar_t* s = (wchar_t*)malloc((n + 1) * sizeof(wchar_t));
+    if (!s) abort();
+    memcpy(s, text + r.sub_at / sizeof(wchar_t), n * sizeof(wchar_t));
+    s[n] = 0;
+    if (wcsncmp(s, L"\\??\\", 4)) return s;
+    wchar_t* p = !_wcsnicmp(s, L"\\??\\UNC\\", 8) ? Glue(L"\\", s + 7) : _wcsdup(s + 4);
+    free(s);
+    return p;
+}
+// Where a target ends up if it is part of what is copied, else null.
+static wchar_t* Mapped(const Copier& c, const wchar_t* target) {
+    size_t best = 0;
+    const wchar_t* to = nullptr;
+    for (const CopyRoot& r : c.roots) {
+        for (const wchar_t* was : {r.from, r.real}) if (size_t n = Within(was, target); n > best) { best = n; to = r.to; }
+    }
+    return to ? Glue(to, target + best) : nullptr;
+}
+
+// Makes the link again at to. In case of a relative one, its text only stays the same if it still leads to the right place.
+static bool CopyLink(const Copier& c, const wchar_t* from, const wchar_t* to, bool folder) {
+    Reparse r;
+    if (!ReadLink(from, r)) return false;
+    bool relative;
+    wchar_t* target = Target(r, relative);
+    if (!target) {      // some other kind, such as those of WSL: copied as it is
+        HANDLE h = folder ? INVALID_HANDLE_VALUE : CreateFileW(to, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+        if (folder ? !CreateDirectoryW(to, nullptr) : h == INVALID_HANDLE_VALUE) return false;
+        if (WriteLink(to, r)) return true;
+        DWORD err = GetLastError();
+        if (folder) RemoveDirectoryW(to); else DeleteFileW(to);
+        SetLastError(err);
+        return false;
+    }
+    wchar_t* full = nullptr;
+    bool same = false;
+    if (relative) {
+        wchar_t b[kMaxPath * 2];
+        wchar_t* at = Plain(from);
+        if (wchar_t* slash = wcsrchr(at, '\\')) slash[1] = 0;
+        wchar_t* joined = target[0] == '\\' ? _wcsdup(target) : Glue(at, target);
+        DWORD n = GetFullPathNameW(joined, ARRAYSIZE(b), b, nullptr);
+        free(joined);
+        free(at);
+        full = _wcsdup(n && n < ARRAYSIZE(b) ? b : target);
+        // Both ends move together if one item holds them.
+        wchar_t* source = Plain(from);
+        for (const CopyRoot& x : c.roots) same |= Within(x.from, source) && Within(x.from, full);
+        free(source);
+    } else full = _wcsdup(target);
+    wchar_t* moved = Mapped(c, full);
+    const wchar_t* real = moved ? moved : full;
+    bool ok = false;
+    if (r.tag == IO_REPARSE_TAG_SYMLINK) {
+        ok = CreateSymbolicLinkW(to, same ? target : real, (folder ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE);
+        // Without the right to make symbolic links, a junction or the file itself does the same job.
+        if (!ok && GetLastError() == ERROR_PRIVILEGE_NOT_HELD) {
+            if (!folder) ok = CopyFileExW(from, to, nullptr, nullptr, nullptr, COPY_FILE_FAIL_IF_EXISTS);
+            else if (real[0] != '\\') r.tag = IO_REPARSE_TAG_MOUNT_POINT;
+        }
+    }
+    if (r.tag == IO_REPARSE_TAG_MOUNT_POINT) {
+        ok = CreateDirectoryW(to, nullptr);
+        if (ok && !(SetJunction(r, real) && WriteLink(to, r))) {
+            DWORD err = GetLastError();
+            RemoveDirectoryW(to);
+            SetLastError(err);
+            ok = false;
+        }
+    }
+    DWORD err = GetLastError();
+    free(moved);
+    free(full);
+    free(target);
+    SetLastError(err);
+    return ok;
+}
+
+// Points a link that still leads to where its folder used to be at the new place.
+static bool RepairLink(const Copier& c, const wchar_t* p, bool folder) {
+    Reparse r;
+    bool relative;
+    if (!ReadLink(p, r)) return false;
+    wchar_t* target = Target(r, relative);
+    wchar_t* moved = target && !relative ? Mapped(c, target) : nullptr;
+    bool ok = true;
+    if (moved && r.tag == IO_REPARSE_TAG_MOUNT_POINT) ok = SetJunction(r, moved) && WriteLink(p, r);
+    else if (moved) {
+        // Make the new one first, so that a failure loses nothing.
+        wchar_t* fresh = Glue(p, L".flint-new");
+        ok = CreateSymbolicLinkW(fresh, moved, (folder ? SYMBOLIC_LINK_FLAG_DIRECTORY : 0) | SYMBOLIC_LINK_FLAG_ALLOW_UNPRIVILEGED_CREATE) &&
+             (folder ? RemoveDirectoryW(p) : DeleteFileW(p)) && MoveFileExW(fresh, p, 0);
+        free(fresh);
+    }
+    free(moved);
+    free(target);
+    return ok;
+}
+
+// ------------------------------------------------------------------- workers
+static void Lock(Copier& c) { AcquireSRWLockExclusive((SRWLOCK*)&c.lock); }
+static void Unlock(Copier& c) { ReleaseSRWLockExclusive((SRWLOCK*)&c.lock); }
+static void FreeTask(CopyTask& t) { free(t.from); free(t.to); }
+static void Step(Copier& c, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to) {
+    wchar_t *a = Plain(from), *b = to ? Plain(to) : nullptr;
+    Lock(c);
+    if (wcslen(a) < kMaxPath && (!b || wcslen(b) < kMaxPath)) AddStep(c.set, kind, a, b);
+    Unlock(c);
+    free(a);
+    free(b);
+}
+static bool Erase(const wchar_t* p, bool folder) {
+    DWORD a = Attr(p);
+    if (a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p, a & ~FILE_ATTRIBUTE_READONLY);
+    return folder ? RemoveDirectoryW(p) : DeleteFileW(p);
+}
+
+// Something new is at t.to. A copy is reversed by recycling it; a move waits until all of it has arrived.
+static void Made(Copier& c, CopyTask& t) {
+    if (t.fresh) return;
+    if (!c.move) { Step(c, UndoStep::Recycle, t.to, nullptr); return; }
+    Lock(c);
+    t.unit = c.units.n;
+    c.units.Push({_wcsdup(t.from), _wcsdup(t.to), 0});
+    Unlock(c);
+}
+
+// Takes over the paths of t.
+static void Fail(Copier& c, CopyTask& t, DWORD err) {
+    if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) { c.hr = HRESULT_FROM_WIN32(ERROR_DISK_FULL); c.stop = 1; }
+    Lock(c);
+    bool keep = false;
+    if (t.unit >= 0) c.units[t.unit].failed++;
+    if (c.stop) {}
+    else if (t.kind == CopyTask::Link) c.lost++;
+    else if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) c.gone++;
+    else if (c.move && (t.unit >= 0 || t.kind == CopyTask::Folder)) { if (t.unit < 0) c.kept++; }
+    else { c.failed.Push(t); keep = true; }
+    Unlock(c);
+    if (!keep) FreeTask(t);
+}
+static void Clashes(Copier& c, CopyTask& t) { Lock(c); c.clash.Push(t); Unlock(c); }
+
+struct Watch { Copier* c; LONG64 seen; };
+static DWORD CALLBACK OnBytes(LARGE_INTEGER, LARGE_INTEGER done, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID ctx) {
+    Watch* w = (Watch*)ctx;
+    InterlockedAdd64(&w->c->bytes, done.QuadPart - w->seen);
+    w->seen = done.QuadPart;
+    return w->c->stop ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
+}
+static bool CopyData(Copier& c, const CopyTask& t, const wchar_t* to) {
+    Watch w{&c, 0};
+    bool ok = CopyFileExW(t.from, to, t.size > 1 << 20 ? OnBytes : nullptr, &w, nullptr, COPY_FILE_FAIL_IF_EXISTS);
+    DWORD err = GetLastError();
+    InterlockedAdd64(&c.bytes, (LONG64)t.size - w.seen);
+    InterlockedIncrement64(&c.files);
+    SetLastError(err);
+    return ok;
+}
+
+// The new one is complete before the old one goes.
+static void DoReplace(Copier& c, CopyTask& t) {
+    wchar_t* fresh = Glue(t.to, L".flint-new");
+    bool link = t.kind == CopyTask::Link, slid = false;
+    DWORD a = Attr(t.to);
+    if (a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(t.to, a & ~FILE_ATTRIBUTE_READONLY);
+    bool ok = c.move && !link && MoveFileExW(t.from, t.to, MOVEFILE_REPLACE_EXISTING);
+    if (ok) { slid = true; InterlockedAdd64(&c.bytes, (LONG64)t.size); InterlockedIncrement64(&c.files); }
+    else {
+        ok = link ? CopyLink(c, t.from, fresh, t.folder) : CopyData(c, t, fresh);
+        if (ok) {
+            ok = (!link || Erase(t.to, t.folder)) && MoveFileExW(fresh, t.to, MOVEFILE_REPLACE_EXISTING);
+            DWORD err = GetLastError();
+            if (!ok) Erase(fresh, link && t.folder);
+            SetLastError(err);
+        }
+    }
+    DWORD err = GetLastError();
+    free(fresh);
+    if (!ok && err == ERROR_REQUEST_ABORTED) { FreeTask(t); return; }
+    if (!ok) { Fail(c, t, err); return; }
+    InterlockedIncrement((LONG*)&c.set->replaced);
+    if (c.move && (slid || Erase(t.from, t.folder))) Step(c, UndoStep::Move, t.to, t.from);
+    FreeTask(t);
+}
+
+static void DoFile(Copier& c, CopyTask& t) {
+    if (CopyData(c, t, t.to)) { Made(c, t); FreeTask(t); return; }
+    DWORD err = GetLastError();
+    if (err == ERROR_REQUEST_ABORTED) { FreeTask(t); return; }
+    if (!t.fresh && Taken(t.to)) { Clashes(c, t); return; }
+    Fail(c, t, err);
+}
+
+static void DoLink(Copier& c, CopyTask& t) {
+    bool ok = CopyLink(c, t.from, t.to, t.folder);
+    DWORD err = GetLastError();
+    if (ok) Made(c, t);
+    else if (!t.fresh && Taken(t.to)) { Clashes(c, t); return; }
+    else { Fail(c, t, err); return; }
+    FreeTask(t);
+}
+
+static void DoFolder(Copier& c, CopyTask& t) {
+    bool repair = t.kind == CopyTask::Relink;
+    DWORD a = Attr(t.from);
+    if (!repair) {
+        if (CreateDirectoryW(t.to, nullptr)) {
+            Made(c, t);
+            t.fresh = true;
+            if (a != INVALID_FILE_ATTRIBUTES && a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY))
+                SetFileAttributesW(t.to, a & (FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED));
+        } else {
+            DWORD err = GetLastError(), there = Attr(t.to);
+            if (there == INVALID_FILE_ATTRIBUTES) { Fail(c, t, err); return; }
+            // Never merge through a link: it may well lead back to the originals.
+            if (!(there & FILE_ATTRIBUTE_DIRECTORY) || LinkAt(t.to)) { Clashes(c, t); return; }
+            if (c.move) { Lock(c); c.emptied.Push(_wcsdup(t.from)); Unlock(c); }
+        }
+    }
+    Arr<CopyTask> folders, work;
+    LONG64 bytes = 0;
+    bool ok = Each(t.from, [&](const WIN32_FIND_DATAW& d) {
+        bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, link = Surrogate(d.dwFileAttributes, d.dwReserved0);
+        if (repair && !link && !dir) return;
+        CopyTask k{link ? CopyTask::Link : dir ? t.kind : CopyTask::File, dir, false, t.fresh, t.unit, 0, Stamp(d.ftLastWriteTime), Under(t.from, d.cFileName), nullptr};
+        if (repair) { if (link) { if (!RepairLink(c, k.from, dir)) InterlockedIncrement((LONG*)&c.lost); free(k.from); return; } }
+        else {
+            k.to = Under(t.to, d.cFileName);
+            k.size = link || dir ? 0 : (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow;
+            bytes += (LONG64)k.size;
+        }
+        (k.kind == CopyTask::Folder || k.kind == CopyTask::Relink ? folders : work).Push(k);
+    });
+    DWORD err = GetLastError();
+    int files = 0;
+    for (CopyTask& k : work) files += k.kind == CopyTask::File;
+    InterlockedAdd64(&c.total, bytes);
+    InterlockedAdd64(&c.of, files);
+    Lock(c);
+    if (folders.n) memcpy(c.folders.Grow(folders.n), folders.data, folders.n * sizeof(CopyTask));
+    if (work.n) memcpy(c.work.Grow(work.n), work.data, work.n * sizeof(CopyTask));
+    c.scanning += folders.n;
+    Unlock(c);
+    folders.Free();
+    work.Free();
+    if (!ok && !repair) Fail(c, t, err ? err : ERROR_ACCESS_DENIED);
+    else FreeTask(t);
+}
+
+static DWORD WINAPI CopyThread(void* ctx) {
+    Copier& c = *(Copier*)ctx;
+    Lock(c);
+    for (;;) {
+        // Folders go first, so the total is known early, but only half of the threads look into them.
+        bool list = c.folders.n && (c.listing < Max(1, c.threads / 2) || !c.work.n);
+        if (c.stop) { if (!c.active) break; }
+        if (!c.stop && (list || c.work.n)) {
+            CopyTask t = list ? c.folders[--c.folders.n] : c.work[--c.work.n];
+            c.active++;
+            c.listing += list;
+            Unlock(c);
+            if (list) DoFolder(c, t);
+            else if (t.replace) DoReplace(c, t);
+            else if (t.kind == CopyTask::Link) DoLink(c, t);
+            else DoFile(c, t);
+            Lock(c);
+            c.active--;
+            c.listing -= list;
+            c.scanning -= list;
+            if (list || !c.active) WakeAllConditionVariable((CONDITION_VARIABLE*)&c.more);
+            continue;
+        }
+        if (!c.active) break;
+        SleepConditionVariableSRW((CONDITION_VARIABLE*)&c.more, (SRWLOCK*)&c.lock, INFINITE, 0);
+    }
+    Unlock(c);
+    WakeAllConditionVariable((CONDITION_VARIABLE*)&c.more);
+    return 0;
+}
+
+// Several files at once is much faster on an SSD or a network, and much slower where a disk head has to move.
+static int ThreadsFor(const wchar_t* path) {
+    wchar_t root[kMaxPath], vol[64];
+    SYSTEM_INFO si;
+    GetSystemInfo(&si);
+    int n = Clamp((int)si.dwNumberOfProcessors, 2, 8);
+    if (!GetVolumePathNameW(path, root, ARRAYSIZE(root))) return n;
+    if (GetDriveTypeW(root) == DRIVE_REMOVABLE) return 2;
+    if (!GetVolumeNameForVolumeMountPointW(root, vol, ARRAYSIZE(vol))) return n;
+    if (size_t k = wcslen(vol)) vol[k - 1] = 0;
+    HANDLE h = CreateFileW(vol, 0, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, 0, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return n;
+    STORAGE_PROPERTY_QUERY q{StorageDeviceSeekPenaltyProperty, PropertyStandardQuery, {}};
+    DEVICE_SEEK_PENALTY_DESCRIPTOR s{};
+    DWORD got;
+    if (DeviceIoControl(h, IOCTL_STORAGE_QUERY_PROPERTY, &q, sizeof q, &s, sizeof s, &got, nullptr) && s.IncursSeekPenalty) n = 1;
+    CloseHandle(h);
+    return n;
+}
+
+static void Work(Copier& c) {
+    if (!c.folders.n && !c.work.n) return;
+    c.threads = 8;
+    for (Arr<CopyTask>* a : {&c.folders, &c.work}) if (a->n) {
+        c.threads = Min(c.threads, ThreadsFor((*a)[0].from));
+        if ((*a)[0].to) c.threads = Min(c.threads, ThreadsFor((*a)[0].to));
+    }
+    HANDLE t[8];
+    int n = 0;
+    for (int i = 1; i < c.threads; i++) if ((t[n] = CreateThread(nullptr, 0, CopyThread, &c, 0, nullptr)) != nullptr) n++;
+    CopyThread(&c);
+    for (int i = 0; i < n; i++) { WaitForSingleObject(t[i], INFINITE); CloseHandle(t[i]); }
+    for (Arr<CopyTask>* a : {&c.folders, &c.work}) { for (CopyTask& k : *a) FreeTask(k); a->Clear(); }
+    c.scanning = 0;
+}
+
+// -------------------------------------------------------------------- moving
+// Deletes for good, never following a link.
+static bool EraseTree(const wchar_t* p) {
+    WIN32_FIND_DATAW d;
+    if (!Probe(p, d)) return !Taken(p);
+    bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, ok = true;
+    if (dir && !Surrogate(d.dwFileAttributes, d.dwReserved0)) ok = Each(p, [&](const WIN32_FIND_DATAW& k) {
+        wchar_t* sub = Under(p, k.cFileName);
+        bool folder = k.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+        ok &= folder && !Surrogate(k.dwFileAttributes, k.dwReserved0) ? EraseTree(sub) : Erase(sub, folder);
+        free(sub);
+    }) && ok;
+    return Erase(p, dir) && ok;
+}
+
+static bool Slide(const wchar_t* from, const wchar_t* to) { return MoveFileExW(from, to, 0); }
+
+// Within a drive a move is only a change of name. Takes over the paths.
+static void MoveTree(Copier& c, CopyTask t) {
+    if (!Taken(t.to)) {
+        if (Slide(t.from, t.to)) { Step(c, UndoStep::Move, t.to, t.from); FreeTask(t); return; }
+        DWORD err = GetLastError();
+        if (err != ERROR_NOT_SAME_DEVICE) { Lock(c); c.failed.Push(t); Unlock(c); return; }     // in use, or not allowed: Windows can ask
+        c.crossed = true;
+        if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
+        else { c.work.Push(t); if (t.kind == CopyTask::File) { c.total += t.size; c.of++; } }
+        return;
+    }
+    DWORD there = Attr(t.to);
+    if (t.kind != CopyTask::Folder || !(there & FILE_ATTRIBUTE_DIRECTORY) || LinkAt(t.to)) { c.clash.Push(t); return; }
+    Arr<CopyTask> kids;
+    Each(t.from, [&](const WIN32_FIND_DATAW& d) {
+        bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, link = Surrogate(d.dwFileAttributes, d.dwReserved0);
+        kids.Push({link ? CopyTask::Link : dir ? CopyTask::Folder : CopyTask::File, dir, false, false, -1, (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow,
+                   Stamp(d.ftLastWriteTime), Under(t.from, d.cFileName), Under(t.to, d.cFileName)});
+    });
+    for (CopyTask& k : kids) MoveTree(c, k);
+    kids.Free();
+    c.emptied.Push(_wcsdup(t.from));
+    FreeTask(t);
+}
+
+// After the copying of a move: the originals of everything that arrived can go.
+static void Settle(Copier& c) {
+    for (CopyUnit& u : c.units) {
+        if (c.stop) EraseTree(u.to);                // stopped: all originals are still there, so take the copies back
+        else if (u.failed) { c.kept++; Step(c, UndoStep::Recycle, u.to, nullptr); }
+        else if (EraseTree(u.from)) Step(c, UndoStep::Move, u.to, u.from);
+        else c.kept++;
+        free(u.from);
+        free(u.to);
+    }
+    c.units.Clear();
+    // Merged folders that are empty by now. Deeper ones have longer paths.
+    if (c.stop) return;
+    Sort(c.emptied.data, c.emptied.n, [](auto a, auto b) { return wcslen(a) > wcslen(b); });
+    int keep = 0;
+    for (wchar_t* p : c.emptied) {
+        if (Erase(p, true)) { Step(c, UndoStep::MakeFolder, p, nullptr); free(p); }
+        else c.emptied[keep++] = p;
+    }
+    c.emptied.n = keep;
+}
+
+// -------------------------------------------------------------------- public
+void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to) {
+    WIN32_FIND_DATAW d;
+    CopyTask t{CopyTask::File, false, false, false, -1, 0, 0, Long(from), Long(to)};
+    if (!Probe(t.from, d)) { c.gone++; FreeTask(t); return; }
+    bool link = Surrogate(d.dwFileAttributes, d.dwReserved0);
+    t.folder = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+    t.time = Stamp(d.ftLastWriteTime);
+    // Copying a chosen link gives what it leads to. Links found further down stay links.
+    t.kind = link && c.move ? CopyTask::Link : t.folder ? CopyTask::Folder : CopyTask::File;
+    if (t.kind == CopyTask::File) t.size = (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow;
+
+    wchar_t *at = RealParent(t.from), *real = t.kind == CopyTask::Folder ? Real(t.from) : _wcsdup(at), *dest = RealParent(t.to);
+    bool same = c.move && !_wcsicmp(at, dest) && !wcscmp(wcsrchr(at, '\\'), wcsrchr(dest, '\\'));
+    bool inside = t.kind == CopyTask::Folder && Within(real, dest);
+    if (same) { c.here++; free(at); free(real); free(dest); FreeTask(t); return; }          // already there
+    if (inside) c.inside = true;
+    if (t.kind == CopyTask::Folder && !inside) { c.roots.Push({_wcsdup(from), Plain(real), Plain(t.to)}); }
+    free(at);
+    free(real);
+    free(dest);
+    if (inside) { FreeTask(t); return; }
+    if (c.move) MoveTree(c, t);
+    else if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
+    else { c.work.Push(t); if (t.kind == CopyTask::File) { c.total += t.size; c.of++; } }
+}
+
+void RunCopy(Copier& c) {
+    Work(c);
+    if (c.move) Settle(c);
+}
+
+void ResolveCopy(Copier& c, Clash how) {
+    Arr<CopyTask> tasks = c.clash;
+    c.clash = {};
+    // How many bytes this will take, for the progress.
+    for (CopyTask& t : tasks) if (t.kind == CopyTask::File) { c.total += t.size; c.of++; }
+    for (CopyTask& t : tasks) {
+        WIN32_FIND_DATAW d;
+        bool there = Probe(t.to, d), link = there && Surrogate(d.dwFileAttributes, d.dwReserved0);
+        bool dir = there && d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+        if (c.stop || how == Clash::Skip || (how == Clash::Newer && there && t.time <= Stamp(d.ftLastWriteTime))) {
+            if (t.kind == CopyTask::File) { c.bytes += t.size; c.files++; }
+            FreeTask(t);
+            continue;
+        }
+        if (how == Clash::KeepBoth && there) {
+            wchar_t other[kMaxPath], *plain = Plain(t.to);
+            if (UniqueName(plain, false, other)) { free(t.to); t.to = Long(other); there = false; }
+            free(plain);
+            if (t.kind == CopyTask::Folder && !there) c.roots.Push({Plain(t.from), Plain(t.from), Plain(t.to)});
+        }
+        if (!there) {
+            if (t.kind == CopyTask::File && c.move) { c.total -= t.size; c.of--; }      // MoveTree counts it if it takes copying
+            if (c.move) MoveTree(c, t);
+            else if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
+            else c.work.Push(t);
+            continue;
+        }
+        // A file can take the place of a file, and a link that of a link. Anything else would destroy more than its name says.
+        if (t.kind == CopyTask::File ? !dir && !link : t.kind == CopyTask::Link && link && dir == t.folder) { t.replace = true; c.work.Push(t); }
+        else { c.kept++; FreeTask(t); }
+    }
+    tasks.Free();
+    RunCopy(c);
+}
+
+void AddRelink(Copier& c, const wchar_t* was, const wchar_t* now) {
+    wchar_t *a = Long(was), *b = Long(now);
+    DWORD at = Attr(b);
+    if (at != INVALID_FILE_ATTRIBUTES && at & FILE_ATTRIBUTE_DIRECTORY && !LinkAt(b)) {
+        wchar_t* real = RealParent(a);
+        c.roots.Push({_wcsdup(was), Plain(real), _wcsdup(now)});
+        free(real);
+        c.folders.Push({CopyTask::Relink, true, false, true, -1, 0, 0, b, nullptr});
+        c.scanning++;
+    } else free(b);
+    free(a);
+}
+
+int CountLinks(const wchar_t* folder) {
+    int n = 0;
+    Each(folder, [&](const WIN32_FIND_DATAW& d) {
+        if (Surrogate(d.dwFileAttributes, d.dwReserved0)) { n++; return; }
+        if (!(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) return;
+        wchar_t* sub = Under(folder, d.cFileName);
+        n += CountLinks(sub);
+        free(sub);
+    });
+    return n;
+}
+
+void FreeCopy(Copier& c) {
+    for (Arr<CopyTask>* a : {&c.clash, &c.failed, &c.folders, &c.work}) { for (CopyTask& t : *a) FreeTask(t); a->Free(); }
+    for (CopyRoot& r : c.roots) { free(r.from); free(r.real); free(r.to); }
+    for (wchar_t* p : c.emptied) free(p);
+    c.roots.Free();
+    c.units.Free();
+    c.emptied.Free();
+}

@@ -74,6 +74,9 @@ static Op g_op;
 static Arr<wchar_t> g_op_paths;
 static int g_op_count;
 static int g_ops_running;
+static Arr<OpJob*> g_jobs;              // the same operations
+static struct { OpJob* job; Op op; int n; } g_clash;    // the one being asked about
+static Arr<DoneMsg*> g_clashes;         // waiting to be asked about
 static Arr<UndoSet*> g_undo, g_redo;    // newest last
 static void PushUndo(Arr<UndoSet*>& to, UndoSet* s);
 static void ClearUndo(Arr<UndoSet*>& a);
@@ -91,7 +94,7 @@ static wchar_t g_bench[MAX_PATH];
 static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
-             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7;
+             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
 static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
@@ -684,9 +687,12 @@ static void OnPost(Ui& ui, void* msg) {
         static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create"};
         static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating"};
         wchar_t b[200];
+        if (d->clashes) { g_clashes.Push(d); return; }
         g_ops_running--;
+        for (int i = 0; i < g_jobs.n; i++) if (g_jobs[i] == d->job) { g_jobs.Remove(i); break; }
+        EndOp(d->job);
         ui.DropDone(d->token, SUCCEEDED(d->hr) && !d->aborted);
-        int steps = d->back->steps.n, replaced = d->rest ? d->rest->replaced : 0;
+        int steps = d->back->steps.n, replaced = d->rest ? d->rest->replaced : d->back->replaced;
         if (d->turn == Turn::First && steps) ClearUndo(g_redo);
         PushUndo(d->turn == Turn::Undo ? g_redo : g_undo, d->back);
         d->back = nullptr;
@@ -694,8 +700,15 @@ static void OnPost(Ui& ui, void* msg) {
         d->rest = nullptr;
         const wchar_t* noun = d->count == 1 ? L"item" : L"items";
         if (d->turn != Turn::First && d->op == Op::NewFolder && d->hr == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY)) ui.Toast(L"The new folder is no longer empty, so it stays", icon::Info);
-        else if (FAILED(d->hr) && !d->aborted) ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s (error 0x%08X)" : L"Could not %s %d %s (error 0x%08X)", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
-        else if (d->aborted) ui.Toast(L"Stopped before finishing", icon::Info);
+        else if (FAILED(d->hr) && !d->aborted && d->hr != HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s (error 0x%08X)" : L"Could not %s %d %s (error 0x%08X)", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
+        else if (d->hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(steps ? L"The drive is full, so not everything was copied. Ctrl+Z takes the copies back" : L"The drive is full, so nothing was changed", icon::Info);
+        else if (d->aborted) ui.Toast(steps ? L"Stopped before finishing. Ctrl+Z undoes what was done" : L"Stopped, and nothing was changed", icon::Info);
+        else if (d->inside) ui.Toast(L"A folder can't go inside itself", icon::Info);
+        else if (d->lost) ui.Toast(Fmt(b, L"%s %d %s, but %d %s inside could not be kept", d->turn == Turn::First ? done[(int)d->op] : L"Finished", d->count, noun, d->lost, d->lost == 1 ? L"link" : L"links"), icon::Info);
+        else if (d->kept) ui.Toast(Fmt(b, L"%d %s could not be %s completely, so the originals are still there", d->kept, d->kept == 1 ? L"item" : L"items", d->op == Op::Move ? L"moved" : L"replaced"), icon::Info);
+        else if (d->turn == Turn::First && d->gone) ui.Toast(Fmt(b, L"%d %s no longer there", d->gone, d->gone == 1 ? L"item was" : L"items were"), icon::Info);
+        else if (d->here && !steps) ui.Toast(L"Already in that folder", icon::Info);
+        else if (d->turn == Turn::First && !steps && !d->hr && (d->op == Op::Copy || d->op == Op::Move) && !replaced) ui.Toast(L"Nothing was changed", icon::Info);
         else if (d->turn != Turn::First) {
             const wchar_t* verb = d->turn == Turn::Undo ? L"Undid" : L"Redid";
             if (!steps) ui.Toast(Fmt(b, L"Those files are no longer where they were, so there was nothing to %s", d->turn == Turn::Undo ? L"undo" : L"redo"), icon::Info);
@@ -915,7 +928,7 @@ static void AskOp(Ui& ui, Tab& t, Op op) {
 
 static void GiveOp(Ui& ui, Op op, const wchar_t* arg, void* token = nullptr) {     // hands g_op_paths to the worker
     g_ops_running++;
-    StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg, token);
+    g_jobs.Push(StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg, token));
     g_op_paths = {};
 }
 
@@ -933,7 +946,7 @@ static void Undo(Ui& ui, bool redo) {
     UndoSet* s = from[from.n - 1];
     from.Remove(from.n - 1);
     g_ops_running++;
-    StartUndo(ui.hwnd, s, redo ? Turn::Redo : Turn::Undo);
+    g_jobs.Push(StartUndo(ui.hwnd, s, redo ? Turn::Redo : Turn::Undo));
 }
 
 static bool ValidName(Str s) {
@@ -1985,6 +1998,24 @@ static void Popups(Ui& ui) {
     int r = ui.Dialog(kConfirm, g_op_title, g_op_detail, del ? L"Delete" : g_op == Op::Copy ? L"Copy" : L"Move", del ? nullptr : &g_edit, del);
     if (r == 1) { GiveOp(ui, g_op, del ? nullptr : g_edit.data); ClearMarks(t); }
 
+    // Names that were taken. Everything else has been copied or moved by now.
+    if (g_clashes.n && !g_clash.job && !ui.AnyOpen() && !ui.Typing() && !ui.Drop().over) {
+        g_clash = {g_clashes[0]->job, g_clashes[0]->op, g_clashes[0]->clashes};
+        FreeMsg(g_clashes[0]);
+        g_clashes.Remove(0);
+        ui.OpenDialog(kClash);
+    }
+    if (g_clash.job) {
+        wchar_t title[80];
+        static const Str more[] = {L"Newer only", L"Replace"};
+        Fmt(title, g_clash.n == 1 ? L"%d item is already there" : L"%d items are already there", g_clash.n);
+        int a = ui.IsOpen(kClash) ? ui.Dialog(kClash, title, L"The rest is done. Replaced files can't be brought back.", L"Keep both", nullptr, false, more, 2, L"Skip") : 0;
+        if (a >= 0) {
+            AnswerClash(g_clash.job, a == 1 ? Clash::KeepBoth : a == 2 ? Clash::Newer : a == 3 ? Clash::Replace : Clash::Skip);
+            g_clash = {};
+        }
+    }
+
     if (ui.Dialog(kNewFolder, L"New folder", t.path, L"Create", &g_edit) == 1) {
         wchar_t p[kMaxPath];
         JoinPath(t.path, g_edit.View(), p);
@@ -2354,6 +2385,41 @@ static void FunctionKeys(Ui& ui, Rect r) {
     ui.PopId();
 }
 
+// One line per copy or move that takes longer than a moment.
+static void OpBars(Ui& ui, Rect& all) {
+    const Theme& th = ui.theme;
+    for (OpJob* j : g_jobs) {
+        OpState s = GetOp(j);
+        if (s.own) ui.WakeIn(s.seconds < 0.5f ? 0.1 : 0.06);
+        if (!s.own || s.seconds < 0.5f || all.H() < 200) continue;
+        Rect r = all.CutBottom(30);
+        ui.Fill(r, th.window);
+        ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
+        ui.PushId((u64)j);
+        Rect in = r.Inset(10, 0);
+        if (s.can_stop && !s.stopping && ui.IconButton(in.CutRight(24).Center(24, 24), icon::Close, L"Stop", true, 10)) StopOp(j);
+        // A file costs time of its own, whatever its size.
+        double all_work = (double)s.total + s.of * 131072.0, work = (double)s.bytes + s.files * 131072.0;
+        float t = all_work > 0 ? (float)(work / all_work) : 0;
+        wchar_t b[200], a1[32] = {}, a2[32] = {}, a3[32], a4[32], a5[32], left[48] = {};
+        if (!s.scanning && s.seconds > 1 && t > 0.02f) {
+            int sec = (int)(s.seconds * (1 - t) / t) + 1;
+            if (sec < 60) Fmt(left, L"   %d s left", sec); else Fmt(left, L"   %d min left", (sec + 59) / 60);
+        }
+        Str head = s.stopping ? Str{L"Stopping"} : !s.of ? Str{L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.op == Op::Move ? L"Moving" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
+        in.CutRight(8);
+        ui.Text(in.CutLeft(Min(230.0f, in.W() * 0.4f)), head, {}, th.text);
+        if (s.of) {
+            wchar_t c[200];
+            Str tail = Fmt(c, L"%s of %s   %s/s%s", FormatSize(s.bytes, a3).data(), FormatSize(s.total, a4).data(), FormatSize((u64)(s.bytes / Max(s.seconds, 0.1f)), a5).data(), left);
+            if (in.W() > 380) ui.Text(in.CutRight(290), tail, {}, th.muted, Align::Right);
+            in.CutRight(12);
+            ui.Progress(in.Center(in.W(), 4), t, th.accent);
+        }
+        ui.PopId();
+    }
+}
+
 // --------------------------------------------------------------------- frame
 static void BenchStep(Ui& ui) {
     if (ui.stats.frames > 60) g_samples.Push(ui.stats.cpu_ms);
@@ -2387,6 +2453,7 @@ static void Frame(Ui& ui) {
     Rect all = ui.window;
     ui.Fill(all, ui.theme.panel);
     if (g_fbar) FunctionKeys(ui, all.CutBottom(26));
+    OpBars(ui, all);
     if (g_side && all.W() > 620) {
         Rect s = all.CutLeft(g_side_w);
         Rect line = all.CutLeft(1);
@@ -2602,5 +2669,6 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     int code = Run(app);
     if (!g_keep_session && g_focus && g_focus->tabs.n) { g_session.Clear(); PutNode(g_session, g_root); g_session.Push(0); }
     if (!plain) SaveSettings();
+    FinishOps();
     return code;
 }

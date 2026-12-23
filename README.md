@@ -101,8 +101,18 @@ The target pane is the one you used last, unless you choose one; it then stays t
 other one.
 
 Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that were
-replaced by a copy or move cannot be brought back. Moves within a drive are done directly, and everything else goes through
-Windows, which asks about conflicts and missing rights.
+replaced by a copy or move cannot be brought back.
+
+Copies and moves are done by the app itself: several files at a time on an SSD or a network, one at a time on a hard disk. Counting
+goes on while the copying has already begun. Anything that takes longer than half a second shows a bar with a stop button. Names
+that are already taken do not hold up the rest; there is one question about all of them at the end. A move to another drive
+deletes the originals only once everything has arrived, and stopping it leaves them as they were. Files that are in use or need
+more rights are handed to Windows, which can ask; deleting and renaming go through Windows as well. Closing the window does
+not break off a copy: the program stays in the background until it is done, and skips names that are taken.
+
+Junctions and symbolic links are copied as links. Those that point into the folder being copied, moved or renamed point to its new
+place afterwards, so a project with a `node_modules` made by pnpm keeps working. Copying a link you have selected yourself gives
+what it leads to. Drives without links, such as most USB sticks, cannot take them, and the app then says how many are missing.
 
 Files can be dragged to and from other programs. As in Explorer, a drop from outside moves within a drive and copies to another
 one; Ctrl copies and Shift moves. A plain drag inside the window, or one with the right button, asks first. Holding files
@@ -138,7 +148,8 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `demo/files.cpp` | Listing, sorting, folder sizes, previews |
 | `demo/search.cpp` | Query language, searching subfolders |
 | `demo/ignore.cpp` | Git's ignore rules |
-| `demo/shell.cpp` | Icons, thumbnails, file operations, clipboard, Windows menu |
+| `demo/copy.cpp` | Copying and moving, links |
+| `demo/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
 | `demo/main.cpp` | Panes, tabs, commands |
 
 ## Not done yet

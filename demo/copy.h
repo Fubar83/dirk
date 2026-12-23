@@ -1,0 +1,48 @@
+// Copies and moves files itself, on several threads. Links are copied as links, and those that point into what is being
+// copied point into the copy afterwards. Names that are taken and files that need more than a plain copy are collected,
+// for the caller to deal with.
+#pragma once
+#include "files.h"
+
+struct CopyTask {
+    enum Kind : fl::u8 { File, Folder, Link, Relink } kind;
+    bool folder;            // Link: to a folder
+    bool replace;           // whatever has the name goes
+    bool fresh;             // inside a folder that this run created
+    int unit;               // index into Copier::units, or -1
+    fl::u64 size, time;
+    wchar_t *from, *to;
+};
+struct CopyRoot { wchar_t *from, *real, *to; };                 // real: from without links on the way
+struct CopyUnit { wchar_t *from, *to; volatile long failed; };  // something new at the destination; its source goes once all of it is there
+
+struct Copier {
+    UndoSet* set;                   // receives the steps that reverse it
+    bool move;
+    volatile long stop;             // set from any thread to cancel
+    volatile long long bytes, total, files, of;
+    volatile long scanning;         // folders not listed yet
+    fl::Arr<CopyTask> clash;        // the name is taken
+    fl::Arr<CopyTask> failed;       // left to Windows
+    int kept;                       // could not be moved completely, so the originals are still there
+    int gone, lost;                 // sources that disappeared; links that could not be made
+    int here;                       // already where they should go
+    bool inside, crossed;           // a folder into itself; some of the move was to another drive
+    long hr;                        // why everything stopped, such as a full disk
+
+    // Internal
+    fl::Arr<CopyTask> folders, work;
+    fl::Arr<CopyRoot> roots;
+    fl::Arr<CopyUnit> units;
+    fl::Arr<wchar_t*> emptied;      // folders that were merged into others, innermost first
+    int active, listing, threads;
+    void *lock, *more;              // SRWLOCK, CONDITION_VARIABLE
+};
+
+void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to);    // for a move, does it at once if a change of name is enough
+void RunCopy(Copier& c);
+void ResolveCopy(Copier& c, Clash how);
+void AddRelink(Copier& c, const wchar_t* was, const wchar_t* now);  // repairs links into a folder that has moved
+int CountLinks(const wchar_t* folder);
+void FreeCopy(Copier& c);
+bool UniqueName(const wchar_t* path, bool copy, wchar_t (&out)[kMaxPath]);     // "a - Copy.txt" or "a (2).txt"

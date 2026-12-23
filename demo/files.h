@@ -64,7 +64,19 @@ struct UndoStep {
 };
 struct UndoSet { Op op; int count; int replaced; fl::Arr<UndoStep> steps; };   // replaced: files overwritten for good
 enum class Turn : fl::u8 { First, Undo, Redo };
-struct DoneMsg : Msg { Op op; Turn turn; int count, missing; long hr; bool aborted; UndoSet *back, *rest; void* token; };   // rest: not reversed yet
+struct OpJob;
+struct DoneMsg : Msg {
+    OpJob* job;             // give it to EndOp, or to AnswerClash if clashes is set
+    Op op; Turn turn;
+    int count, missing;
+    int clashes;            // not done yet: so many names are taken
+    int kept, gone, lost;   // originals that stayed; sources that disappeared; links that could not be made
+    bool inside, here;      // a folder into itself; already in that folder
+    long hr;
+    bool aborted;
+    UndoSet *back, *rest;   // rest: not reversed yet
+    void* token;
+};
 
 enum SortColumn { SortName, SortDate, SortType, SortSize };
 
@@ -130,8 +142,16 @@ void FillSizes(Listing& l, bool running);       // running: folders without a to
 void RequestImage(fl::u64 key, const wchar_t* path, int px, bool thumbnail);
 void LoadPreview(fl::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
-void StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
-void StartUndo(HWND__* owner, UndoSet* set, Turn turn);             // takes over set
+// Copies and moves are done here, see copy.h; what needs more rights or is in use goes to Windows, like all other operations.
+OpJob* StartOp(HWND__* owner, Op op, fl::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
+OpJob* StartUndo(HWND__* owner, UndoSet* set, Turn turn);           // takes over set
+enum class Clash : fl::u8 { Skip, Replace, Newer, KeepBoth };
+void AnswerClash(OpJob* j, Clash how);          // goes on with it; another DoneMsg follows
+struct OpState { bool own, scanning, can_stop, stopping; Op op; fl::u64 bytes, total; int files, of; float seconds; };    // own: not in the hands of Windows
+OpState GetOp(OpJob* j);
+void StopOp(OpJob* j);
+void EndOp(OpJob* j);
+void FinishOps();                               // the window is gone: waits for copies and moves under way, without asking anything
 UndoSet* NewUndo(Op op, int count);
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id = nullptr);     // takes over id
 void FreeUndo(UndoSet* set);
