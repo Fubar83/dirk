@@ -52,13 +52,14 @@ under the cursor if nothing is marked.
 | Ctrl+Right, Ctrl+Left | Copy to the right or left pane |
 | Ctrl+Shift+Right, Ctrl+Shift+Left | Move to the right or left pane |
 | Tab, Ctrl+U, Ctrl+Shift+E | Switch pane (also F6), swap panes, show this folder in the other pane |
-| Ctrl+Z, Ctrl+Y | Undo and redo copying, moving, renaming, deleting, new files and folders |
+| Ctrl+Z, Ctrl+Y | Undo and redo copying, moving, renaming, deleting, pasting, new files and folders |
 | F10, Shift+F10 | Quick menu, Windows' own menu. With the mouse: right-click, Shift+right-click |
 | Alt+E | Unpack: the marked archives, each to a folder next to it, or the archive you are in |
 | Alt+C | Pack what is marked into a new zip file, with a password if you like |
 | Shift+Enter | Open an archive with its own program instead of going into it |
 | F2, F5, Del | Rename, refresh (also Ctrl+R), delete to the Recycle Bin |
 | Ctrl+N, Ctrl+Shift+N | New file, new folder |
+| Ctrl+V | Paste files. A picture, such as a screenshot, is saved as a PNG file, and text as a text file. The name can be typed right away |
 | Ctrl+E, Alt+P | Edit, inspector |
 | Space, Ctrl+A, Ctrl+Shift+A, Num + | Mark, mark all, invert, mark by pattern |
 | Ctrl+Enter | Open the folder in the other pane and go there |

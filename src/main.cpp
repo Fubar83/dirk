@@ -807,15 +807,16 @@ static void OnListing(Ui& ui, Listing* l) {
     int renaming = t->renaming;
     Rebuild(*t);
     if (same) t->cursor = Clamp(row, t->view.n ? 0 : -1, t->view.n - 1);
+    bool found = false;
     if (at || t->reselect[0]) for (int i = 0; i < t->view.n; i++) {
         Str n = l->Name(l->items[t->view[i]]);
-        if (t->reselect[0] ? n.size() == wcslen(t->reselect) && !_wcsnicmp(n.data(), t->reselect, n.size()) : HashItem(*l, l->items[t->view[i]]) == at) { t->cursor = i; break; }
+        if (t->reselect[0] ? n.size() == wcslen(t->reselect) && !_wcsnicmp(n.data(), t->reselect, n.size()) : HashItem(*l, l->items[t->view[i]]) == at) { t->cursor = i; found = true; break; }
     }
     if (same && renaming >= 0) t->renaming = t->cursor;
     t->anchor = t->cursor;
     if (t->reselect[0]) {
         if (t->cursor > 0) for (Pane* p : g_panes) if (&Cur(p) == t) { Pane* f = g_focus; g_focus = p; Reveal(ui, *t); g_focus = f; t->scroll.pos = t->scroll.target; }
-        if (t->rename_new) Exec(ui, cRename);
+        if (t->rename_new && found) Exec(ui, cRename);
         t->reselect[0] = 0;
     }
     t->rename_new = false;
@@ -936,9 +937,9 @@ static void OnPost(Ui& ui, void* msg) {
     }
     case MsgKind::Done: {
         DoneMsg* d = (DoneMsg*)m;
-        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed", L"Created", L"Restored", L"Deleted", L"Renamed", L"Synced", L"Packed"};
-        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create", L"restore", L"delete", L"rename", L"sync", L"pack"};
-        static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating", L"restoring", L"deleting", L"renaming", L"syncing", L"packing"};
+        static const wchar_t* done[] = {L"Copied", L"Moved", L"Recycled", L"Renamed", L"Created", L"Restored", L"Deleted", L"Renamed", L"Synced", L"Packed", L"Pasted"};
+        static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create", L"restore", L"delete", L"rename", L"sync", L"pack", L"paste"};
+        static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating", L"restoring", L"deleting", L"renaming", L"syncing", L"packing", L"pasting"};
         wchar_t b[200];
         if (d->clashes) { g_clashes.Push(d); return; }
         ArcError arc = (ArcError)d->arc;
@@ -949,7 +950,8 @@ static void OnPost(Ui& ui, void* msg) {
         DropJob(d->job);
         ui.DropDone(d->token, SUCCEEDED(d->hr) && !d->aborted);
         wchar_t made[kMaxPath] = L"";
-        if (d->unpacked && d->back->steps.n && d->back->steps[0].from) wcsncpy_s(made, d->back->steps[0].from, _TRUNCATE);
+        bool pasted = d->op == Op::Paste && d->turn == Turn::First;
+        if ((d->unpacked || pasted) && d->back->steps.n && d->back->steps[0].from) wcsncpy_s(made, d->back->steps[0].from, _TRUNCATE);
         int steps = d->back->steps.n, replaced = d->rest ? d->rest->replaced : d->back->replaced;
         if (d->turn == Turn::First && steps) ClearUndo(g_redo);
         PushUndo(d->turn == Turn::Undo ? g_redo : g_undo, d->back);
@@ -978,6 +980,18 @@ static void OnPost(Ui& ui, void* msg) {
             else if (replaced) ui.Toast(Fmt(b, L"%s %s %d %s. Files that were replaced for good can't be brought back", verb, doing[(int)d->op], d->count, noun), icon::Undo);
             else ui.Toast(Fmt(b, L"%s %s %d %s", verb, doing[(int)d->op], d->count, noun), icon::Undo);
         } else if (replaced) ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it, except for %d %s replaced for good" : L"%s %d %s", done[(int)d->op], d->count, noun, replaced, replaced == 1 ? L"file" : L"files"), icon::Check);
+        else if (pasted && steps) {
+            // Show it, and offer to change the name.
+            wchar_t up[kMaxPath];
+            const wchar_t* leaf = wcsrchr(made, L'\\') + 1;
+            Tab& t = Cur();
+            if (t.kind == Kind::Files && ParentOf(made, up) && !_wcsicmp(up, t.path)) {
+                wcsncpy_s(t.reselect, leaf, _TRUNCATE);
+                t.rename_new = !t.marked && !ui.AnyOpen() && !ui.Typing();
+                Load(ui, t);
+            }
+            ui.Toast(Fmt(b, L"Saved from the clipboard as \u201C%.80s\u201D", leaf), icon::Check);
+        }
         else if (d->unpacked && steps) {
             const wchar_t* leaf = wcsrchr(made, L'\\');
             ui.Toast(Fmt(b, L"Unpacked to \u201C%.80s\u201D. Ctrl+Z undoes it", leaf ? leaf + 1 : made), icon::Check);
@@ -1701,7 +1715,8 @@ static void Exec(Ui& ui, Cmd c) {
         bool cut;
         g_op_paths.Clear();
         if (ClipboardGetFiles(ui.hwnd, g_op_paths, g_op_count, cut)) { GiveOp(ui, cut ? Op::Move : Op::Copy, t.path); if (cut) ClipboardClear(ui.hwnd); }
-        else ui.Toast(L"The clipboard has no files", icon::Info);
+        else if (OpJob* j = StartPaste(ui.hwnd, t.path)) { g_ops_running++; g_jobs.Push(j); }
+        else ui.Toast(L"There is nothing on the clipboard that can be pasted here", icon::Info);
         break;
     }
     case cCopyPath: ui.SetClipboard(e ? p : t.path); ui.Toast(L"Path copied", icon::Copy); break;

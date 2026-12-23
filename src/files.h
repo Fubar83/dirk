@@ -70,7 +70,7 @@ struct PackedMsg : Msg { haft::u8 arc; wchar_t path[kMaxPath], file[kMaxPath], l
 struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; haft::u64 total, free; float used; };    // loose: can be ejected
 struct DrivesMsg : Msg { int n; DriveInfo drives[26]; };
 struct EjectMsg : Msg { wchar_t letter; bool ok, busy; };
-enum class Op : haft::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync, Pack };
+enum class Op : haft::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync, Pack, Paste };
 // How to reverse one finished operation. Reversing it gives another set, which is how redo works.
 struct UndoStep {
     enum Kind : haft::u8 { Move, Restore, Recycle, RemoveFolder, MakeFolder } kind;
@@ -267,6 +267,7 @@ void ClipboardPutFiles(HWND__* owner, const haft::Arr<wchar_t>& paths, bool cut)
 // What is in an archive goes there as paths into it, for this program. Others get files, made when they ask for them.
 void ClipboardPutPacked(HWND__* owner, const haft::Arr<wchar_t>& paths);
 void ClipboardRender(haft::u32 format, bool (*fetch)(haft::Arr<wchar_t>& paths));      // they are asking
+OpJob* StartPaste(HWND__* owner, const wchar_t* folder);           // the text or picture on the clipboard becomes a file there; null if there is none
 bool ClipboardGetFiles(HWND__* owner, haft::Arr<wchar_t>& paths, int& count, bool& cut);
 
 // Windows' own right-click menu, with everything other programs add to it. Paths are the items, all in one folder, or

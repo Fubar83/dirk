@@ -5,6 +5,7 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl_core.h>
+#include <wincodec.h>
 #include <sherrors.h>
 #include <stdio.h>
 #include <new>
@@ -225,6 +226,7 @@ struct OpJob {
     int bad, odd;
     wchar_t* locked;
     int unread;
+    u8* grab; size_t grabbed; HBITMAP picture;       // for Paste: what goes into the file, or a picture that still has to be made into one
 };
 static Arr<wchar_t*> s_temps;       // the same folders, for FinishOps
 static volatile LONG s_busy;        // operations that are not waiting for Windows
@@ -648,8 +650,56 @@ static HRESULT PackJob(OpJob* j, bool& aborted) {
     return e == ArcError::Full ? HRESULT_FROM_WIN32(ERROR_DISK_FULL) : E_FAIL;
 }
 
+static HRESULT SavePng(HBITMAP picture, const wchar_t* path) {
+    IWICImagingFactory* wic = nullptr;
+    IWICBitmap* bits = nullptr;
+    IWICStream* out = nullptr;
+    IWICBitmapEncoder* png = nullptr;
+    IWICBitmapFrameEncode* frame = nullptr;
+    UINT w = 0, h = 0;
+    WICPixelFormatGUID form = GUID_WICPixelFormat24bppBGR;
+    HRESULT hr = CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic));
+    if (SUCCEEDED(hr)) hr = wic->CreateBitmapFromHBITMAP(picture, nullptr, WICBitmapIgnoreAlpha, &bits);
+    if (SUCCEEDED(hr)) hr = bits->GetSize(&w, &h);
+    if (SUCCEEDED(hr)) hr = wic->CreateStream(&out);
+    if (SUCCEEDED(hr)) hr = out->InitializeFromFilename(path, GENERIC_WRITE);
+    if (SUCCEEDED(hr)) hr = wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &png);
+    if (SUCCEEDED(hr)) hr = png->Initialize(out, WICBitmapEncoderNoCache);
+    if (SUCCEEDED(hr)) hr = png->CreateNewFrame(&frame, nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Initialize(nullptr);
+    if (SUCCEEDED(hr)) hr = frame->SetSize(w, h);
+    if (SUCCEEDED(hr)) hr = frame->SetPixelFormat(&form);
+    if (SUCCEEDED(hr)) hr = frame->WriteSource(bits, nullptr);
+    if (SUCCEEDED(hr)) hr = frame->Commit();
+    if (SUCCEEDED(hr)) hr = png->Commit();
+    for (IUnknown* u : {(IUnknown*)frame, (IUnknown*)png, (IUnknown*)out, (IUnknown*)bits, (IUnknown*)wic}) if (u) u->Release();
+    return hr;
+}
+static HRESULT PasteJob(OpJob* j) {
+    wchar_t p[kMaxPath], other[kMaxPath];
+    wcscpy_s(p, j->arg);
+    HANDLE h;
+    while ((h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) {
+        DWORD err = GetLastError();
+        if (err != ERROR_FILE_EXISTS || !UniqueName(j->arg, false, other)) return HRESULT_FROM_WIN32(err);
+        wcscpy_s(p, other);
+    }
+    HRESULT hr = S_OK;
+    for (size_t at = 0; at < j->grabbed && SUCCEEDED(hr);) {
+        DWORD did = 0;
+        if (!WriteFile(h, j->grab + at, (DWORD)Min<size_t>(j->grabbed - at, 1 << 26), &did, nullptr) || !did) hr = HRESULT_FROM_WIN32(GetLastError());
+        at += did;
+    }
+    CloseHandle(h);
+    if (j->picture) hr = SavePng(j->picture, p);
+    if (FAILED(hr)) DeleteFileW(p);
+    else AddStep(j->set, UndoStep::Recycle, p, nullptr);
+    return hr;
+}
+
 static HRESULT Perform(OpJob* j, Recorder& rec, bool& aborted) {
     if (j->op == Op::Pack) return PackJob(j, aborted);
+    if (j->op == Op::Paste) return PasteJob(j);
     bool bin = j->op == Op::Restore || j->op == Op::Erase, own = bin || j->op == Op::Copy || j->op == Op::Move || j->op == Op::RenameAll || j->op == Op::Sync;
     if (j->op == Op::RenameAll) RenamePairs(j->copy, j->paths.data);
     HRESULT hr = bin ? FromBin(j) : j->op == Op::Sync ? SyncOwn(j) : j->op == Op::RenameAll ? S_OK : own ? Transfer(j) : S_OK;
@@ -908,6 +958,8 @@ void EndOp(OpJob* j) {
     FreeCopy(j->copy);
     j->paths.Free();
     free(j->locked);
+    free(j->grab);
+    if (j->picture) DeleteObject(j->picture);
     free(j);
 }
 void FinishOps() {
@@ -998,6 +1050,57 @@ bool ClipboardGetFiles(HWND__* owner, Arr<wchar_t>& paths, int& count, bool& cut
         if (DWORD* e = (DWORD*)GlobalLock(h)) { cut = *e & DROPEFFECT_MOVE; GlobalUnlock(h); }
     CloseClipboard();
     return count > 0;
+}
+
+// How long the PNG file at p is, up to its end mark, or 0 if it is none.
+static size_t PngSize(const u8* p, size_t n) {
+    if (n < 8 || memcmp(p, "\x89PNG\r\n\x1a\n", 8)) return 0;
+    for (size_t at = 8; n - at >= 12;) {
+        size_t len = (size_t)p[at] << 24 | p[at + 1] << 16 | p[at + 2] << 8 | p[at + 3];
+        if (len > n - at - 12) break;
+        at += len + 12;
+        if (!memcmp(p + at - len - 8, "IEND", 4)) return at;
+    }
+    return 0;
+}
+// Text comes first: spreadsheets and the like add a picture of it. Many programs offer a picture as a PNG file, which
+// may be transparent; the others leave it to Windows to make a bitmap of whatever they have.
+OpJob* StartPaste(HWND__* owner, const wchar_t* folder) {
+    if (!OpenClipboard(owner)) return nullptr;
+    u8* grab = nullptr;
+    size_t size = 0;
+    HBITMAP picture = nullptr;
+    if (HANDLE h = GetClipboardData(CF_UNICODETEXT)) if (const wchar_t* s = (const wchar_t*)GlobalLock(h)) {
+        size_t n = wcsnlen(s, GlobalSize(h) / sizeof(wchar_t));
+        bool blank = true;
+        for (size_t i = 0; i < n && blank; i++) blank = s[i] <= ' ';
+        int k = blank || n > INT_MAX ? 0 : WideCharToMultiByte(CP_UTF8, 0, s, (int)n, nullptr, 0, nullptr, nullptr);
+        if (k > 0 && (grab = (u8*)malloc(k)) != nullptr) size = WideCharToMultiByte(CP_UTF8, 0, s, (int)n, (char*)grab, k, nullptr, nullptr);
+        GlobalUnlock(h);
+    }
+    bool text = grab;
+    if (!text) if (HANDLE h = GetClipboardData(RegisterClipboardFormatW(L"PNG"))) if (const u8* p = (const u8*)GlobalLock(h)) {
+        size_t n = PngSize(p, GlobalSize(h));
+        if (n && (grab = (u8*)malloc(n)) != nullptr) { memcpy(grab, p, n); size = n; }
+        GlobalUnlock(h);
+    }
+    if (!grab) if (HANDLE h = GetClipboardData(CF_BITMAP)) picture = (HBITMAP)CopyImage(h, IMAGE_BITMAP, 0, 0, LR_CREATEDIBSECTION);
+    CloseClipboard();
+    if (!grab && !picture) return nullptr;
+    OpJob* j = (OpJob*)calloc(1, sizeof(OpJob));
+    if (!j) abort();
+    j->owner = owner;
+    j->op = Op::Paste;
+    j->count = 1;
+    j->grab = grab;
+    j->grabbed = size;
+    j->picture = picture;
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    size_t n = wcslen(folder);
+    _snwprintf_s(j->arg, _TRUNCATE, L"%s%s%s %04d-%02d-%02d %02d.%02d.%02d%s", folder, n && folder[n - 1] == '\\' ? L"" : L"\\", text ? L"Text" : L"Picture",
+                 t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, text ? L".txt" : L".png");
+    return StartJob(j);
 }
 
 // ------------------------------------------------------- Windows' own menu
