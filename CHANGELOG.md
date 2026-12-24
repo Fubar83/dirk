@@ -5,6 +5,13 @@ The text under a version becomes the text of its release on GitHub.
 ## Next
 
 - Dirk has an icon of its own
+- Each folder remembers how it is shown: the sorting, the size of the items and the groups. "Use this view in subfolders too" and
+  "Use this view for all other folders" in the list of commands (F1) go further
+- Groups by date, type, size or first letter: Ctrl+Shift+G, or "Group by" in the list of commands. A click on a heading marks what is in it
+- Sorting by the list of commands, which also works with thumbnails
+- Long names take two lines under thumbnails
+- Files can be dropped on programs, scripts and shortcuts to them
+- A version for PCs with an ARM processor
 
 ## 0.1.0
 

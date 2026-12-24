@@ -3,6 +3,7 @@
 #include "archive.h"
 #include <windows.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <shlobj.h>
 #include <shobjidl_core.h>
 #include <wincodec.h>
@@ -1311,6 +1312,37 @@ static bool RegText(const wchar_t* key, const wchar_t* value, wchar_t* out, DWOR
     DWORD size = chars * sizeof(wchar_t);
     out[0] = 0;
     return !RegGetValueW(HKEY_CLASSES_ROOT, key, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ, nullptr, out, &size) && out[0];
+}
+
+// Scripts often open in an editor instead; then there is no handler.
+static bool RunsFiles(const wchar_t* ext) {
+    wchar_t id[64];
+    DWORD n = ARRAYSIZE(id);
+    return SUCCEEDED(AssocQueryStringW(ASSOCF_NONE, ASSOCSTR_SHELLEXTENSION, ext, L"DropHandler", id, &n));
+}
+// Whether files can be dropped on this one: a program, a script that Windows runs, or a shortcut to one of them.
+bool TakesFiles(const wchar_t* path) {
+    static wchar_t last[kMaxPath];      // asked again for every movement of the pointer
+    static bool takes;
+    if (!wcscmp(path, last)) return takes;
+    wcsncpy_s(last, path, _TRUNCATE);
+    takes = false;
+    const wchar_t* ext = PathFindExtensionW(path);
+    bool known = false;
+    for (const wchar_t* x : {L".exe", L".com", L".bat", L".cmd", L".lnk", L".vbs", L".vbe", L".js", L".jse", L".wsf", L".py", L".pyw"}) known |= !_wcsicmp(ext, x);
+    if (!known) return false;
+    if (!_wcsicmp(ext, L".lnk")) {      // one to a folder is no program
+        IShellLinkW* l = nullptr;
+        IPersistFile* f = nullptr;
+        wchar_t to[MAX_PATH] = L"";
+        WIN32_FIND_DATAW d{};
+        if (SUCCEEDED(CoCreateInstance(CLSID_ShellLink, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&l))) && SUCCEEDED(l->QueryInterface(IID_PPV_ARGS(&f))) &&
+            SUCCEEDED(f->Load(path, STGM_READ))) l->GetPath(to, MAX_PATH, &d, 0);
+        if (f) f->Release();
+        if (l) l->Release();
+        return takes = to[0] && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _wcsicmp(PathFindExtensionW(to), L".lnk") && RunsFiles(PathFindExtensionW(to));
+    }
+    return takes = RunsFiles(ext);
 }
 
 // What a program file says about itself.

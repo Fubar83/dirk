@@ -101,6 +101,7 @@ struct DoneMsg : Msg {
 
 enum SortColumn { SortName, SortDate, SortType, SortSize };
 
+bool TakesFiles(const wchar_t* path);                               // a program or script that files can be dropped on
 void PostMsg(Msg* m);                                               // frees the message if the window is gone
 void FreeMsg(Msg* m);
 

@@ -1,6 +1,6 @@
 # Dirk
 
-A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 450 KB that needs nothing installed.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 480 KB that needs nothing installed.
 
 It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
 
@@ -13,7 +13,7 @@ It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its ow
 ## Download
 
 Get `dirk-x64.exe` from the [latest release](https://github.com/Fubar83/dirk/releases/latest) and run it; there is nothing to install.
-`dirk-x86.exe` is for 32-bit Windows only.
+`dirk-arm64.exe` is for PCs with an ARM processor, such as those with a Snapdragon, and `dirk-x86.exe` for 32-bit Windows only.
 
 The files are not signed yet, so Windows may warn the first time: choose "More info" and then "Run anyway". To remove Dirk, delete the file
 and the folder `%LOCALAPPDATA%\dirk`, where its settings are.
@@ -28,7 +28,7 @@ cmake --build build --config Release
 .\build\Release\dirk.exe
 ```
 
-`build-all.cmd` builds `dist\dirk-x64.exe` and `dist\dirk-x86.exe`. Use the 64-bit one on
+`build-all.cmd` builds `dist\dirk-x64.exe` and `dist\dirk-x86.exe`, and `dist\dirk-arm64.exe` if the ARM64 build tools are installed. Use the 64-bit one on
 64-bit Windows: there, Windows shows a 32-bit program other files in `System32` and leaves 64-bit extensions out of its menu. The app says so if
 you start the wrong one.
 
@@ -45,7 +45,7 @@ git tag v0.2.0
 git push origin v0.2.0
 ```
 
-GitHub then builds both versions, checks that they start, and publishes them as a release. It stops without publishing if the tag and the version
+GitHub then builds all three versions, checks that they start, and publishes them as a release. It stops without publishing if the tag and the version
 in `CMakeLists.txt` differ, if `CHANGELOG.md` says nothing about the version, or if the commit is not on `main`.
 
 To rehearse it, run "Build and release" by hand on the Actions page: that makes a draft release only you can see. Delete it afterwards.
