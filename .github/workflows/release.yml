@@ -65,7 +65,7 @@ jobs:
             if ($file.VersionInfo.ProductVersion -ne $env:VERSION) { throw "$name says it is version $($file.VersionInfo.ProductVersion)" }
             $p = Start-Process $file.FullName -PassThru
             $null = $p.Handle
-            for ($i = 0; $i -lt 60 -and !$p.HasExited -and !$p.MainWindowHandle; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh() }
+            for ($i = 0; $i -lt 60 -and !$p.HasExited -and $p.MainWindowHandle -eq [IntPtr]::Zero; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh() }
             Start-Sleep 2
             if ($p.HasExited) { throw "$name stopped with code $($p.ExitCode)" }
             if (!$p.CloseMainWindow()) { throw "$name showed no window" }
