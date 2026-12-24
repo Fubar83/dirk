@@ -34,6 +34,22 @@ you start the wrong one.
 
 Runs on Windows 10 version 1703 and later. Needs Visual Studio 2022 and a Windows 10/11 SDK to build.
 
+### Release a version
+
+1. Set the new version in `CMakeLists.txt`, and write what changed under the same number in `CHANGELOG.md`.
+2. Commit and push that to `main`.
+3. Tag it and push the tag:
+
+```powershell
+git tag v0.2.0
+git push origin v0.2.0
+```
+
+GitHub then builds both versions, checks that they start, and publishes them as a release. It stops without publishing if the tag and the version
+in `CMakeLists.txt` differ, if `CHANGELOG.md` says nothing about the version, or if the commit is not on `main`.
+
+To rehearse it, run "Build and release" by hand on the Actions page: that makes a draft release only you can see. Delete it afterwards.
+
 ### Haft
 
 The folder `haft` is a git submodule: this repository records exactly which version of the library it was built with. In a copy made without

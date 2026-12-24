@@ -1,0 +1,113 @@
+# Builds Dirk for every change. A version tag, such as v0.2.0, also publishes a release.
+# Started by hand, it makes a draft release instead, which only people who can write to the repository see.
+name: Build and release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]+.[0-9]+.[0-9]+']
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-2022
+    timeout-minutes: 20
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          submodules: true
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check the version
+        id: version
+        run: |
+          if ((Get-Content CMakeLists.txt -Raw) -notmatch 'project\(dirk VERSION (\d+\.\d+\.\d+)') { throw 'No version in CMakeLists.txt' }
+          $version = $Matches[1]
+          "version=$version" >> $env:GITHUB_OUTPUT
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            if ($env:GITHUB_REF_NAME -ne "v$version") { throw "The tag is $env:GITHUB_REF_NAME, but CMakeLists.txt says $version" }
+            git merge-base --is-ancestor HEAD origin/main
+            if ($LASTEXITCODE) { throw 'The tagged commit is not on main' }
+          }
+
+      - name: Collect the release notes
+        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          $log = (Get-Content CHANGELOG.md -Raw) -replace "`r"
+          if ($log -notmatch "(?ms)^## $([regex]::Escape($env:VERSION))\b[^\n]*\n(.*?)(?=^## |\z)" -or !$Matches[1].Trim()) {
+            throw "CHANGELOG.md says nothing about $env:VERSION"
+          }
+          New-Item -ItemType Directory -Force dist | Out-Null
+          $Matches[1].Trim() + "`n`n" + (Get-Content .github/release-footer.md -Raw) | Set-Content dist/notes.md
+
+      - name: Build
+        shell: cmd
+        run: build-all.cmd
+
+      - name: Check that both versions start and close
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          foreach ($name in 'dirk-x64.exe', 'dirk-x86.exe') {
+            $file = Get-Item "dist/$name"
+            if ($file.VersionInfo.ProductVersion -ne $env:VERSION) { throw "$name says it is version $($file.VersionInfo.ProductVersion)" }
+            $p = Start-Process $file.FullName -PassThru
+            $null = $p.Handle
+            for ($i = 0; $i -lt 60 -and !$p.HasExited -and !$p.MainWindowHandle; $i++) { Start-Sleep -Milliseconds 500; $p.Refresh() }
+            Start-Sleep 2
+            if ($p.HasExited) { throw "$name stopped with code $($p.ExitCode)" }
+            if (!$p.CloseMainWindow()) { throw "$name showed no window" }
+            if (!$p.WaitForExit(15000)) { $p.Kill(); throw "$name did not close" }
+            if ($p.ExitCode) { throw "$name closed with code $($p.ExitCode)" }
+            "$name $($file.Length) bytes: starts and closes"
+          }
+
+      - name: List the checksums
+        run: |
+          Get-ChildItem dist/*.exe | ForEach-Object { "$((Get-FileHash $_).Hash.ToLower())  $($_.Name)" } | Tee-Object dist/SHA256SUMS.txt
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: dirk
+          path: dist/
+          if-no-files-found: error
+
+  release:
+    if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: dirk
+          path: dist
+
+      - name: Publish
+        working-directory: dist
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.build.outputs.version }}
+        run: |
+          sha256sum --check <(tr -d '\r' < SHA256SUMS.txt)
+          { cat notes.md; printf '\nSHA-256:\n```\n'; tr -d '\r' < SHA256SUMS.txt; printf '```\n'; } > body.md
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            gh release create "$GITHUB_REF_NAME" dirk-x64.exe dirk-x86.exe --verify-tag --title "Dirk $VERSION" --notes-file body.md
+          else
+            gh release create "draft-$VERSION" dirk-x64.exe dirk-x86.exe --draft --target "$GITHUB_SHA" --title "Draft of Dirk $VERSION" --notes-file body.md
+          fi
