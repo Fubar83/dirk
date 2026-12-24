@@ -2,6 +2,10 @@
 
 The text under a version becomes the text of its release on GitHub.
 
+## Next
+
+- Dirk has an icon of its own
+
 ## 0.1.0
 
 The first release of Dirk, a small, keyboard-first file manager for Windows.
