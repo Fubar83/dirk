@@ -2,7 +2,7 @@
 
 The text under a version becomes the text of its release on GitHub.
 
-## Next
+## 0.2.0
 
 - Dirk has an icon of its own
 - Each folder remembers how it is shown: the sorting, the size of the items and the groups. "Use this view in subfolders too" and
