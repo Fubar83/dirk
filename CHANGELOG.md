@@ -2,6 +2,12 @@
 
 The text under a version becomes the text of its release on GitHub.
 
+## Next
+
+- Tabs can be dragged to another Dirk window, or outside for a new one. Alt+N opens a window, Alt+Shift+N moves the tab to one
+- Dirk can be the default for opening folders and for Win+E: "Make Dirk the default for opening folders" in the list of commands (F1)
+- Several windows no longer overwrite each other's bookmarks and settings
+
 ## 0.2.0
 
 - Dirk has an icon of its own

@@ -101,6 +101,11 @@ struct DoneMsg : Msg {
 
 enum SortColumn { SortName, SortDate, SortType, SortSize };
 
+// Whether Windows opens folders with Dirk. Only for this user, in the registry.
+enum class Standard : haft::u8 { No, Yes, Other };     // Other: with a copy of Dirk in another place
+Standard IsStandard();
+bool SetStandard(bool on);                      // off: back to what it was before
+void RepairStandard();                          // Dirk was moved: if the file that Windows would start is gone, it is this one from now on
 bool TakesFiles(const wchar_t* path);                               // a program or script that files can be dropped on
 void PostMsg(Msg* m);                                               // frees the message if the window is gone
 void FreeMsg(Msg* m);

@@ -61,7 +61,6 @@ struct FolderView { wchar_t* path; int zoom, sort; bool asc, grouped, below; }; 
 static Arr<FolderView> g_views;
 static FolderView g_normal{nullptr, 0, SortName, true, false, false};               // all other folders
 static bool g_views_known;          // the settings come from a version that remembers them
-static double g_views_at;           // when to save them, or 0
 
 struct Pane { u32 id; Arr<Tab*> tabs; int active; Rect rect; };
 struct Place { wchar_t name[64]; wchar_t path[MAX_PATH]; wchar_t icon; float used; u64 free_bytes, total; bool drive, loose; };
@@ -133,7 +132,7 @@ enum Cmd : u8 {
     cMark, cMarkAll, cInvert, cSameType, cCopy, cCut, cPaste, cCopyPath,
     cOpen, cOpenTab, cExplorer, cTerminal, cProperties,
     cFlat, cSizes, cHidden, cIgnored, cGrid, cBigger, cSmaller, cGroup, cGroupDate, cGroupType, cGroupSize, cSortName, cSortDate, cSortType, cSortSize, cViewBelow, cViewNormal, cViewForget, cSidebar, cFBar, cPerf, cAnim,
-    cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts,
+    cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts, cNewWindow, cTabWindow, cStandard, cNotStandard,
     cBin, cRestore, cEmptyBin, cEject,
     cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
     cOpenWith, cUnpack, cPack,
@@ -232,6 +231,10 @@ static const CmdInfo kCmds[] = {
     {cThemeEmber, icon::Palette, L"Theme: Ember", nullptr, 0, 0, Always},
     {cWinAccent, icon::Palette, L"Toggle Windows accent colour", nullptr, 0, 0, Always},
     {cMenuExts, icon::Check, L"Choose what the Windows menu shows", nullptr, 0, 0, FilesOnly},
+    {cNewWindow, icon::OpenNew, L"New window", L"Alt+N", 'N', ModAlt, Always},
+    {cTabWindow, icon::OpenNew, L"Move this tab to a new window", L"Alt+Shift+N", 'N', ModAlt | ModShift, Always},
+    {cStandard, icon::Folder, L"Make Dirk the default for opening folders", nullptr, 0, 0, Always},
+    {cNotStandard, icon::Undo, L"Stop being the default: open folders in File Explorer again", nullptr, 0, 0, Always},
     {cRenameAll, icon::Rename, L"Rename several items", L"Ctrl+Shift+R", 'R', ModCtrl | ModShift, FilesOnly},
     {cSync, icon::Refresh, L"Sync the two panes", L"Ctrl+Shift+M", 'M', ModCtrl | ModShift, FilesOnly},
     {cDupes, icon::Copy, L"Find duplicates in this folder and below", L"Ctrl+Shift+D", 'D', ModCtrl | ModShift, FilesOnly},
@@ -258,7 +261,10 @@ static bool InBinTab(const Tab& t) { return t.kind == Kind::Files && IsBin(t.pat
 static bool IsList(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files && !InBinTab(Cur(p)); }
 static bool IsFiles(Pane* p) { return IsList(p) && !Cur(p).arc; }      // a real folder, which things can be put in
 static bool NotInArc(const CmdInfo& c, const Tab& t) { return t.arc && t.kind == Kind::Files && c.when & FilesOnly && !(c.when & InArc); }
+static Standard g_standard;             // as last read
 static bool Allowed(const CmdInfo& c, const Tab& t) {
+    if (c.id == cStandard) return g_standard != Standard::Yes;
+    if (c.id == cNotStandard) return g_standard != Standard::No;
     bool bin = InBinTab(t);
     if (c.when & BinOnly) return bin;
     if (NotInArc(c, t)) return false;
@@ -602,7 +608,6 @@ static void UseView(Tab& t) { int i = FindView(t.path); UseView(t, i < 0 ? ViewA
 static bool OwnList(const Tab& t) { return t.kind == Kind::Files && !t.flat && !t.search && !t.dupes; }     // not one of search results and the like
 // Tabs that are open follow when what others inherit has changed.
 static void ShowViews() { for (Pane* p : g_panes) for (Tab* t : p->tabs) if (OwnList(*t)) { UseView(*t); if (t->renaming < 0) Rebuild(*t); } }
-static void SaveViews() { g_views_at = g_ui->time + 1; }
 static void RememberView(Tab& t) {
     if (!OwnList(t)) return;
     int i = FindView(t.path);
@@ -614,7 +619,7 @@ static void RememberView(Tab& t) {
         g_views.Push(v);
         if (g_views.n > 1000) ForgetView(0);
     }
-    SaveViews();
+
 }
 
 static void CloseTool();
@@ -1653,6 +1658,71 @@ static void SideKeys(Ui& ui) {
     if (open) OpenPlace(ui, rows[at].path);
 }
 
+// ------------------------------------------------------------- other windows
+// Each window is a process of its own, so a tab goes from one to another as text: a line for each of these, then "b" and
+// "f" lines for the folders to go back and forward to. The new window reads the folder again; marks stay behind.
+static void TabText(Tab& t, Arr<wchar_t>& out) {
+    Entry* e = At(t, t.cursor);
+    Str at = e ? t.list->Name(*e) : Str{};
+    auto line = [&](Str s) { memcpy(out.Grow((int)s.size()), s.data(), s.size() * sizeof(wchar_t)); out.Push(L'\n'); };
+    wchar_t b[16];
+    line(t.path);
+    line(Fmt(b, L"%d", (int)t.flat | t.search << 1 | t.dupes << 2));
+    line(t.filter.View());
+    line(at.size() < 260 ? at : Str{});
+    for (auto* list : {&t.back, &t.fwd}) for (int i = Max(0, list->n - 10); i < list->n; i++) { out.Push(list == &t.back ? L'b' : L'f'); line((*list)[i]); }
+}
+static bool AddTab(Ui& ui, Pane* pane, Str s) {
+    auto next = [&](Str& l) {
+        size_t n = s.find(L'\n');
+        if (n == Str::npos) return false;
+        l = s.substr(0, n);
+        s = s.substr(n + 1);
+        return true;
+    };
+    Str path, flags, filter, at, l;
+    wchar_t p[kMaxPath];
+    if (!next(path) || !next(flags) || !next(filter) || !next(at) || path.empty() || path.size() >= kMaxPath) return false;
+    memcpy(p, path.data(), path.size() * sizeof(wchar_t));
+    p[path.size()] = 0;
+    Tab& t = NewTab(ui, pane, Kind::Files, p);
+    int f = flags.empty() ? 0 : flags[0] - L'0';
+    t.flat = f & 1;
+    t.search = f & 2;
+    t.dupes = f & 4;
+    t.filter.Set(filter);
+    if (at.size() < ARRAYSIZE(t.reselect)) { memcpy(t.reselect, at.data(), at.size() * sizeof(wchar_t)); t.reselect[at.size()] = 0; }
+    while (next(l)) {
+        if (l.size() < 2 || l.size() >= kMaxPath) continue;
+        memcpy(p, l.data() + 1, (l.size() - 1) * sizeof(wchar_t));
+        p[l.size() - 1] = 0;
+        (l[0] == 'b' ? t.back : t.fwd).Push(_wcsdup(p));
+    }
+    if (f) Load(ui, t);
+    return true;
+}
+static bool OpenWindow(Ui& ui, Tab& t, bool at_mouse) {
+    if (t.kind != Kind::Files) { ui.Toast(L"Only tabs with folders can have a window of their own", icon::Info); return false; }
+    wchar_t args[MAX_PATH + 40];
+    Str a = Fmt(args, g_settings[0] ? L"--window%s --settings \"%s\"" : g_settings_on ? L"--window%s" : L"--window%s --plain", at_mouse ? L" --at-mouse" : L"", g_settings);
+    Arr<wchar_t> text;
+    TabText(t, text);
+    bool ok = NewWindow(a.data(), {text.data, (size_t)text.n});
+    text.Free();
+    if (!ok) ui.Toast(L"Windows could not open another window", icon::Info);
+    return ok;
+}
+struct GivenTab { wchar_t* text; int n; Vec2 at; };
+static Arr<GivenTab> g_given;
+static bool OnTab(Ui& ui, Str s, Vec2 at) {
+    if (ui.AnyOpen() || s.empty() || !g_focus || !g_focus->tabs.n) return false;       // a question is open here
+    GivenTab g{(wchar_t*)malloc(s.size() * sizeof(wchar_t)), (int)s.size(), at};
+    if (!g.text) return false;
+    memcpy(g.text, s.data(), s.size() * sizeof(wchar_t));
+    g_given.Push(g);
+    return true;
+}
+
 static void Exec(Ui& ui, Cmd c) {
     if (!g_focus->tabs.n) return;
     Tab& t = Cur();
@@ -1772,6 +1842,19 @@ static void Exec(Ui& ui, Cmd c) {
             g_pal.stay = true;
         });
         break;
+    case cNewWindow: OpenWindow(ui, t, false); break;
+    case cTabWindow: {
+        int all = 0;
+        for (Pane* q : g_panes) all += q->tabs.n;
+        if (all > 1 && OpenWindow(ui, t, false)) CloseTab(ui, g_focus, g_focus->active);
+        break;
+    }
+    case cStandard: case cNotStandard: {
+        bool on = c == cStandard, ok = SetStandard(on);
+        g_standard = IsStandard();
+        ui.Toast(!ok ? L"Windows did not allow all of that" : on ? L"Folders and Win+E open in Dirk now. Keep dirk.exe where it is" : L"Folders open as they did before", ok ? info.icon : icon::Info);
+        break;
+    }
     case cUndo: case cRedo: Undo(ui, c == cRedo); break;
     case cQuit: ui.Quit(); break;
     case cOtherPane: SetFocus(ui, other); break;
@@ -1927,8 +2010,9 @@ static void Exec(Ui& ui, Cmd c) {
     }
     case cOpenTab: if (e && Enterable(*t.list, *e, true)) NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1); break;
     case cExplorer: {
+        if (!e) { ShellExecuteW(ui.hwnd, L"open", t.path, nullptr, nullptr, SW_SHOWNORMAL); break; }      // this verb stays with Explorer, also if Dirk is the default
         wchar_t arg[kMaxPath + 16];
-        Fmt(arg, e ? L"/select,\"%s\"" : L"\"%s\"", e ? p : t.path);
+        Fmt(arg, L"/select,\"%s\"", p);
         ShellExecuteW(ui.hwnd, nullptr, L"explorer.exe", arg, nullptr, SW_SHOWNORMAL);
         break;
     }
@@ -1979,7 +2063,7 @@ static void Exec(Ui& ui, Cmd c) {
         if (on || !SameView(v, ViewAbove(t.path))) g_views.Push(v); else free(v.path);
         ui.Toast(on ? L"Subfolders without a view of their own now look like this one" : L"Only this folder looks like this now", icon::Folder);
         ShowViews();
-        SaveViews();
+
         break;
     }
     case cViewNormal:
@@ -1987,7 +2071,7 @@ static void Exec(Ui& ui, Cmd c) {
         for (int i = g_views.n; i--;) if (!g_views[i].below && SameView(g_views[i], ViewAbove(g_views[i].path))) ForgetView(i);
         ui.Toast(L"Folders without a view of their own now look like this one", icon::Folder);
         ShowViews();
-        SaveViews();
+
         break;
     case cViewForget:
         ForgetView(FindView(t.path));
@@ -2177,7 +2261,7 @@ static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_
 static void SidebarView(Ui& ui, Rect r) {
     const Theme& th = ui.theme;
     ui.Fill(r, th.side);
-    Rect top = r.CutTop(32);
+    Rect top = r.CutTop(ux::Title);
     ui.Fill(top, th.window);
     ui.Fill({top.x0, top.y1 - 1, top.x1, top.y1}, th.border);
     ui.PushId(0x51DE);
@@ -2240,13 +2324,6 @@ static void SidebarView(Ui& ui, Rect r) {
         if (!g_places[i].drive) PlaceRow(ui, in.CutTop(24), 100 + i, g_places[i].name, g_places[i].path, g_places[i].icon, nullptr, row++ == at);
     ui.EndScroll(r, ui.MakeId(1), content, scroll);
     ui.PopId();
-}
-
-static void EmptyState(Ui& ui, Rect r, wchar_t glyph, Str title, Str detail) {
-    Rect c = r.Center(Min(r.W() - 20, 420.0f), 90);
-    ui.Icon(c.CutTop(42), glyph, 26, ui.theme.faint);
-    ui.Text(c.CutTop(24), title, {Font::Semibold, 13}, ui.theme.text, Align::Center);
-    ui.Text(c.CutTop(20), detail, {Font::Text, 12}, ui.theme.muted, Align::Center);
 }
 
 // Mouse behaviour shared by rows and tiles. Returns true if the item was opened (t may have changed).
@@ -2559,35 +2636,35 @@ static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
 
 message:
     if (!t.list) {
-        if (ui.time - t.load_started > 0.15) EmptyState(ui, r, icon::Folder, L"Loading\u2026", t.path);
+        if (ui.time - t.load_started > 0.15) ui.Empty(r, icon::Folder, L"Loading\u2026", t.path);
         else ui.WakeIn(0.16);
     } else if (ArcError arc = (ArcError)t.list->arc; arc != ArcError::None) {
         bool word = arc == ArcError::Password || arc == ArcError::Wrong;
-        EmptyState(ui, r, word || arc == ArcError::NoCrypt ? icon::Lock : icon::Zip, word ? L"This archive has a password" : ArcText(arc),
+        ui.Empty(r, word || arc == ArcError::NoCrypt ? icon::Lock : icon::Zip, word ? L"This archive has a password" : ArcText(arc),
                    word ? L"Press Enter to type it." : arc == ArcError::NotOne || arc == ArcError::Odd || arc == ArcError::NoCrypt ? L"Go up, and Shift+Enter opens it with its own app." : L"What is in it can't be listed.");
     } else if (t.list->error) {
         if (t.path[1] == ':' && !(DriveMask() >> ((FoldCase(t.path[0]) - 'a') & 31) & 1)) {
             wchar_t b[64];
-            EmptyState(ui, r, icon::Drive, Fmt(b, L"Drive %c: is not connected", t.path[0]), L"This folder comes back when the drive does.");
+            ui.Empty(r, icon::Drive, Fmt(b, L"Drive %c: is not connected", t.path[0]), L"This folder comes back when the drive does.");
             return;
         }
         bool denied = t.list->error == ERROR_ACCESS_DENIED;
-        EmptyState(ui, r, denied ? icon::Lock : icon::Folder, denied ? L"You don't have access to this folder" : L"This folder can't be opened",
+        ui.Empty(r, denied ? icon::Lock : icon::Folder, denied ? L"You don't have access to this folder" : L"This folder can't be opened",
                    denied ? L"Run as an administrator, or pick another folder." : L"It may have been moved, renamed or deleted.");
-    } else if (t.list->bin && !t.filter.len) EmptyState(ui, r, icon::Delete, L"The Recycle Bin is empty", L"What you delete can be restored from here.");
-    else if (t.list->bin) EmptyState(ui, r, icon::Search, L"No matches", L"Press Esc to show everything in the Recycle Bin.");
-    else if (t.dupes && (t.job || t.unsorted)) EmptyState(ui, r, icon::Copy, L"Looking for duplicates\u2026", t.path);
-    else if (t.dupes && !t.filter.len) EmptyState(ui, r, icon::Check, L"No duplicates", t.list->skipped ? L"Files ignored by git were left out. Ctrl+I includes them." : L"No two files here or below have the same content.");
-    else if (t.job || t.unsorted) EmptyState(ui, r, icon::Search, L"Searching\u2026", t.path);
-    else if (t.arc && t.filter.len && t.search) EmptyState(ui, r, icon::Search, L"No matches in this archive", L"Press Esc to leave the search.");
-    else if (t.arc && !t.filter.len) EmptyState(ui, r, icon::Zip, L"There is nothing in here", {});
-    else if (t.filter.len && t.search) EmptyState(ui, r, icon::Search, L"No matches",
+    } else if (t.list->bin && !t.filter.len) ui.Empty(r, icon::Delete, L"The Recycle Bin is empty", L"What you delete can be restored from here.");
+    else if (t.list->bin) ui.Empty(r, icon::Search, L"No matches", L"Press Esc to show everything in the Recycle Bin.");
+    else if (t.dupes && (t.job || t.unsorted)) ui.Empty(r, icon::Copy, L"Looking for duplicates\u2026", t.path);
+    else if (t.dupes && !t.filter.len) ui.Empty(r, icon::Check, L"No duplicates", t.list->skipped ? L"Files ignored by git were left out. Ctrl+I includes them." : L"No two files here or below have the same content.");
+    else if (t.job || t.unsorted) ui.Empty(r, icon::Search, L"Searching\u2026", t.path);
+    else if (t.arc && t.filter.len && t.search) ui.Empty(r, icon::Search, L"No matches in this archive", L"Press Esc to leave the search.");
+    else if (t.arc && !t.filter.len) ui.Empty(r, icon::Zip, L"There is nothing in here", {});
+    else if (t.filter.len && t.search) ui.Empty(r, icon::Search, L"No matches",
         t.list->skipped ? g_hidden ? L"Files ignored by git were skipped. Ctrl+I includes them." : L"Hidden and git-ignored files were skipped. Ctrl+H and Ctrl+I include them." :
         g_hidden ? L"Press Esc to leave the search." : L"Hidden folders were skipped. Ctrl+H includes them.");
-    else if (WantsGit(ParseQuery(t.filter.View()))) EmptyState(ui, r, icon::Check, GitOf(t.path) ? L"Git sees no changes here" : L"Not in a git repository", L"Press Esc to show everything.");
-    else if (t.filter.len) EmptyState(ui, r, icon::Search, L"No matches in this folder", L"Press Ctrl+F to search subfolders too.");
-    else if (t.list->ignored) EmptyState(ui, r, icon::Folder, L"Git ignores everything in this folder", L"Press Ctrl+I to show it.");
-    else EmptyState(ui, r, icon::Folder, L"This folder is empty", L"Press Ctrl+Shift+N to create a folder in it.");
+    else if (WantsGit(ParseQuery(t.filter.View()))) ui.Empty(r, icon::Check, GitOf(t.path) ? L"Git sees no changes here" : L"Not in a git repository", L"Press Esc to show everything.");
+    else if (t.filter.len) ui.Empty(r, icon::Search, L"No matches in this folder", L"Press Ctrl+F to search subfolders too.");
+    else if (t.list->ignored) ui.Empty(r, icon::Folder, L"Git ignores everything in this folder", L"Press Ctrl+I to show it.");
+    else ui.Empty(r, icon::Folder, L"This folder is empty", L"Press Ctrl+Shift+N to create a folder in it.");
 }
 
 static constexpr float kRow = 24;
@@ -3193,7 +3270,7 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     }
     ui.PushId(p->id);
     ui.Fill(r, th.panel);
-    Rect bar = r.CutTop(32);
+    Rect bar = r.CutTop(ux::Title);
     ui.Fill(bar, th.window);
     ui.Fill({bar.x0, bar.y1 - 1, bar.x1, bar.y1}, th.border);
     if (Caption(ui, bar)) bar.CutRight(16);
@@ -3229,11 +3306,11 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
         Tab& t = Cur(p);
         ui.PushId(t.id);
         ui.PushClip(r);
-        Rect nav = r.CutTop(30), line = nav;
+        Rect nav = r.CutTop(ux::Bar), line = nav;
         NavBar(ui, nav, t);
         nav = line;
         ui.Fill({nav.x0, nav.y1 - 1, nav.x1, nav.y1}, th.border);
-        Rect foot = r.CutBottom(25);
+        Rect foot = r.CutBottom(ux::Status);
         if (t.kind == Kind::Files) {
             if (ui.ModsDown() & ModCtrl) if (float w = ui.Wheel(r)) SetZoom(ui, t, t.zoom + (w > 0 ? 1 : -1));
             FilesView(ui, r, t, p == g_focus && !g_side_keys);
@@ -3270,28 +3347,86 @@ static void Layout(Ui& ui, Rect r) {
 }
 
 // Dropping a tab on another pane moves it there. With a single pane, its left and right edges open a second one.
+// The pane that a tab held there would go to, and where in it. side: 1 or 2 for a new pane left or right of it.
+static Pane* DockAt(Vec2 at, Rect& z, int& side) {
+    Pane* to = nullptr;
+    for (Pane* p : g_panes) if (p->rect.Contains(at)) to = p;
+    if (!to) return nullptr;
+    Rect r = z = to->rect;
+    float fx = (at.x - r.x0) / r.W();
+    side = g_panes.n > 1 || at.y < r.y0 + 62 ? 0 : fx < 0.28f ? 1 : fx > 0.72f ? 2 : 0;
+    if (side == 1) z.x1 = r.x0 + r.W() / 2;
+    if (side == 2) z.x0 = r.x0 + r.W() / 2;
+    return to;
+}
+// Tabs that were dragged here from another window.
+static void TakeTabs(Ui& ui) {
+    for (GivenTab& g : g_given) {
+        Rect z;
+        int side = 0, before = g_panes.n;
+        Pane* to = DockAt(g.at, z, side);
+        CloseTool();
+        if (to && side) to = NewPane(side == 1);
+        if (!to) to = g_focus;
+        if (AddTab(ui, to, {g.text, (size_t)g.n})) { g_focus = to; g_side_keys = false; ui.Focus(0); }
+        else if (g_panes.n > before) PrunePanes(ui);
+        free(g.text);
+    }
+    g_given.Clear();
+}
+static void DragLabel(Ui& ui, Str s) {
+    float w = Min(300.0f, ui.TextWidth(s) + 25), x = Clamp(ui.mouse.x + 12, 4.0f, Max(4.0f, ui.window.x1 - w - 4)), y = Clamp(ui.mouse.y + 8, 4.0f, Max(4.0f, ui.window.y1 - 30));
+    Rect g{x, y, x + w, y + 26};
+    ui.Shadow(g.Offset(0, 3), 4, 10, ui.theme.shadow);
+    ui.Box(g, ui.theme.raised, ui.theme.accent, 4);
+    ui.Text(g.Inset(12, 0), s, {}, ui.theme.text);
+}
 static void DockTabs(Ui& ui) {
+    Rect z;
+    int side = 0;
+    Vec2 at;
+    if (ui.TabOver(at) && DockAt(at, z, side)) {
+        ui.BeginOverlay();
+        ui.Box(z.Inset(3), Fade(ui.theme.accent, 0.18f), ui.theme.accent, 4);
+        ui.EndOverlay();
+    }
     if (!g_tabdrag.from) return;
     auto d = g_tabdrag;
     g_tabdrag = {};
-    Pane* to = nullptr;
-    for (Pane* p : g_panes) if (p->rect.Contains(ui.mouse)) to = p;
-    if (!to || d.index >= d.from->tabs.n) return;
-    Rect r = to->rect, z = r;
-    float fx = (ui.mouse.x - r.x0) / r.W();
-    int side = g_panes.n > 1 || ui.mouse.y < r.y0 + 62 ? 0 : fx < 0.28f ? 1 : fx > 0.72f ? 2 : 0;      // 1 left, 2 right
-    if (side == 1) z.x1 = r.x0 + r.W() / 2;
-    if (side == 2) z.x0 = r.x0 + r.W() / 2;
+    if (d.index >= d.from->tabs.n) return;
+    TabSpot place = ui.TabPlace();
+    if (place != TabSpot::Here && d.from->tabs[d.index]->kind == Kind::Files) {
+        Tab& t = *d.from->tabs[d.index];
+        int all = 0;
+        for (Pane* q : g_panes) all += q->tabs.n;
+        if (place == TabSpot::Outside && all == 1) return;       // it has a window of its own already
+        if (!d.drop) {
+            wchar_t b[200];
+            ui.BeginOverlay();
+            DragLabel(ui, place == TabSpot::Window ? Str{t.title} : Fmt(b, L"New window: %s", t.title));
+            ui.EndOverlay();
+            return;
+        }
+        bool gone;
+        if (place == TabSpot::Window) {
+            Arr<wchar_t> text;
+            TabText(t, text);
+            gone = ui.GiveTab({text.data, (size_t)text.n});
+            text.Free();
+            if (!gone) ui.Toast(L"The other window did not take the tab. Is it asking something?", icon::Info);
+        } else gone = OpenWindow(ui, t, true);
+        if (gone) CloseTab(ui, d.from, d.index);
+        return;
+    }
+    side = 0;
+    Pane* to = DockAt(ui.mouse, z, side);
+    if (!to) return;
     bool noop = to == d.from && (!side || d.from->tabs.n == 1);
     Tab* t = d.from->tabs[d.index];
     if (!d.drop) {
         ui.BeginOverlay();
         if (!noop) ui.Box(z.Inset(3), Fade(ui.theme.accent, 0.18f), ui.theme.accent, 4);
-        float w = Min(180.0f, ui.TextWidth(t->title) + 24);
-        Rect g{ui.mouse.x + 12, ui.mouse.y + 8, ui.mouse.x + 12 + w, ui.mouse.y + 34};
-        ui.Shadow(g.Offset(0, 3), 4, 10, ui.theme.shadow);
-        ui.Box(g, ui.theme.raised, ui.theme.accent, 4);
-        ui.Text(g.Inset(12, 0), t->title, {}, ui.theme.text);
+        DragLabel(ui, t->title);
         ui.EndOverlay();
         return;
     }
@@ -3377,7 +3512,7 @@ static void Inspector(Ui& ui, Rect r) {
     ui.Text(bar.Inset(12, 0), L"Inspector", {Font::Text, 12}, th.muted);
     Tab& t = Cur();
     Entry* e = t.kind == Kind::Files ? At(t, t.cursor) : nullptr;
-    if (!e) { EmptyState(ui, r, icon::Eye, L"Nothing to show", L"Move the cursor to an item."); ui.PopId(); return; }
+    if (!e) { ui.Empty(r, icon::Eye, L"Nothing to show", L"Move the cursor to an item."); ui.PopId(); return; }
 
     Str name = t.list->Name(*e);
     bool pic = HasThumb(*t.list, *e, true) && LookFor(*t.list, *e).icon != icon::Document;
@@ -3411,7 +3546,7 @@ static void Inspector(Ui& ui, Rect r) {
     Id sid = ui.MakeId(7);
     if (arc && g_peek && g_peek->arc) {
         ArcError why = (ArcError)g_peek->arc;
-        EmptyState(ui, r, why == ArcError::Password ? icon::Lock : icon::Zip, why == ArcError::Password ? L"This archive has a password" : ArcText(why), {});
+        ui.Empty(r, why == ArcError::Password ? icon::Lock : icon::Zip, why == ArcError::Password ? L"This archive has a password" : ArcText(why), {});
     } else if (e->dir || arc) {
         if (g_peek) {
             double content = g_peek_view.n * 22.0 + 8;
@@ -3444,7 +3579,7 @@ static void Inspector(Ui& ui, Rect r) {
             ui.Text({r.x0 + 12, y, r.x0 + 6000, y + 16}, line, {Font::Mono, 11}, m.binary ? th.faint : th.muted);
         }
         ui.EndScroll(r, sid, content, g_preview_scroll);
-    } else if (e->cloud) EmptyState(ui, r, icon::Download, L"Stored online", L"Opening it will download it.");
+    } else if (e->cloud) ui.Empty(r, icon::Download, L"Stored online", L"Opening it will download it.");
     ui.PopId();
 }
 
@@ -3659,15 +3794,17 @@ static void MakePanes(Ui& ui, wchar_t* at) {
     finish();
 }
 
+static bool SettingsChanged();
 // Saved shortly after a change as well as at the end, so it survives a restart of Windows.
 static void WatchSession(Ui& ui) {
     static double next;
     static bool first = true;
-    if (g_views_at && g_settings_on) {
-        if (ui.time < g_views_at) ui.WakeIn(g_views_at - ui.time + 0.01);
-        else { g_views_at = 0; SaveSettings(); }
-    }
-    if (g_keep_session || !g_settings_on) return;
+    static double look;
+    if (!g_settings_on) return;
+    // The other windows should have a change before the user gets there, or they would write over it.
+    if (ui.time >= look) { look = ui.time + 0.3; if (SettingsChanged()) SaveSettings(); }
+    else ui.WakeIn(look - ui.time + 0.01);
+    if (g_keep_session) return;
     if (ui.time < next) { ui.WakeIn(next - ui.time + 0.01); return; }
     Arr<wchar_t> now;
     PutPanes(now);
@@ -3689,7 +3826,7 @@ static bool OldSettingsPath(wchar_t (&out)[MAX_PATH]) {
     wcscat_s(out, L"\\flint\\demo.txt");
     return true;
 }
-static void LoadSettings() {
+static void LoadSettings(bool layout_only = false) {
     wchar_t p[MAX_PATH], line[kMaxPath + 8];
     FILE* f = nullptr;
     if (!SettingsPath(p)) return;
@@ -3699,6 +3836,7 @@ static void LoadSettings() {
         while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
         if (n < 3) continue;
         int v = _wtoi(line + 2);
+        if (layout_only && line[0] != 's' && line[0] != 'p' && line[0] != 'a') continue;
         switch (line[0]) {
         case 't': g_theme = Clamp(v, 0, (int)ThemeMode::Count - 1); break;
         case 'z': g_scale = Clamp(v, 60, 250); break;
@@ -3725,21 +3863,128 @@ static void LoadSettings() {
     fclose(f);
     if (g_session.n) g_session.Push(0);
 }
+// All windows share the file. One only writes it after a change of its own, and the others then read it again.
+static u64 g_saved, g_saved_layout;     // what the file and this window agreed on last
+static FILETIME g_saved_time;
+static bool g_reread;
+static void PutSettings(Arr<wchar_t>& o) {
+    Put(o, L"t %d\nz %d\nw %d\nf %d\n", g_theme, g_scale, (int)g_side_w, (int)g_side | g_fbar << 1 | g_hidden << 2 | g_info << 3 | g_ignored << 4);
+    for (wchar_t* b : g_bookmarks) Put(o, L"b %s\n", b);
+    for (wchar_t* x : g_skip) Put(o, L"x %s\n", x);
+    Put(o, L"n %d %d %d\n", g_normal.zoom, g_normal.sort, (int)g_normal.asc | g_normal.grouped << 1);
+    for (FolderView& v : g_views) Put(o, L"v %d %d %d %s\n", v.zoom, v.sort, (int)v.asc | v.grouped << 1 | v.below << 2, v.path);
+}
+static u64 HashText(const Arr<wchar_t>& a) {
+    u64 h = 14695981039346656037ull;
+    for (int i = 0; i < a.n && a.data[i]; i++) h = (h ^ a.data[i]) * 1099511628211ull;
+    return h;
+}
+static FILETIME SettingsTime() {
+    wchar_t p[MAX_PATH];
+    WIN32_FILE_ATTRIBUTE_DATA d{};
+    if (SettingsPath(p)) GetFileAttributesExW(p, GetFileExInfoStandard, &d);
+    return d.ftLastWriteTime;
+}
+static bool SettingsMoved() { FILETIME t = SettingsTime(); return CompareFileTime(&t, &g_saved_time) != 0; }
+static void SettingsAgree() {
+    Arr<wchar_t> o;
+    PutSettings(o);
+    g_saved = HashText(o);
+    g_saved_layout = HashText(g_session);
+    g_saved_time = SettingsTime();
+    o.Free();
+}
+static bool SettingsChanged() {
+    Arr<wchar_t> o;
+    PutSettings(o);
+    bool changed = HashText(o) != g_saved;
+    o.Free();
+    return changed;
+}
+static void Reread(Ui& ui) {
+    g_reread = false;
+    if (!g_settings_on || !SettingsMoved()) return;
+    if (SettingsChanged()) return;                // ours are newer, and about to be written
+    Arr<wchar_t> own = g_session;
+    g_session = {};
+    for (wchar_t* b : g_bookmarks) free(b);
+    for (wchar_t* x : g_skip) free(x);
+    for (FolderView& v : g_views) free(v.path);
+    g_bookmarks.Clear();
+    g_skip.Clear();
+    g_views.Clear();
+    LoadSettings();
+    if (g_keep_session) own.Free(); else { g_session.Free(); g_session = own; }
+    ui.SetTheme((ThemeMode)g_theme);
+    ui.SetZoom(g_scale / 100.0f);
+    u64 layout = g_saved_layout;
+    SettingsAgree();
+    if (!g_keep_session) g_saved_layout = layout;
+}
 static void SaveSettings() {
     wchar_t p[MAX_PATH], fresh[MAX_PATH + 8];
     FILE* f = nullptr;
     if (!SettingsPath(p)) return;
+    if (g_keep_session && SettingsMoved()) { g_session.Clear(); LoadSettings(true); g_saved_layout = HashText(g_session); }     // the layout is another window's
+    Arr<wchar_t> text;
+    PutSettings(text);
+    bool same = HashText(text) == g_saved && HashText(g_session) == g_saved_layout;
+    text.Push(0);
+    struct Freed { Arr<wchar_t>& a; ~Freed() { a.Free(); } } freed{text};
+    if (same) return;
     // Written next to the old file and then swapped in, so a crash cannot leave half of it.
     swprintf_s(fresh, L"%s.new", p);
     if (_wfopen_s(&f, fresh, L"w, ccs=UTF-8") || !f) return;
-    fwprintf(f, L"t %d\nz %d\nw %d\nf %d\n", g_theme, g_scale, (int)g_side_w, (int)g_side | g_fbar << 1 | g_hidden << 2 | g_info << 3 | g_ignored << 4);
-    for (wchar_t* b : g_bookmarks) fwprintf(f, L"b %s\n", b);
-    for (wchar_t* x : g_skip) fwprintf(f, L"x %s\n", x);
-    fwprintf(f, L"n %d %d %d\n", g_normal.zoom, g_normal.sort, (int)g_normal.asc | g_normal.grouped << 1);
-    for (FolderView& v : g_views) fwprintf(f, L"v %d %d %d %s\n", v.zoom, v.sort, (int)v.asc | v.grouped << 1 | v.below << 2, v.path);
+    fputws(text.data, f);
     if (g_session.n) fputws(g_session.data, f);
     bool bad = ferror(f);
-    if (!fclose(f) && !bad) MoveFileExW(fresh, p, MOVEFILE_REPLACE_EXISTING);
+    if (!fclose(f) && !bad && MoveFileExW(fresh, p, MOVEFILE_REPLACE_EXISTING)) { SettingsAgree(); TellWindows(); }
+}
+
+// ------------------------------------------------- folders from other programs
+// Windows starts "dirk --open folder". If a window is open already, that one gets the folder, as a tab.
+static Arr<wchar_t> g_handed;       // paths, each with its null; an empty one only asks for the window
+static u32 WindowId() {             // the same for all that use the same settings
+    wchar_t p[MAX_PATH];
+    return SettingsPath(p) ? (u32)HashName(p) & 0x7fffffff | 1 : 0;
+}
+static bool AddHanded(Str s) {
+    if (s.size() >= kMaxPath || s.find(L'\0') != Str::npos) return false;
+    memcpy(g_handed.Grow((int)s.size()), s.data(), s.size() * sizeof(wchar_t));
+    g_handed.Push(0);
+    return true;                    // opened by the next frame: this can arrive in the middle of one
+}
+static bool OnHanded(Ui&, Str s) { return AddHanded(s); }
+static void OpenHanded(Ui& ui) {
+    if (!g_handed.n || ui.AnyOpen() || !g_focus || !g_focus->tabs.n) return;      // a question is answered first
+    for (const wchar_t *p = g_handed.data, *end = p + g_handed.n; p < end; p += wcslen(p) + 1) {
+        if (!*p) continue;
+        CloseTool();
+        g_side_keys = false;
+        ui.Focus(0);
+        bool found = false;
+        auto look = [&](Pane* q) {
+            for (int i = 0; i < q->tabs.n && !found; i++) if (q->tabs[i]->kind == Kind::Files && !_wcsicmp(q->tabs[i]->path, p)) { q->active = i; g_focus = q; found = true; }
+        };
+        look(g_focus);
+        for (Pane* q : g_panes) if (!found) look(q);
+        if (!found) NewTab(ui, g_focus, Kind::Files, p);
+    }
+    g_handed.Clear();
+    ui.Redraw();
+}
+// What Windows passes on: "D:\" in quotes arrives as D:" since the backslash is taken to belong to the quote.
+static bool HandedPath(const wchar_t* arg, wchar_t (&out)[kMaxPath]) {
+    wchar_t p[kMaxPath];
+    size_t n = wcslen(arg);
+    if (!n || n >= kMaxPath - 1) return false;
+    wcscpy_s(p, arg);
+    if (p[n - 1] == '"') p[n - 1] = '\\';
+    DWORD got = GetFullPathNameW(p, kMaxPath, out, nullptr);
+    if (!got || got >= kMaxPath) return false;
+    while (got > 3 && out[got - 1] == '\\') out[--got] = 0;
+    DWORD a = GetFileAttributesW(out);
+    return a == INVALID_FILE_ATTRIBUTES || a & FILE_ATTRIBUTE_DIRECTORY;       // one that can't be read says so in its tab
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
@@ -3747,7 +3992,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     if (!g_places.n) return 1;
     static const wchar_t* start[2];
     static Kind kind = Kind::Files;
-    bool plain = false;
+    static bool window;                 // one more, with the tab that StartTab has
+    bool plain = false, open = false, at_mouse = false;
+    const wchar_t* folder = nullptr;
     int argc = 0, paths = 0, theme = -1;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
     for (int i = 1; i < argc; i++) {
@@ -3757,12 +4004,27 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         else if (!wcscmp(argv[i], L"--gallery")) kind = Kind::Gallery;
         else if (!wcscmp(argv[i], L"--plain")) plain = true;            // ignore saved settings and leave them alone
         else if (!wcscmp(argv[i], L"--settings") && more) wcsncpy_s(g_settings, argv[++i], _TRUNCATE);
+        else if (!wcscmp(argv[i], L"--window")) window = true;
+        else if (!wcscmp(argv[i], L"--at-mouse")) at_mouse = true;
+        else if (!wcscmp(argv[i], L"--open")) { open = true; if (more && argv[i + 1][0] != '-') folder = argv[++i]; }
         else if (!wcscmp(argv[i], L"--theme") && more) theme = Clamp(_wtoi(argv[++i]), 0, (int)ThemeMode::Count - 1);
         else if (argv[i][0] != '-' && paths < 2) start[paths++] = argv[i];
     }
+    static HANDLE starting;             // several folders opened at once: the first makes the window, and the others wait for it
+    u32 id = plain ? 0 : WindowId();
+    if (open) {
+        wchar_t p[kMaxPath] = L"", name[40];
+        if (folder && !HandedPath(folder, p)) p[0] = 0;
+        if (id && (starting = CreateMutexW(nullptr, FALSE, Fmt(name, L"dirk-%08x", id).data()))) WaitForSingleObject(starting, 5000);
+        if (HandOver(id, p)) return 0;
+        AddHanded(p);                   // to ourselves, for the first frame
+        paths = 0;
+    }
     if (!plain) LoadSettings();
     g_settings_on = !plain;
-    g_keep_session = paths || kind != Kind::Files;
+    if (!plain) SettingsAgree();
+    StartTab();                         // before anything else is started
+    g_keep_session = paths || window || kind != Kind::Files;
     if (theme >= 0) g_theme = theme;
     if (!start[0]) start[0] = g_places[0].path;
     if (!start[1]) start[1] = paths ? start[0] : g_places[Min(2, g_places.n - 1)].path;
@@ -3771,10 +4033,17 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app.title = L"Dirk";
     app.width = 1240;
     app.on_post = OnPost;
+    app.id = id;
+    app.on_handed = OnHanded;
+    app.on_tab = OnTab;
+    float zoom = g_scale / 100.0f;
+    if (at_mouse) app.at_mouse = {((g_side ? g_side_w : 0) + 70) * zoom, ux::Title / 2 * zoom};       // on its tab
+    app.on_told = [](Ui&) { g_reread = true; };
     app.on_drives = [](Ui&) { ReadDrives(true); };
     app.on_render = [](Ui&, u32 format) { ClipboardRender(format, [](Arr<wchar_t>& paths) { return Fetch(*g_ui, paths); }); };
     app.on_activate = [](Ui& ui) {
         ReadDrives(false);
+        g_reread = true;
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && IsLoose(t->path)) t->changed_at = ui.time - 1;     // these are not watched
         if (g_panes.n) WatchFolders(true);      // git only reports what happens at the top of its own folder
     };
@@ -3784,11 +4053,14 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
             init = true;
             g_ui = &ui;
             ReadDrives(true);
+            if (g_settings_on) RepairStandard();
+            g_standard = IsStandard();
             TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void*) { CleanTemp(false); }, nullptr, nullptr);
             ui.SetTheme((ThemeMode)g_theme);
             ui.SetZoom(g_scale / 100.0f);
             g_focus = NewPane();
             if (kind != Kind::Files) NewTab(ui, g_focus, kind, nullptr);
+            else if (window && AddTab(ui, g_focus, StartTab())) {}
             else if (g_session.n && !g_keep_session) {
                 wchar_t* text = _wcsdup(g_session.data);
                 MakePanes(ui, text);
@@ -3808,10 +4080,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
 #endif
 #endif
         }
+        else if (starting) { ReleaseMutex(starting); CloseHandle(starting); starting = nullptr; }     // the window can be found now
+        if (g_reread) Reread(ui);
+        TakeTabs(ui);
+        OpenHanded(ui);
         Frame(ui);
-        if (g_focus && g_focus->tabs.n) WatchSession(ui);
+        if (starting) ui.Redraw();
         g_theme = (int)ui.GetTheme();
         g_scale = (int)(ui.GetZoom() * 100 + 0.5f);
+        if (g_focus && g_focus->tabs.n) WatchSession(ui);
     };
     int code = Run(app);
     if (!g_keep_session && g_focus && g_focus->tabs.n) { g_session.Clear(); PutPanes(g_session); g_session.Push(0); }

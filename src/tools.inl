@@ -4,14 +4,14 @@ constexpr Id kRenFind = 0xBA7C0100, kRenWith = 0xBA7C0200, kRenName = 0xBA7C0300
 static Rect ToolBar(Ui& ui, Rect& r, wchar_t glyph, Str title) {
     const Theme& th = ui.theme;
     ui.Fill(r, th.panel);
-    Rect bar = r.CutTop(32);
+    Rect bar = r.CutTop(ux::Title);
     ui.Fill(bar, th.window);
     ui.Fill({bar.x0, bar.y1 - 1, bar.x1, bar.y1}, th.border);
     Caption(ui, bar);
     bar.CutLeft(12);
     ui.Icon(bar.CutLeft(16), glyph, 13, th.accent);
     bar.CutLeft(8);
-    ui.Text(bar, title, {Font::Semibold, 12.5f}, th.text);
+    ui.Text(bar, title, ux::Strong, th.text);
     return bar;
 }
 
@@ -384,11 +384,11 @@ static void SyncView(Ui& ui, Rect r) {
     bool go = false, close = false;
     if (!g.m) {
         Str s = FormatCount(g.scanned, n1);
-        EmptyState(ui, r, icon::Refresh, L"Comparing\u2026", Fmt(b, L"%.*s items looked at", (int)s.size(), s.data()));
-    } else if (g.m->failed) EmptyState(ui, r, icon::Lock, L"One of the folders can't be read", L"Nothing can be compared.");
+        ui.Empty(r, icon::Refresh, L"Comparing\u2026", Fmt(b, L"%.*s items looked at", (int)s.size(), s.data()));
+    } else if (g.m->failed) ui.Empty(r, icon::Lock, L"One of the folders can't be read", L"Nothing can be compared.");
     else if (!g.view.n) {
         Str s = FormatCount(g.m->same, n1);
-        EmptyState(ui, r, icon::Check, g.m->rows.n ? L"Nothing to do this way" : L"Both folders are the same",
+        ui.Empty(r, icon::Check, g.m->rows.n ? L"Nothing to do this way" : L"Both folders are the same",
                    g.m->rows.n ? Fmt(b, g.m->rows.n == 1 ? L"%d difference is skipped." : L"%d differences are skipped.", g.m->rows.n) : Fmt(b, L"%.*s files compared.", (int)s.size(), s.data()));
     } else {
         constexpr float h = 24;
@@ -628,8 +628,8 @@ static void SpaceView(Ui& ui, Rect r) {
 
     if (!g.m || g.m->failed) {
         Str c = FormatCount(g.scanned, n1), z = FormatSize(g.bytes, n2);
-        if (g.m) EmptyState(ui, r, icon::Lock, L"This folder can't be read", g.path);
-        else EmptyState(ui, r, icon::Drive, L"Adding up\u2026", Fmt(b, L"%.*s items, %.*s", (int)c.size(), c.data(), (int)z.size(), z.data()));
+        if (g.m) ui.Empty(r, icon::Lock, L"This folder can't be read", g.path);
+        else ui.Empty(r, icon::Drive, L"Adding up\u2026", Fmt(b, L"%.*s items, %.*s", (int)c.size(), c.data(), (int)z.size(), z.data()));
     } else {
         SpaceMsg& m = *g.m;
         const SpaceNode& here = m.nodes[g.at];

@@ -1430,3 +1430,109 @@ void ListMenuExts(const wchar_t* folder, const wchar_t* item, Arr<MenuExt>& out)
     block.Lift();
     Sort(out.data, out.n, [](const MenuExt& a, const MenuExt& b) { return a.windows != b.windows ? b.windows : _wcsicmp(a.name, b.name) < 0; });
 }
+
+// ------------------------------------------------- opening folders with Dirk
+// Folders and drives get a verb of ours, and it becomes the one for a double click. Win+E has a class of its own, whose
+// command can be replaced. All of it is per user, and what was there before is kept next to it.
+static const wchar_t* const kFolderKeys[] = {L"Software\\Classes\\Directory\\shell", L"Software\\Classes\\Drive\\shell"};
+static const wchar_t* const kWinE = L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow";
+static const wchar_t* const kBefore = L"DirkBefore";
+constexpr REGSAM kView = KEY_WOW64_64KEY;       // also for the 32-bit version: Explorer reads these
+
+static bool UserText(const wchar_t* key, const wchar_t* value, wchar_t* out, DWORD chars) {
+    HKEY k;
+    out[0] = 0;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_QUERY_VALUE | kView, &k)) return false;
+    DWORD size = chars * sizeof(wchar_t);
+    bool ok = !RegGetValueW(k, nullptr, value, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND, nullptr, out, &size);
+    RegCloseKey(k);
+    if (!ok) out[0] = 0;
+    return ok;
+}
+static bool SetUserText(const wchar_t* key, const wchar_t* value, const wchar_t* text) {     // null: takes it away
+    HKEY k;
+    if (!text) {
+        LSTATUS s = RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_SET_VALUE | kView, &k);
+        if (s) return s == ERROR_FILE_NOT_FOUND;
+        s = RegDeleteValueW(k, value);
+        RegCloseKey(k);
+        return !s || s == ERROR_FILE_NOT_FOUND;
+    }
+    if (RegCreateKeyExW(HKEY_CURRENT_USER, key, 0, nullptr, 0, KEY_SET_VALUE | kView, nullptr, &k, nullptr)) return false;
+    bool ok = !RegSetValueExW(k, value, 0, REG_SZ, (const BYTE*)text, (DWORD)((wcslen(text) + 1) * sizeof(wchar_t)));
+    RegCloseKey(k);
+    return ok;
+}
+static void DropUserKey(const wchar_t* key) {      // only if nothing is in it
+    HKEY k;
+    if (RegOpenKeyExW(HKEY_CURRENT_USER, key, 0, KEY_READ | kView, &k)) return;
+    DWORD keys = 1, values = 1;
+    LSTATUS s = RegQueryInfoKeyW(k, nullptr, nullptr, nullptr, &keys, nullptr, nullptr, &values, nullptr, nullptr, nullptr, nullptr);
+    RegCloseKey(k);
+    if (!s && !keys && !values) RegDeleteKeyExW(HKEY_CURRENT_USER, key, kView, 0);
+}
+// The program in the command that opens a folder; false if folders don't go to Dirk.
+static bool StandardExe(wchar_t (&exe)[kMaxPath]) {
+    wchar_t v[64], cmd[kMaxPath + 32], key[128];
+    if (!UserText(kFolderKeys[0], nullptr, v, ARRAYSIZE(v)) || _wcsicmp(v, L"dirk")) return false;
+    swprintf_s(key, L"%s\\dirk\\command", kFolderKeys[0]);
+    if (!UserText(key, nullptr, cmd, ARRAYSIZE(cmd)) || cmd[0] != '"') { exe[0] = 0; return true; }
+    wcsncpy_s(exe, cmd + 1, _TRUNCATE);
+    if (wchar_t* q = wcschr(exe, '"')) *q = 0;
+    return true;
+}
+Standard IsStandard() {
+    wchar_t exe[kMaxPath], own[kMaxPath];
+    if (!StandardExe(exe)) return Standard::No;
+    GetModuleFileNameW(nullptr, own, kMaxPath);
+    return _wcsicmp(exe, own) ? Standard::Other : Standard::Yes;
+}
+bool SetStandard(bool on) {
+    wchar_t own[kMaxPath], cmd[kMaxPath + 32], key[192], v[kMaxPath + 32];
+    DWORD n = GetModuleFileNameW(nullptr, own, kMaxPath);
+    if (!n || n >= kMaxPath) return false;
+    bool ok = true;
+    for (const wchar_t* at : kFolderKeys) {
+        swprintf_s(key, L"%s\\dirk", at);
+        bool had = UserText(at, nullptr, v, ARRAYSIZE(v)), ours = had && !_wcsicmp(v, L"dirk");
+        if (on) {
+            wchar_t sub[192];
+            if (!ours) ok &= SetUserText(key, kBefore, had ? v : nullptr);
+            ok &= SetUserText(key, nullptr, L"Open with Dirk");
+            swprintf_s(cmd, L"\"%s\"", own);
+            ok &= SetUserText(key, L"Icon", cmd);
+            swprintf_s(cmd, L"\"%s\" --open \"%%1\"", own);
+            swprintf_s(sub, L"%s\\command", key);
+            ok = ok && SetUserText(sub, nullptr, cmd) && SetUserText(at, nullptr, L"dirk");     // last, when all it needs is there
+        } else {
+            if (ours) ok &= SetUserText(at, nullptr, UserText(key, kBefore, v, ARRAYSIZE(v)) ? v : nullptr);
+            HKEY k;
+            if (ok && !RegOpenKeyExW(HKEY_CURRENT_USER, at, 0, KEY_ALL_ACCESS | kView, &k)) {
+                LSTATUS s = RegDeleteTreeW(k, L"dirk");
+                ok &= !s || s == ERROR_FILE_NOT_FOUND;
+                RegCloseKey(k);
+            }
+            DropUserKey(at);
+        }
+    }
+    swprintf_s(key, L"%s\\command", kWinE);
+    bool had = UserText(key, nullptr, v, ARRAYSIZE(v)), ours = had && wcsstr(v, L"\" --open");
+    if (on) {
+        if (had && !ours) ok &= SetUserText(key, kBefore, v);
+        swprintf_s(cmd, L"\"%s\" --open", own);
+        ok = ok && SetUserText(key, L"DelegateExecute", L"") && SetUserText(key, nullptr, cmd);
+    } else if (ours) {
+        if (UserText(key, kBefore, v, ARRAYSIZE(v))) ok = SetUserText(key, nullptr, v) && SetUserText(key, kBefore, nullptr) && ok;
+        else {
+            ok = SetUserText(key, nullptr, nullptr) && SetUserText(key, L"DelegateExecute", nullptr) && ok;
+            // The keys that were made for it, from the inside out.
+            for (int i = 0; i < 4; i++) { DropUserKey(key); if (wchar_t* s = wcsrchr(key, L'\\')) *s = 0; }
+        }
+    }
+    SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+    return ok;
+}
+void RepairStandard() {
+    wchar_t exe[kMaxPath];
+    if (StandardExe(exe) && GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) SetStandard(true);
+}

@@ -100,6 +100,7 @@ under the cursor if nothing is marked.
 | Ctrl+Shift+S | Add up folder sizes: the marked folders, or all of them |
 | Alt+1, Alt+2, Alt+3 | Into the sidebar: bookmarks, drives, places. Up and Down choose, Enter opens, Esc or Tab goes back. Keys that act on files do nothing there |
 | Ctrl+P, Ctrl+L | Go to a folder, edit the path (also F4, Alt+D) |
+| Alt+N, Alt+Shift+N | New window, move this tab to a new window |
 | Ctrl+T, Ctrl+W, Ctrl+Shift+T, Ctrl+Tab | New, close, reopen, next tab |
 | Ctrl+\\, Ctrl+Shift+W | Open a second pane, close this one |
 | Ctrl+G, Alt+G | Flatten subfolders, thumbnails |
@@ -200,7 +201,15 @@ entries do cannot. "Choose what the Windows menu shows" in the command list leav
 that are left out are not loaded at all, which helps if one is slow or crashes: they run inside this program, as they do in Explorer.
 
 Tabs and panes come back at the next start, saved about two seconds after a change. Starting with folders on the command line
-opens those instead and leaves the saved layout alone. With several windows open, the last one to change wins.
+opens those instead and leaves the saved layout alone.
+
+Drag a tab to the other pane, to another Dirk window, or outside to give it a window of its own; Esc calls it off. The filter, the cursor and
+the way back go along, marks don't. Windows share bookmarks, theme and folder views. The layout that comes back at the next start is that of
+the window that wasn't made from a tab.
+
+**The default for folders**: "Make Dirk the default for opening folders" in the list of commands (F1) sends folders, drives and Win+E to Dirk,
+as a tab if it is open already. It only changes your own Windows account, needs no administrator, and "Stop being the default" puts back what
+was there before. Do that before deleting Dirk. Some programs' "Show in folder" and the Control Panel stay with File Explorer.
 
 **Archives** open like folders, also those inside other archives. Files in them can be viewed in the inspector, searched, copied out,
 dragged to other programs, and opened, which makes a temporary copy that goes when the app closes. They are read-only: there is no
