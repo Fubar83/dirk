@@ -41,8 +41,8 @@ Runs on Windows 10 version 1703 and later. Needs Visual Studio 2022 and a Window
 3. Tag it and push the tag:
 
 ```powershell
-git tag v0.3.0
-git push origin v0.3.0
+git tag v0.4.0
+git push origin v0.4.0
 ```
 
 GitHub then builds all three versions, checks that they start, and publishes them as a release. It stops without publishing if the tag and the version

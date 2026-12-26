@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.24)
-project(dirk VERSION 0.2.0 LANGUAGES CXX RC)
+project(dirk VERSION 0.3.0 LANGUAGES CXX RC)
 
 # Haft, the UI library, is a submodule. To work on both at once, point this at another copy: -DHAFT_DIR=../haft
 set(HAFT_DIR haft CACHE PATH "Where the Haft UI library is")

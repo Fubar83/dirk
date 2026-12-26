@@ -2,7 +2,7 @@
 
 The text under a version becomes the text of its release on GitHub.
 
-## Next
+## 0.3.0
 
 - Deleting, renaming and undo are many times faster: 1,000 files go to the Recycle Bin in about one second instead of ten, and one file at once.
   Moving many files takes half the time, and copying many small ones about a fifth less
