@@ -91,7 +91,12 @@ static Arr<wchar_t> g_op_paths;
 static int g_op_count;
 static int g_ops_running;
 static Arr<OpJob*> g_jobs;              // the same operations
-static struct { OpJob* job; Op op; int n; } g_clash;    // the one being asked about
+static struct {                         // the one being asked about
+    OpJob* job; Op op; Turn turn; int n;
+    Snag snag;                          // None: names that are taken
+    bool erase; long why;
+    wchar_t what[90], who[80];
+} g_clash;
 static Arr<DoneMsg*> g_clashes;         // waiting to be asked about
 static Arr<UndoSet*> g_undo, g_redo;    // newest last
 static void PushUndo(Arr<UndoSet*>& to, UndoSet* s);
@@ -112,7 +117,7 @@ static wchar_t g_bench[MAX_PATH];
 static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
-             kDropMenu = 0xD409E1, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF, kPack = 0xD1A106F1, kPackWord = 0xD1A106F3,
+             kDropMenu = 0xD409E1, kApps = 0xD1A106FD, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF, kPack = 0xD1A106F1, kPackWord = 0xD1A106F3,
              kNewFile = 0xD1A106F5;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
@@ -135,7 +140,7 @@ enum Cmd : u8 {
     cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts, cNewWindow, cTabWindow, cStandard, cNotStandard,
     cBin, cRestore, cEmptyBin, cEject,
     cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
-    cOpenWith, cUnpack, cPack,
+    cOpenWith, cChooseApp, cUnpack, cPack,
     cMillion, cGallery, cCount
 };
 enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16, InArc = 32 };     // InBin: a FilesOnly command that also works in the Recycle Bin. InArc: in an archive
@@ -193,6 +198,7 @@ static const CmdInfo kCmds[] = {
     {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly | InArc | InBin},
     {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly | InArc},
     {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly | InArc},
+    {cChooseApp, icon::App, L"Open with another app\u2026", nullptr, 0, 0, FilesOnly},
     {cOpenWith, icon::App, L"Open with its app, also what Dirk can show itself", L"Shift+Enter", VK_RETURN, ModShift, NotTyping | FilesOnly | InArc},
     {cUnpack, icon::Zip, L"Unpack into a folder next to it", L"Alt+E", 'E', ModAlt, FilesOnly | InArc},
     {cPack, icon::Zip, L"Pack into a zip file\u2026", L"Alt+C", 'C', ModAlt, FilesOnly},
@@ -282,6 +288,7 @@ static Cmd Across(bool move) {
     bool right = g_focus == g_panes[0];
     return move ? right ? cMoveRight : cMoveLeft : right ? cCopyRight : cCopyLeft;
 }
+static void FollowMoves(const UndoSet& set);
 static void SetFocus(Ui& ui, Pane* p) {
     if (!p || p == g_focus) return;
     g_focus = p;
@@ -869,6 +876,39 @@ static void WatchFolders(bool again = false) {
     seen_all = now_all;
 }
 
+// Opens a file with its app. Where there is none, our own list asks for one instead of Windows.
+static Arr<AppName> g_apps;
+static wchar_t g_app_for[kMaxPath];
+static void ChooseApp(Ui& ui, const wchar_t* path) {
+    wcscpy_s(g_app_for, path);
+    ListApps(path, g_apps);
+    if (g_apps.n) ui.OpenPalette(kApps, g_pal);
+    else ui.Toast(L"No app is set up to open this file", icon::Info);
+}
+// Without Windows' own message if it fails.
+static bool Start(Ui& ui, const wchar_t* verb, const wchar_t* file, const wchar_t* args, const wchar_t* dir) {
+    SHELLEXECUTEINFOW x{sizeof x};
+    x.fMask = SEE_MASK_FLAG_NO_UI;
+    x.hwnd = ui.hwnd;
+    x.lpVerb = verb;
+    x.lpFile = file;
+    x.lpParameters = args;
+    x.lpDirectory = dir;
+    x.nShow = SW_SHOWNORMAL;
+    return ShellExecuteExW(&x);
+}
+static bool Launch(Ui& ui, const wchar_t* file, const wchar_t* dir) {
+    if (GetFileAttributesW(file) == INVALID_FILE_ATTRIBUTES) { ui.Toast(L"It is no longer there", icon::Info); return false; }
+    if (!HasApp(file)) { ChooseApp(ui, file); return false; }
+    if (Start(ui, nullptr, file, nullptr, dir)) return true;
+    long err = (long)GetLastError();
+    if (err == ERROR_NO_ASSOCIATION) { ChooseApp(ui, file); return false; }
+    wchar_t b[200], why[200];
+    Str r = Reason(err, why);
+    if (err != ERROR_CANCELLED) ui.Toast(Fmt(b, L"Windows could not open it. %.*s", Min((int)r.size(), 140), r.data()), icon::Info);
+    return false;
+}
+
 // Asks for the password of an archive, and then goes on with what needed it.
 enum class After : u8 { Nothing, List, Op, Open };
 static struct { bool wanted, open, wrong; After then; wchar_t archive[kMaxPath], path[kMaxPath]; OpJob* job; } g_word;
@@ -935,8 +975,7 @@ static void OnPacked(Ui& ui, PackedMsg* m) {
     if (e == ArcError::Password || e == ArcError::Wrong) { AskWord(ui, m->locked, e == ArcError::Wrong, After::Open, m->path); return; }
     if (e != ArcError::None) { ui.Toast(ArcText(e), icon::Info); return; }
     SetFileAttributesW(m->file, FILE_ATTRIBUTE_READONLY);       // so that nobody saves to it and thinks that it is kept
-    if ((INT_PTR)ShellExecuteW(ui.hwnd, nullptr, m->file, nullptr, nullptr, SW_SHOWNORMAL) <= 32) ui.Toast(L"No app is set up to open this file", icon::Info);
-    else ui.Toast(L"Opened a copy. Changes to it don't go back into the archive", icon::Info);
+    if (Launch(ui, m->file, nullptr)) ui.Toast(L"Opened a copy. Changes to it don't go back into the archive", icon::Info);
 }
 
 static void OnListing(Ui& ui, Listing* l) {
@@ -1110,7 +1149,7 @@ static void OnPost(Ui& ui, void* msg) {
         static const wchar_t* fail[] = {L"copy", L"move", L"delete", L"rename", L"create", L"restore", L"delete", L"rename", L"sync", L"pack", L"paste"};
         static const wchar_t* doing[] = {L"copying", L"moving", L"deleting", L"renaming", L"creating", L"restoring", L"deleting", L"renaming", L"syncing", L"packing", L"pasting"};
         wchar_t b[200];
-        if (d->clashes) { g_clashes.Push(d); return; }
+        if (d->clashes || d->stuck) { g_clashes.Push(d); return; }
         ArcError arc = (ArcError)d->arc;
         if (arc == ArcError::Password || arc == ArcError::Wrong) {
             AskWord(ui, d->locked, arc == ArcError::Wrong, After::Op, nullptr, d->job);
@@ -1123,6 +1162,7 @@ static void OnPost(Ui& ui, void* msg) {
         if ((d->unpacked || pasted) && d->back->steps.n && d->back->steps[0].from) wcsncpy_s(made, d->back->steps[0].from, _TRUNCATE);
         int steps = d->back->steps.n, replaced = d->rest ? d->rest->replaced : d->back->replaced;
         if (d->turn == Turn::First && steps) ClearUndo(g_redo);
+        FollowMoves(*d->back);
         PushUndo(d->turn == Turn::Undo ? g_redo : g_undo, d->back);
         d->back = nullptr;
         if (d->rest) PushUndo(d->turn == Turn::Undo ? g_undo : g_redo, d->rest);    // what is left can be tried again
@@ -1130,15 +1170,27 @@ static void OnPost(Ui& ui, void* msg) {
         const wchar_t* noun = d->count == 1 ? L"item" : L"items";
         if (d->turn != Turn::First && d->op == Op::NewFolder && d->hr == HRESULT_FROM_WIN32(ERROR_DIR_NOT_EMPTY)) ui.Toast(L"The new folder is no longer empty, so it stays", icon::Info);
         else if (arc != ArcError::None) ui.Toast(Fmt(b, d->op == Op::Pack ? L"Nothing was packed. %s" : L"Nothing was copied. %s", ArcText(arc)), icon::Info);
-        else if (FAILED(d->hr) && !d->aborted && d->hr != HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s (error 0x%08X)" : L"Could not %s %d %s (error 0x%08X)", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, (unsigned)d->hr), icon::Info);
+        else if (FAILED(d->hr) && !d->aborted && d->hr != HRESULT_FROM_WIN32(ERROR_DISK_FULL)) {
+            wchar_t why[200];
+            Str r = Reason(d->hr, why);
+            ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s. %.*s" : L"Could not %s %d %s. %.*s", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, Min((int)r.size(), 110), r.data()), icon::Info);
+        }
         else if (d->hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(steps ? L"The drive is full, so not everything was copied. Ctrl+Z takes the copies back" : L"The drive is full, so nothing was changed", icon::Info);
         else if (d->aborted) ui.Toast(steps ? L"Stopped before finishing. Ctrl+Z undoes what was done" : L"Stopped, and nothing was changed", icon::Info);
+        else if (d->blocked) {
+            wchar_t why[200];
+            Str r = d->why ? Reason(d->why, why) : Str(L"Something else has the name now");
+            ui.Toast(Fmt(b, L"%d %s could not be put back. %.*s", d->blocked, d->blocked == 1 ? L"item" : L"items", Min((int)r.size(), 110), r.data()), icon::Info);
+        }
+        else if (d->forever && d->op != Op::Erase) ui.Toast(Fmt(b, steps ? L"Deleted %d %s for good. Ctrl+Z brings back the rest" : L"Deleted %d %s for good", d->forever, d->forever == 1 ? L"item" : L"items"), icon::Check);
+        else if (d->skipped) { if (steps) ui.Toast(Fmt(b, L"Skipped %d %s. Ctrl+Z undoes the rest", d->skipped, d->skipped == 1 ? L"item" : L"items"), icon::Info); }
+        else if (d->unsaved) ui.Toast(Fmt(b, L"Copied %d %s. %d could not be saved", d->count, noun, d->unsaved), icon::Info);
         else if (d->inside) ui.Toast(L"A folder can't go inside itself", icon::Info);
         else if (d->unread) ui.Toast(Fmt(b, L"%d %s could not be read, so %s not in the zip file", d->unread, d->unread == 1 ? L"item" : L"items", d->unread == 1 ? L"it is" : L"they are"), icon::Info);
-        else if (d->bad) ui.Toast(Fmt(b, L"%d %s in the archive damaged and left out. The rest was copied", d->bad, d->bad == 1 ? L"file is" : L"files are"), icon::Info);
+        else if (d->bad) ui.Toast(Fmt(b, L"%d %s could not be unpacked. The rest was copied", d->bad, d->bad == 1 ? L"file" : L"files"), icon::Info);
         else if (d->odd) ui.Toast(Fmt(b, L"%d %s packed in a way that can't be read here. The rest was copied", d->odd, d->odd == 1 ? L"file is" : L"files are"), icon::Info);
         else if (d->lost) ui.Toast(Fmt(b, L"%s %d %s, but %d %s inside could not be kept", d->turn == Turn::First ? done[(int)d->op] : L"Finished", d->count, noun, d->lost, d->lost == 1 ? L"link" : L"links"), icon::Info);
-        else if (d->kept) ui.Toast(Fmt(b, L"%d %s could not be %s", d->kept, d->kept == 1 ? L"item" : L"items", d->op == Op::Move ? L"moved completely, so the originals are still there" : d->op == Op::Erase ? L"deleted" : d->op == Op::Restore ? L"restored" : d->op == Op::RenameAll ? L"renamed" : L"replaced"), icon::Info);
+        else if (d->kept) ui.Toast(Fmt(b, L"%d %s could not be %s", d->kept, d->kept == 1 ? L"item" : L"items", d->op == Op::Move ? L"moved completely, so the originals are still there" : d->op == Op::Erase || d->op == Op::Delete ? L"deleted" : d->op == Op::Restore ? L"restored" : d->op == Op::RenameAll ? L"renamed" : L"replaced"), icon::Info);
         else if (d->turn == Turn::First && d->gone) ui.Toast(Fmt(b, L"%d %s no longer there", d->gone, d->gone == 1 ? L"item was" : L"items were"), icon::Info);
         else if (d->here && !steps) ui.Toast(L"Already in that folder", icon::Info);
         else if (d->turn == Turn::First && !steps && !d->hr && (d->op == Op::Copy || d->op == Op::Move || d->op == Op::Sync) && !replaced) ui.Toast(L"Nothing was changed", icon::Info);
@@ -1335,8 +1387,7 @@ static void Open(Ui& ui, Tab& t, int row, bool app = false) {     // app: the on
     JoinPath(t.path, t.list->Name(*e), p);
     if (e->dir || (!app && Enterable(*t.list, *e))) Navigate(ui, t, p);
     else if (t.arc) FetchPacked(p);
-    else if ((INT_PTR)ShellExecuteW(ui.hwnd, nullptr, p, nullptr, t.path, SW_SHOWNORMAL) <= 32)
-        ui.Toast(L"No app is set up to open this file", icon::Info);
+    else Launch(ui, p, t.path);
 }
 
 static void ClearMarks(Tab& t) {
@@ -1405,26 +1456,26 @@ static bool BesideArchive(const Tab& t, wchar_t (&out)[kMaxPath]) {      // the 
     wcsncpy_s(a, t.path, t.arc);
     return ParentOf(a, out);
 }
+static void GiveOp(Ui& ui, Op op, const wchar_t* arg, void* token = nullptr);
 static void AskOp(Ui& ui, Tab& t, Op op) {
     g_op_paths.Clear();
     g_op_count = Targets(t, g_op_paths);
     if (!g_op_count) return;
     g_op = op;
-    if (op == Op::Delete) {
-        Describe(L"Delete", g_op_count, g_op_paths.data);
-        wcscpy_s(g_op_detail, L"This goes to the Recycle Bin, so you can restore it.");
+    if (op == Op::Delete) {         // at once: it can be undone. What the Recycle Bin can't take is asked about
+        int whole = 0;
         if (t.dupes) {
             u32 top = 0;
             for (Entry& x : t.list->items) top = Max(top, x.group);
             Arr<int> left;
             memset(left.Grow(top + 1), 0, (top + 1) * sizeof(int));
             for (Entry& x : t.list->items) left[x.group] += !(t.marked ? x.marked : &x == At(t, t.cursor)) ? 1 : 1 << 20;
-            int whole = 0;
             for (int x : left) whole += x && !(x & 0xFFFFF);
             if (whole) Fmt(g_op_detail, whole == 1 ? L"This includes every copy of one file. It all goes to the Recycle Bin." : L"This includes every copy of %d files. It all goes to the Recycle Bin.", whole);
             left.Free();
         }
-        ui.OpenDialog(kConfirm);
+        if (whole) { Describe(L"Delete", g_op_count, g_op_paths.data); ui.OpenDialog(kConfirm); }
+        else { GiveOp(ui, op, nullptr); ClearMarks(t); }
         return;
     }
     Pane* o = Other();
@@ -1447,7 +1498,28 @@ static void AskErase(Ui& ui, Tab& t, bool all) {
     ui.OpenDialog(kConfirm);
 }
 
-static void GiveOp(Ui& ui, Op op, const wchar_t* arg, void* token = nullptr) {     // hands g_op_paths to the worker
+// A folder can't be moved while anything below it is being watched, and that includes what we watch ourselves. The list is
+// read again when the operation is done.
+static void LetGo(const wchar_t* path) {
+    size_t n = wcslen(path);
+    for (Pane* p : g_panes) for (Tab* t : p->tabs)
+        if (t->kind == Kind::Files && (t->watch || t->job || t->batch) && !_wcsnicmp(t->path, path, n) && t->path[n] == '\\') { EndBatch(*t); EndJob(*t); Unwatch(*t); }
+}
+// Tabs in a folder that was moved go along with it.
+static void FollowMoves(const UndoSet& set) {
+    for (Pane* p : g_panes) for (Tab* t : p->tabs) {
+        if (t->kind != Kind::Files) continue;
+        for (const UndoStep& s : set.steps) {
+            if (s.kind != UndoStep::Move || !s.dir || !Inside(s.to, t->path)) continue;
+            wchar_t now[kMaxPath];
+            if (_snwprintf_s(now, _TRUNCATE, L"%s%s", s.from, t->path + wcslen(s.to)) < 0) continue;
+            wcscpy_s(t->path, now);
+            SetTitle(*t);
+        }
+    }
+}
+static void GiveOp(Ui& ui, Op op, const wchar_t* arg, void* token) {     // hands g_op_paths to the worker
+    if (op != Op::Copy) for (const wchar_t* p = g_op_paths.data; *p; p += wcslen(p) + 1) if (p[1]) LetGo(p);
     g_ops_running++;
     g_jobs.Push(StartOp(ui.hwnd, op, g_op_paths, g_op_count, arg, token));
     g_op_paths = {};
@@ -1489,6 +1561,7 @@ static void Undo(Ui& ui, bool redo) {
     if (!from.n) { ui.Toast(redo ? L"Nothing to redo" : L"Nothing to undo", icon::Info); return; }
     UndoSet* s = from[from.n - 1];
     from.Remove(from.n - 1);
+    for (UndoStep& x : s->steps) if (x.dir) LetGo(x.from);
     g_ops_running++;
     g_jobs.Push(StartUndo(ui.hwnd, s, redo ? Turn::Redo : Turn::Undo));
 }
@@ -1510,6 +1583,10 @@ static void FinishRename(Ui& ui, Tab& t, bool commit) {
     if (!ValidName(g_edit.View())) { ui.Toast(L"A name can't be empty or contain \\ / : * ? \" < > |", icon::Info); return; }
     wchar_t p[kMaxPath];
     JoinPath(t.path, t.list->Name(*e), p);
+    wchar_t up[kMaxPath], to[kMaxPath];
+    ParentOf(p, up);
+    JoinPath(up, g_edit.View(), to);
+    if (_wcsicmp(p, to) && GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES) { ui.Toast(L"Something with that name already exists", icon::Info); return; }
     wcsncpy_s(t.reselect, g_edit.data, _TRUNCATE);
     g_op_paths.Clear();
     int len = (int)wcslen(p) + 1;
@@ -1792,10 +1869,10 @@ static void Exec(Ui& ui, Cmd c) {
     case cView: g_info = !g_info; break;
     case cEdit:
         if (!e || e->dir) break;
-        if ((INT_PTR)ShellExecuteW(ui.hwnd, L"edit", p, nullptr, t.path, SW_SHOWNORMAL) <= 32) {
+        if (!Start(ui, L"edit", p, nullptr, t.path) && GetLastError() != ERROR_CANCELLED) {
             wchar_t q[kMaxPath + 4];
             Fmt(q, L"\"%s\"", p);
-            ShellExecuteW(ui.hwnd, nullptr, L"notepad.exe", q, t.path, SW_SHOWNORMAL);
+            if (!Start(ui, nullptr, L"notepad.exe", q, t.path)) ChooseApp(ui, p);
         }
         break;
     case cCopyRight: case cCopyLeft: case cMoveRight: case cMoveLeft: {
@@ -2008,19 +2085,19 @@ static void Exec(Ui& ui, Cmd c) {
         else ClearMarks(t);
         break;
     }
+    case cChooseApp: if (e && !e->dir) ChooseApp(ui, p); break;
     case cOpenTab: if (e && Enterable(*t.list, *e, true)) NewTab(ui, g_focus, Kind::Files, p, g_focus->active + 1); break;
     case cExplorer: {
-        if (!e) { ShellExecuteW(ui.hwnd, L"open", t.path, nullptr, nullptr, SW_SHOWNORMAL); break; }      // this verb stays with Explorer, also if Dirk is the default
+        if (!e) { Start(ui, L"open", t.path, nullptr, nullptr); break; }      // this verb stays with Explorer, also if Dirk is the default
         wchar_t arg[kMaxPath + 16];
         Fmt(arg, L"/select,\"%s\"", p);
-        ShellExecuteW(ui.hwnd, nullptr, L"explorer.exe", arg, nullptr, SW_SHOWNORMAL);
+        Start(ui, nullptr, L"explorer.exe", arg, nullptr);
         break;
     }
     case cTerminal: {
         wchar_t arg[kMaxPath + 16];
         Fmt(arg, L"-d \"%s\\.\"", t.path);      // the trailing dot keeps "C:\" from escaping the quote
-        if ((INT_PTR)ShellExecuteW(ui.hwnd, nullptr, L"wt.exe", arg, t.path, SW_SHOWNORMAL) <= 32)
-            ShellExecuteW(ui.hwnd, nullptr, L"powershell.exe", nullptr, t.path, SW_SHOWNORMAL);
+        if (!Start(ui, nullptr, L"wt.exe", arg, t.path)) Start(ui, nullptr, L"powershell.exe", nullptr, t.path);
         break;
     }
     case cProperties: {
@@ -3067,18 +3144,64 @@ static void Popups(Ui& ui) {
         }
     }
 
+    if (ui.IsOpen(kApps)) {
+        static Arr<PaletteItem> items;
+        static Arr<int> which;
+        items.Clear();
+        which.Clear();
+        for (int i = 0; i < g_apps.n; i++) {
+            u64 marks = 0;
+            if (g_pal.query.len && FuzzyMatch(g_pal.query.View(), g_apps[i].name, &marks) < 0) continue;
+            items.Push({icon::App, 0, g_apps[i].name, {}, {}, marks});
+            which.Push(i);
+        }
+        int pick = ui.Palette(kApps, g_pal, L"Open with", items.data, items.n);
+        if (pick >= 0 && !OpenWith(which[pick], g_app_for)) ui.Toast(L"That app could not open it", icon::Info);
+    }
+
     bool del = g_op == Op::Delete || g_op == Op::Erase;
     int r = ui.Dialog(kConfirm, g_op_title, g_op_detail, del ? L"Delete" : g_op == Op::Copy ? L"Copy" : L"Move", del ? nullptr : &g_edit, del);
     if (r == 1) { GiveOp(ui, g_op, del ? nullptr : g_edit.data); ClearMarks(t); }
 
     // Names that were taken. Everything else has been copied or moved by now.
     if (g_clashes.n && !g_clash.job && !ui.AnyOpen() && !ui.Typing() && !ui.Drop().over) {
-        g_clash = {g_clashes[0]->job, g_clashes[0]->op, g_clashes[0]->clashes};
+        const DoneMsg& d = *g_clashes[0];
+        g_clash = {d.job, d.op, d.turn, d.clashes ? d.clashes : d.stuck, d.clashes ? Snag::None : d.snag, d.erase, d.why};
+        wcscpy_s(g_clash.what, d.what);
+        wcscpy_s(g_clash.who, d.who);
         FreeMsg(g_clashes[0]);
         g_clashes.Remove(0);
-        ui.OpenDialog(kClash);
+        ui.OpenDialog(kClash, nullptr, -1, true);
     }
-    if (g_clash.job) {
+    if (g_clash.job && g_clash.snag != Snag::None) {
+        auto& g = g_clash;
+        wchar_t title[260], detail[260], why[200];
+        bool one = g.n == 1, bad = g.snag == Snag::NoBin, admin = g.snag == Snag::Rights && !IsAdmin();
+        const wchar_t* done = g.erase ? L"deleted" : g.op == Op::Rename || g.op == Op::RenameAll ? L"renamed" : g.op == Op::Move || g.turn != Turn::First ? L"moved" : g.op == Op::Restore ? L"restored" : L"copied";
+        if (g.snag == Snag::Busy) {
+            if (one) Fmt(title, g.who[0] ? L"\u201C%.60s\u201D is open in %s" : L"\u201C%.60s\u201D is open in another program", g.what, g.who);
+            else Fmt(title, L"%d items are open in other programs", g.n);
+            if (one) wcscpy_s(detail, L"Close it there, then try again.");
+            else Fmt(detail, L"One is \u201C%.40s\u201D, in %.30s. Close them, then try again.", g.what, g.who[0] ? g.who : L"a program");
+        } else if (g.snag == Snag::Rights) {
+            if (one) Fmt(title, L"\u201C%.60s\u201D can only be %s by an administrator", g.what, done);
+            else Fmt(title, L"%d items can only be %s by an administrator", g.n, done);
+            wcscpy_s(detail, admin ? L"Windows asks for your permission next." : L"Windows doesn't allow it, although Dirk runs as an administrator.");
+        } else if (bad) {
+            if (one) Fmt(title, L"Delete \u201C%.60s\u201D for good?", g.what); else Fmt(title, L"Delete %d items for good?", g.n);
+            wcscpy_s(detail, one ? L"The Recycle Bin can't take it, so this can't be undone." : L"The Recycle Bin can't take them, so this can't be undone.");
+        } else {
+            if (one) Fmt(title, L"\u201C%.60s\u201D could not be %s", g.what, done); else Fmt(title, L"%d items could not be %s", g.n, done);
+            Str text = Reason(g.why, why);
+            Fmt(detail, L"%.*s.", (int)text.size(), text.data());
+        }
+        int a = ui.IsOpen(kClash) ? ui.Dialog(kClash, title, detail, bad ? L"Delete for good" : admin ? L"Continue" : L"Try again", nullptr, bad, nullptr, 0, bad ? L"Keep" : L"Skip") : 0;
+        if (a >= 0) {
+            AnswerSnag(g.job, a != 1 ? Fix::Skip : bad ? Fix::Forever : admin ? Fix::Admin : Fix::Again);
+            g_clash = {};
+        }
+    }
+    else if (g_clash.job) {
         wchar_t title[80];
         static const Str more[] = {L"Newer only", L"Replace"};
         Fmt(title, g_clash.n == 1 ? L"%d item is already there" : L"%d items are already there", g_clash.n);
@@ -3452,6 +3575,8 @@ static bool CanDrop(const wchar_t* paths, const wchar_t* to, bool move) {
     return true;
 }
 
+struct Arriving { wchar_t *temp, *to; };
+static Arr<Arriving> g_arriving;        // being written by the program they come from
 static void DropFiles(Ui& ui) {
     FileDrop& d = ui.Drop();
     if (!d.over || !g_drag.target[0]) return;
@@ -3486,7 +3611,26 @@ static void DropFiles(Ui& ui) {
     ui.EndOverlay();
     if (!d.dropped) return;
 
-    if (!d.count) { ui.DropInto(g_drag.target); return; }
+    if (!d.count) {         // a mail attachment, say: it becomes a file in a hidden folder there first
+        long err;
+        wchar_t b[200], why[200], *temp = MakeTemp(g_drag.target, err);
+        if (!temp) { Str r = Reason(err, why); ui.Toast(Fmt(b, L"Could not save it here. %.*s", (int)Min(r.size(), (size_t)120), r.data()), icon::Info); return; }
+        g_arriving.Push({temp, _wcsdup(g_drag.target)});
+        ui.SaveDrop(temp, [](Ui& ui, const wchar_t* temp, int saved, int failed) {
+            for (int i = 0; i < g_arriving.n; i++) {
+                Arriving a = g_arriving[i];
+                if (wcscmp(a.temp, temp)) continue;
+                g_arriving.Remove(i);
+                wchar_t b[120];
+                if (!saved) ui.Toast(Fmt(b, L"%d %s could not be saved", failed, failed == 1 ? L"item" : L"items"), icon::Info);
+                if (saved) { g_ops_running++; g_jobs.Push(StartArrival(ui.hwnd, a.temp, a.to, failed)); }
+                else DropTemp(a.temp);
+                free(a.to);
+                break;
+            }
+        });
+        return;
+    }
     g_op_paths.Clear();
     for (const wchar_t* p = d.paths; *p; p += wcslen(p) + 1) {
         int n = (int)wcslen(p) + 1;
@@ -3642,10 +3786,10 @@ static void OpBars(Ui& ui, Rect& all) {
             int sec = (int)(s.seconds * (1 - t) / t) + 1;
             if (sec < 60) Fmt(left, L"   %d s left", sec); else Fmt(left, L"   %d min left", (sec + 59) / 60);
         }
-        Str head = s.stopping ? Str{L"Stopping"} : s.op == Op::Pack && !s.of ? Str{L"Packing"} : !s.of ? Str{L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.op == Op::Move ? L"Moving" : s.op == Op::Restore ? L"Restoring" : s.op == Op::Erase ? L"Deleting" : s.op == Op::Pack ? L"Packing" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
+        Str head = s.stopping ? Str{L"Stopping"} : s.op == Op::Pack && !s.of ? Str{L"Packing"} : !s.of ? Str{s.op == Op::Delete || s.op == Op::Erase ? L"Deleting" : L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.turn != Turn::First ? s.turn == Turn::Undo ? L"Undoing" : L"Redoing" : s.op == Op::Move ? L"Moving" : s.op == Op::Restore ? L"Restoring" : s.op == Op::Erase || s.op == Op::Delete ? L"Deleting" : s.op == Op::Pack ? L"Packing" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
         in.CutRight(8);
         ui.Text(in.CutLeft(Min(230.0f, in.W() * 0.4f)), head, {}, th.text);
-        if (s.op == Op::Erase) ui.Progress(in.Center(in.W(), 4), t, th.accent);
+        if (!s.total) ui.Progress(in.Center(in.W(), 4), t, th.accent);
         else if (s.of) {
             wchar_t c[200];
             Str tail = Fmt(c, L"%s of %s   %s/s%s", FormatSize(s.bytes, a3).data(), FormatSize(s.total, a4).data(), FormatSize((u64)(s.bytes / Max(s.seconds, 0.1f)), a5).data(), left);
@@ -3988,8 +4132,7 @@ static bool HandedPath(const wchar_t* arg, wchar_t (&out)[kMaxPath]) {
 }
 
 int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
-    FindPlaces();
-    if (!g_places.n) return 1;
+    SetErrorMode(SEM_FAILCRITICALERRORS);       // an empty card reader is no reason for Windows to open a window
     static const wchar_t* start[2];
     static Kind kind = Kind::Files;
     static bool window;                 // one more, with the tab that StartTab has
@@ -4020,6 +4163,9 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         AddHanded(p);                   // to ourselves, for the first frame
         paths = 0;
     }
+    Warm();
+    FindPlaces();
+    if (!g_places.n) return 1;
     if (!plain) LoadSettings();
     g_settings_on = !plain;
     if (!plain) SettingsAgree();
@@ -4047,39 +4193,39 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && IsLoose(t->path)) t->changed_at = ui.time - 1;     // these are not watched
         if (g_panes.n) WatchFolders(true);      // git only reports what happens at the top of its own folder
     };
-    app.frame = [](Ui& ui) {
-        static bool init;
-        if (!init) {
-            init = true;
-            g_ui = &ui;
-            ReadDrives(true);
-            if (g_settings_on) RepairStandard();
-            g_standard = IsStandard();
-            TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void*) { CleanTemp(false); }, nullptr, nullptr);
-            ui.SetTheme((ThemeMode)g_theme);
-            ui.SetZoom(g_scale / 100.0f);
-            g_focus = NewPane();
-            if (kind != Kind::Files) NewTab(ui, g_focus, kind, nullptr);
-            else if (window && AddTab(ui, g_focus, StartTab())) {}
-            else if (g_session.n && !g_keep_session) {
-                wchar_t* text = _wcsdup(g_session.data);
-                MakePanes(ui, text);
-                free(text);
-            }
-            else {
-                NewTab(ui, g_focus, Kind::Files, start[0]);
-                NewTab(ui, NewPane(), Kind::Files, start[1]);
-            }
-#ifndef _M_ARM64
-            // Windows shows 32-bit programs other files in System32, and a menu without the 64-bit extensions. On ARM it has to translate this one.
-            USHORT process, machine = 0;
-            IsWow64Process2(GetCurrentProcess(), &process, &machine);
-            if (machine == IMAGE_FILE_MACHINE_ARM64) ui.Toast(L"This PC has an ARM processor. dirk-arm64.exe is faster on it", icon::Info);
-#ifndef _WIN64
-            if (machine == IMAGE_FILE_MACHINE_AMD64) ui.Toast(L"This is the 32-bit version. The 64-bit one works better on this PC", icon::Info);
-#endif
-#endif
+    app.on_start = [](Ui& ui) {
+        g_ui = &ui;
+        ReadDrives(true);
+        if (g_settings_on) RepairStandard();
+        g_standard = IsStandard();
+        TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void*) { CleanTemp(false); }, nullptr, nullptr);
+        ui.SetTheme((ThemeMode)g_theme);
+        ui.SetZoom(g_scale / 100.0f);
+        g_focus = NewPane();
+        if (kind != Kind::Files) NewTab(ui, g_focus, kind, nullptr);
+        else if (window && AddTab(ui, g_focus, StartTab())) {}
+        else if (g_session.n && !g_keep_session) {
+            wchar_t* text = _wcsdup(g_session.data);
+            MakePanes(ui, text);
+            free(text);
         }
+        else {
+            NewTab(ui, g_focus, Kind::Files, start[0]);
+            NewTab(ui, NewPane(), Kind::Files, start[1]);
+        }
+#ifndef _M_ARM64
+        // Windows shows 32-bit programs other files in System32, and a menu without the 64-bit extensions. On ARM it has to translate this one.
+        USHORT process, machine = 0;
+        IsWow64Process2(GetCurrentProcess(), &process, &machine);
+        if (machine == IMAGE_FILE_MACHINE_ARM64) ui.Toast(L"This PC has an ARM processor. dirk-arm64.exe is faster on it", icon::Info);
+#ifndef _WIN64
+        if (machine == IMAGE_FILE_MACHINE_AMD64) ui.Toast(L"This is the 32-bit version. The 64-bit one works better on this PC", icon::Info);
+#endif
+#endif
+    };
+    app.frame = [](Ui& ui) {
+        static bool shown;
+        if (!shown) shown = true;
         else if (starting) { ReleaseMutex(starting); CloseHandle(starting); starting = nullptr; }     // the window can be found now
         if (g_reread) Reread(ui);
         TakeTabs(ui);

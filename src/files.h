@@ -80,12 +80,22 @@ struct UndoStep {
 };
 struct UndoSet { Op op; int count; int replaced; haft::Arr<UndoStep> steps; };   // replaced: files overwritten for good
 enum class Turn : haft::u8 { First, Undo, Redo };
+// Why something can't be done as things are. The app asks what to do about it, since Windows' own questions never show up.
+enum class Snag : haft::u8 { None, Busy, Rights, NoBin, Other };      // open in a program; only for administrators; the Recycle Bin can't take it
+enum class Fix : haft::u8 { Skip, Again, Admin, Forever };             // Forever: delete without the Recycle Bin
 struct OpJob;
 struct DoneMsg : Msg {
-    OpJob* job;             // give it to EndOp, or to AnswerClash if clashes is set
+    OpJob* job;             // give it to EndOp, or to AnswerClash if clashes is set, or to AnswerSnag if stuck is
     Op op; Turn turn;
     int count, missing;
     int clashes;            // not done yet: so many names are taken
+    int stuck;              // not done yet: this many need an answer, because of
+    Snag snag;
+    bool erase;             // it was about to be deleted
+    long why;               // the error
+    wchar_t what[90], who[80];      // one of them, and the program that has it open, if known
+    int skipped, forever;   // left out after such a question; deleted for good
+    int blocked;            // could not be undone. why is 0 if something else has the name now
     int kept, gone, lost;   // originals that stayed; sources that disappeared; links that could not be made
     bool inside, here;      // a folder into itself; already in that folder
     long hr;
@@ -95,6 +105,7 @@ struct DoneMsg : Msg {
     bool unpacked;          // all of an archive, into a folder of its own
     int bad, odd;           // files in there that are damaged, or packed in an unknown way
     int unread;             // Pack: files that could not be read, and are not in it
+    int unsaved;            // what StartArrival was told
     const wchar_t* locked;  // the archive that needs a password. Lives as long as job
     void* token;
 };
@@ -106,6 +117,10 @@ enum class Standard : haft::u8 { No, Yes, Other };     // Other: with a copy of 
 Standard IsStandard();
 bool SetStandard(bool on);                      // off: back to what it was before
 void RepairStandard();                          // Dirk was moved: if the file that Windows would start is gone, it is this one from now on
+bool HasApp(const wchar_t* path);                // whether Windows knows what to open it with
+struct AppName { wchar_t name[80]; };
+void ListApps(const wchar_t* path, haft::Arr<AppName>& out);          // what it could be opened with, and
+bool OpenWith(int app, const wchar_t* path);                        // one of that list
 bool TakesFiles(const wchar_t* path);                               // a program or script that files can be dropped on
 void PostMsg(Msg* m);                                               // frees the message if the window is gone
 void FreeMsg(Msg* m);
@@ -218,6 +233,7 @@ struct SpaceMsg : Msg {
 struct SpaceJob;
 SpaceJob* StartSpace(haft::u32 id, const wchar_t* path);      // posts SpaceMsgs until one says done
 void EndSpace(SpaceJob* s);
+void LetGoCaches(const wchar_t* path);                   // closes those that keep a folder at or above them from being moved
 void KeepCaches(const wchar_t* const* paths, int n);        // lets go of listings that none of these folders is in
 
 // What git thinks of the files. Runs git itself, in the background.
@@ -245,8 +261,15 @@ void EjectDrive(wchar_t letter);                // posts an EjectMsg
 constexpr const wchar_t* kBin = L"Recycle Bin";
 bool IsBin(const wchar_t* path);
 void ListBin(Listing* l);
-struct BinRun { wchar_t root, folder[kMaxPath]; haft::u64 room; };       // zeroed at the start: the drive, a folder known to be on it, and what may still be added
-bool BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run);  // puts a file there; false where only Windows can, or nobody
+// Renames, and moves within a drive. Windows opens the folder that receives something for writing each time, and closing it again
+// takes longer than the rest. So for many into one folder, this keeps it open: that is more than twice as fast. Zeroed at the start.
+struct Slider { wchar_t* dir; void* open; };
+bool Slide(Slider& s, const wchar_t* from, const wchar_t* to, unsigned long flags = 0);
+void EndSlide(Slider& s);
+struct BinRun { Slider to; wchar_t root, folder[kMaxPath]; haft::u64 most; bool cloud, none; };      // zeroed at the start, and EndSlide at the end: the drive, or 0 if it is none of this PC's own, a folder known to be on it, how much may be in the bin, whether that folder is kept in step with an online one, and whether there is no bin
+enum class BinEnd : haft::u8 { Done, Windows, Never, Failed };      // Windows: better left to it. Never: too large, or there is no bin. Failed: see GetLastError
+BinEnd BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run);  // puts a file or folder there
+void AskBin(wchar_t drive);                     // finds out in the background how full it is, if that was a while ago
 bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]);      // the file that describes it; false if real is not in the bin
 
 void RequestImage(haft::u64 key, const wchar_t* path, int px, bool thumbnail);      // path: or ? and a name, for the icon that files with such names have; only ? means folders
@@ -254,12 +277,19 @@ void LoadPreview(haft::u32 gen, const wchar_t* path);
 // paths: null-separated, ending with an empty string. The callee frees it.
 // RenameAll takes pairs of paths, old and new. Sync takes threes: "c" to copy, "r" to replace or "d" to delete, then from and to.
 // Pack makes the zip file that arg names.
-// Copies and moves are done here, see copy.h; what needs more rights or is in use goes to Windows, like all other operations.
+// All of it is done here, see copy.h. Windows only does what takes an administrator, and some files that are kept online.
 OpJob* StartOp(HWND__* owner, Op op, haft::Arr<wchar_t> paths, int count, const wchar_t* arg, void* token = nullptr);     // token: handed back in the DoneMsg
+// Files that are still being written to a hidden folder: MakeTemp gives one next to where they go, and StartArrival moves them from there.
+wchar_t* MakeTemp(const wchar_t* folder, long& err);
+void DropTemp(wchar_t* temp);
+OpJob* StartArrival(HWND__* owner, wchar_t* temp, const wchar_t* folder, int unsaved);      // unsaved: how many did not get there, for the message
 OpJob* StartUndo(HWND__* owner, UndoSet* set, Turn turn);           // takes over set
 enum class Clash : haft::u8 { Skip, Replace, Newer, KeepBoth };
 void AnswerClash(OpJob* j, Clash how);          // goes on with it; another DoneMsg follows
-struct OpState { bool own, scanning, can_stop, stopping; Op op; haft::u64 bytes, total; int files, of; float seconds; };    // own: not in the hands of Windows
+void AnswerSnag(OpJob* j, Fix how);             // the same
+haft::Str Reason(long err, wchar_t (&buf)[200]);      // a Windows error in words
+bool IsAdmin();
+struct OpState { bool own, scanning, can_stop, stopping; Op op; Turn turn; haft::u64 bytes, total; int files, of; float seconds; };    // own: under way, and not waiting for an answer
 OpState GetOp(OpJob* j);
 void StopOp(OpJob* j);
 void EndOp(OpJob* j);

@@ -194,42 +194,112 @@ bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]) {
 }
 
 static const wchar_t* UserSid();
-// Windows takes some ten milliseconds for each file, so ordinary ones are put there here. Its settings are respected: a drive
-// can be set to delete at once, and has a limit.
-bool BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run) {
+// What is in the bin of each drive, plus one, or 0 if not known. Finding out takes a while, so that happens afterwards, and
+// until then there is thought to be room. Once a bin is full, Windows gets the job, since it makes room by its own rules.
+static volatile LONG64 s_used[26];
+static ULONGLONG s_asked[26];
+void AskBin(wchar_t drive) {
+    int i = FoldCase(drive) - 'a';
+    ULONGLONG now = GetTickCount64();
+    if (i < 0 || i > 25 || (s_asked[i] && now - s_asked[i] < 5 * 60 * 1000)) return;
+    s_asked[i] = now;
+    TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE inst, void* ctx) {
+        CallbackMayRunLong(inst);
+        int i = (int)(INT_PTR)ctx;
+        wchar_t root[] = {wchar_t('A' + i), ':', '\\', 0};
+        SHQUERYRBINFO q{sizeof q};
+        if (SUCCEEDED(SHQueryRecycleBinW(root, &q))) InterlockedExchange64(&s_used[i], q.i64Size + 1);
+    }, (void*)(INT_PTR)i, nullptr);
+}
+// Whether a folder belongs to OneDrive or the like, which wants to hear about it when folders go.
+static bool InCloud(const wchar_t* path) {
+    using Ask = HRESULT(WINAPI*)(LPCWSTR, int, void*, DWORD, DWORD*);
+    static Ask ask;
+    static bool looked;
+    if (!looked) {
+        if (HMODULE m = LoadLibraryExW(L"cldapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) ask = (Ask)GetProcAddress(m, "CfGetSyncRootInfoByPath");
+        looked = true;
+    }
+    LONG64 id;
+    DWORD got;
+    return ask && SUCCEEDED(ask(path, 0, &id, sizeof id, &got));
+}
+// Drives that are not this PC's own have no Recycle Bin, and there Windows would delete for good. The exception is a folder of
+// the user's that was moved to a server: it gets a bin inside.
+static bool BinAbove(const wchar_t* dir) {
+    wchar_t p[kMaxPath + 16];
+    size_t n = wcslen(dir), least = 2;
+    if (dir[0] == '\\') {        // not above \\server\share
+        const wchar_t* s = wcschr(dir + 2, '\\');
+        s = s ? wcschr(s + 1, '\\') : nullptr;
+        least = s ? s - dir : n;
+    }
+    for (;;) {
+        swprintf_s(p, L"%.*s\\$RECYCLE.BIN", (int)n, dir);
+        if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return true;
+        if (n <= least) return false;
+        while (--n > least && dir[n] != '\\') {}
+    }
+}
+// Windows takes a tenth of a second or more for this. Its settings are respected: a drive can be set to delete at once, and
+// has a limit. A folder goes there first and is counted then, so that it is out of the way at once.
+BinEnd BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run) {
     static const wchar_t kKey[] = L"Software\\Microsoft\\Windows\\CurrentVersion\\";
     size_t len = wcslen(path);
-    wchar_t root[kMaxPath], vol[64], key[200], record[kMaxPath], name[7] = {};
+    wchar_t root[kMaxPath], vol[64], key[200], record[kMaxPath], name[7] = {}, deep[kMaxPath + 8];
     const wchar_t *leaf = wcsrchr(path, '\\'), *dot = leaf ? wcsrchr(leaf, '.') : nullptr;
-    if (len >= kMaxPath || !leaf || path[0] == '\\') return false;
+    if (len >= kMaxPath || !leaf || !leaf[1]) return BinEnd::Windows;
+    swprintf_s(deep, L"\\\\?\\%s", path);
     size_t up = leaf - path;
     if (_wcsnicmp(run.folder, path, up) || run.folder[up]) {        // asking takes a while, so once for each folder
-        if (!GetVolumePathNameW(path, root, kMaxPath) || wcslen(root) != 3 || GetDriveTypeW(root) != DRIVE_FIXED) return false;
-        if (run.root != root[0]) { run.root = root[0]; run.room = 0; }
+        UINT type = path[0] == '\\' ? DRIVE_REMOTE : GetVolumePathNameW(path, root, kMaxPath) ? GetDriveTypeW(root) : DRIVE_UNKNOWN;
         wcsncpy_s(run.folder, path, up);
-    } else swprintf_s(root, L"%c:\\", run.root);
-    WIN32_FILE_ATTRIBUTE_DATA a;
-    if (!GetFileAttributesExW(path, GetFileExInfoStandard, &a) || a.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY | FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS)) return false;
-    u64 size = (u64)a.nFileSizeHigh << 32 | a.nFileSizeLow;
-    if (!run.room) {
+        if (type != DRIVE_FIXED || wcslen(root) != 3) {
+            run.root = 0;
+            run.none = (type == DRIVE_REMOTE || type == DRIVE_REMOVABLE) && !BinAbove(run.folder);
+        } else {
+            if (run.root != root[0]) { run.root = root[0]; run.most = 0; }
+            wchar_t dir[kMaxPath];
+            swprintf_s(dir, up == 2 ? L"%s\\" : L"%s", run.folder);
+            run.cloud = InCloud(dir);
+        }
+    } else if (run.root) swprintf_s(root, L"%c:\\", run.root);
+    if (!run.root) return run.none ? BinEnd::Never : BinEnd::Windows;
+    WIN32_FIND_DATAW a;
+    HANDLE f = FindFirstFileExW(deep, FindExInfoBasic, &a, FindExSearchNameMatch, nullptr, 0);
+    if (f == INVALID_HANDLE_VALUE) return BinEnd::Failed;
+    FindClose(f);
+    bool folder = a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, link = a.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && IsReparseTagNameSurrogate(a.dwReserved0);
+    if (a.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) || (a.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && !link) || (folder && run.cloud)) return BinEnd::Windows;
+    if (folder && link) {       // another drive, shown as a folder
+        wchar_t at[kMaxPath + 8];
+        swprintf_s(at, L"%s\\", path);
+        if (GetVolumeNameForVolumeMountPointW(at, vol, ARRAYSIZE(vol))) return BinEnd::Windows;
+    }
+    if (!run.most) {
         auto number = [&](HKEY at, const wchar_t* value, DWORD& n) { DWORD k = sizeof n; return !RegGetValueW(at, key, value, RRF_RT_REG_DWORD, nullptr, &n, &k); };
         DWORD n = 0, max = 0;
         swprintf_s(key, L"%sPolicies\\Explorer", kKey);
-        for (HKEY at : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) if (number(at, L"NoRecycleFiles", n) && n) return false;
-        if (!GetVolumeNameForVolumeMountPointW(root, vol, ARRAYSIZE(vol)) || wcslen(vol) < 48) return false;
+        for (HKEY at : {HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE}) if (number(at, L"NoRecycleFiles", n) && n) return BinEnd::Never;
+        if (!GetVolumeNameForVolumeMountPointW(root, vol, ARRAYSIZE(vol)) || wcslen(vol) < 48) return BinEnd::Windows;
         swprintf_s(key, L"%sExplorer\\BitBucket\\Volume\\%.38s", kKey, vol + 10);
-        if (!number(HKEY_CURRENT_USER, L"NukeOnDelete", n) || n || !number(HKEY_CURRENT_USER, L"MaxCapacity", max) || !max) return false;
-        run.room = (u64)max << 20;
+        if (!number(HKEY_CURRENT_USER, L"NukeOnDelete", n) || !number(HKEY_CURRENT_USER, L"MaxCapacity", max)) return BinEnd::Windows;
+        if (n || !max) return BinEnd::Never;
+        run.most = (u64)max << 20;
     }
-    if (size >= run.room) return false;
+    u64 size = folder || link ? 0 : (u64)a.nFileSizeHigh << 32 | a.nFileSizeLow;
+    if (size >= run.most) return BinEnd::Never;
+    volatile LONG64& used = s_used[FoldCase(root[0]) - 'a'];
+    if (used && used + size >= run.most) return BinEnd::Windows;
+    if (folder) dot = nullptr;
     for (int tries = 0; tries < 8; tries++) {
         u32 r[2];
-        if (BCryptGenRandom(nullptr, (PUCHAR)r, sizeof r, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return false;
+        if (BCryptGenRandom(nullptr, (PUCHAR)r, sizeof r, BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0) return BinEnd::Windows;
         u64 x = (u64)r[0] << 32 | r[1];
         for (int i = 0; i < 6; i++, x /= 36) name[i] = L"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"[x % 36];
-        if (_snwprintf_s(bin, _TRUNCATE, L"%s$Recycle.Bin\\%s\\$R%s%s", root, UserSid(), name, dot ? dot : L"") < 0 || !BinRecord(bin, record)) return false;
-        HANDLE h = CreateFileW(record, GENERIC_WRITE, 0, nullptr, CREATE_NEW, 0, nullptr);
-        if (h == INVALID_HANDLE_VALUE) { if (GetLastError() == ERROR_FILE_EXISTS) continue; return false; }
+        if (_snwprintf_s(bin, _TRUNCATE, L"%s$Recycle.Bin\\%s\\$R%s%s", root, UserSid(), name, dot ? dot : L"") < 0 || !BinRecord(bin, record)) return BinEnd::Windows;
+        HANDLE h = CreateFileW(record, GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_NEW, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) { if (GetLastError() == ERROR_FILE_EXISTS) continue; return BinEnd::Windows; }
         struct { u64 version, size; FILETIME when; u32 len; wchar_t path[kMaxPath]; } b;
         static_assert(offsetof(decltype(b), path) == 28);
         b.version = 2;
@@ -239,13 +309,30 @@ bool BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run) {
         wcscpy_s(b.path, path);
         DWORD bytes = DWORD(28 + (len + 1) * sizeof(wchar_t)), did = 0;
         bool ok = WriteFile(h, &b, bytes, &did, nullptr) && did == bytes;
-        CloseHandle(h);
-        if (ok && MoveFileExW(path, bin, 0)) { run.room -= size; return true; }
-        DWORD err = GetLastError();
+        bool count = folder && !link;       // the size is written once it is known
+        if (!count) CloseHandle(h);         // moving something in is faster without an open file there
+        DWORD err = 0;
+        BinEnd end = ok ? BinEnd::Done : BinEnd::Windows;
+        if (ok && !Slide(run.to, deep, bin)) { err = GetLastError(); end = BinEnd::Failed; }
+        else if (ok && count) {
+            volatile long long total = 0;
+            wchar_t there[kMaxPath + 8];
+            swprintf_s(there, L"\\\\?\\%s", bin);
+            WalkTree(there, {false, nullptr, nullptr, &total});
+            size = (u64)total;
+            LARGE_INTEGER at{};
+            at.QuadPart = 8;
+            // Too much after all: back again, unless it can't.
+            if ((size >= run.most || (used && used + size >= run.most)) && MoveFileExW(bin, deep, 0)) end = size >= run.most ? BinEnd::Never : BinEnd::Windows;
+            else if (SetFilePointerEx(h, at, nullptr, FILE_BEGIN)) WriteFile(h, &size, sizeof size, &did, nullptr);
+        }
+        if (count) CloseHandle(h);
+        if (end == BinEnd::Done) { if (used) InterlockedAdd64(&used, (LONG64)size); return end; }
         DeleteFileW(record);
-        if (!ok || err != ERROR_ALREADY_EXISTS) return false;
+        SetLastError(err);
+        if (err != ERROR_ALREADY_EXISTS) return end;
     }
-    return false;
+    return BinEnd::Windows;
 }
 
 static const wchar_t* UserSid() {

@@ -1,8 +1,9 @@
 // Archives as folders, read only, and making zip files. A path may go on inside an archive: C:\a.zip\sub\b.txt, or C:\a.zip\inner.7z\c.txt.
 // Zip files are read here. For everything else Windows has a library of its own, archiveint.dll, which is libarchive.
-// It has no passwords for 7z; seven.cpp takes that layer off first.
+// It has no passwords for 7z, and not all that is used to pack them; seven.cpp takes those layers off first.
 #pragma once
 #include "files.h"
+#include "inflate.h"
 
 enum class ArcError : haft::u8 {
     None, Missing, NotOne, Password, Wrong,     // NotOne: not an archive, or one that nothing here can read. Password: needs one. Wrong: it needs another one
@@ -45,11 +46,15 @@ void CleanTemp(bool end);                       // what this program unpacked fo
 
 struct Bytes {
     haft::u64 size = 0;
-    virtual haft::u32 Read(haft::u64 at, void* to, haft::u32 n) = 0;      // fewer only at the end or after an error
+    virtual haft::u32 Read(haft::u64 at, void* to, haft::u32 n) = 0;      // from a file, fewer only at the end or after an error; 0 is always one of them
     virtual void Close() = 0;
 };
-// A 7z archive without its encryption. file is still needed for as long as the result is; null if there is no encryption.
+struct Flow : Feed { virtual void Close() = 0; };       // which also closes what it reads from
+// A 7z archive the way Windows' library can read it: without its encryption, and all else that it can't do. file is still
+// needed for as long as the result is; null if the library can read it as it is. locked: it is encrypted.
 // word may be null: then the names can be read if they are not encrypted, but no contents. For one thread.
-Bytes* OpenSeven(Bytes* file, const wchar_t* word, ArcError& err);
-bool DecodeSeven(Bytes* packed, haft::Arr<haft::u8>& out, haft::u64 max);     // the only file of a plain archive, through Windows' library
+Bytes* OpenSeven(Bytes* file, const wchar_t* word, ArcError& err, bool& locked);
+Flow* OpenPpmd(Flow* from, const haft::u8* props, haft::u64 size);      // size: once unpacked. null if it can't be, and then from is still open
+Flow* FlowSeven(Bytes* packed);                         // the only file of a plain archive, bit by bit, through Windows' library. Leaves packed open; may be null
+bool DecodeSeven(Bytes* packed, haft::Arr<haft::u8>& out, haft::u64 max);     // the only file of a plain archive, the same at once
 haft::u32 Crc(haft::u32 crc, const void* data, size_t n);

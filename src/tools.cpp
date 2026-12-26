@@ -32,7 +32,7 @@ void RenamePairs(Copier& c, const wchar_t* paths) {
         return lo < names.n && !Compare(names[lo], p);
     };
     auto move = [&](const wchar_t* from, const wchar_t* to) {
-        if (!MoveFileExW(from, to, 0)) return false;
+        if (!Slide(c.slide, from, to)) return false;
         AddStep(c.set, UndoStep::Move, to, from);
         return true;
     };
@@ -56,6 +56,7 @@ void RenamePairs(Copier& c, const wchar_t* paths) {
             if (x.temp) move(x.temp, x.from);
         }
     }
+    EndSlide(c.slide);
     for (Item& x : items) free(x.temp);
     items.Free();
     names.Free();

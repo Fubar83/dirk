@@ -1,6 +1,6 @@
 # Dirk
 
-A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 480 KB that needs nothing installed.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 530 KB that needs nothing installed.
 
 It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
 
@@ -162,7 +162,7 @@ on fixed drives are shown.
 `{date}` for the day the file was changed. Names may swap places. It only starts when every name can be used.
 
 **Finding duplicates** compares content, not names. Only files of equal size are read. The list keeps sets together, the most
-wasteful first, and "Mark extras" marks all but the oldest of each. Hard links to one file do not count as copies, and
+wasteful first, and "Mark extras" marks all but the oldest of each. It asks before it deletes the last copy of something. Hard links to one file do not count as copies, and
 empty files and files that are only online are left out.
 
 **Sync** compares the folders in the two panes with everything below, and lists what would happen before it does it. Each
@@ -171,9 +171,12 @@ and only after all copying went well. Replaced files go to the Recycle Bin too. 
 any folder that can't be read, which is never taken for an empty one.
 
 **Disk space** adds up a folder and shows it as a list, largest first, and as a map in which every file has the area it takes.
-Right or Enter goes into a folder, Left goes up, Ctrl+Enter shows the item in the file list, Del moves it to the Recycle Bin after
-asking, F5 counts again. It uses file sizes, not what they occupy on disk: links and files that are only online are left out, hard links count
+Right or Enter goes into a folder, Left goes up, Ctrl+Enter shows the item in the file list, Del moves it to the Recycle Bin,
+F5 counts again. It uses file sizes, not what they occupy on disk: links and files that are only online are left out, hard links count
 every time. Folders that could not be read are counted at the bottom.
+
+Del moves to the Recycle Bin at once, since Ctrl+Z brings it back. Only what the Recycle Bin can't take, because of its size or the
+drive it is on, is asked about first.
 
 Undo covers the last 50 operations until the app closes. Undoing a copy moves the copies to the Recycle Bin. Files that a
 copy, move or sync replaces go there first, and undo puts them back. Where there is no Recycle Bin, such as on network drives
@@ -182,9 +185,13 @@ and most USB sticks, or when a file is too big for it, they are gone for good, a
 Copies and moves are done by the app itself: several files at a time on an SSD or a network, one at a time on a hard disk. Counting
 goes on while the copying has already begun. Anything that takes longer than half a second shows a bar with a stop button. Names
 that are already taken do not hold up the rest; there is one question about all of them at the end. A move to another drive
-deletes the originals only once everything has arrived, and stopping it leaves them as they were. Files that are in use or need
-more rights are handed to Windows, which can ask; deleting and renaming go through Windows as well. Closing the window does
+deletes the originals only once everything has arrived, and stopping it leaves them as they were. Closing the window does
 not break off a copy: the program stays in the background until it is done, and skips names that are taken.
+
+Deleting, renaming and undo are done by the app itself too, without Windows' own progress and error windows. If a file is in use, it
+says by which program, and you can close it there and try again, or skip it. If something takes an administrator, Windows asks
+for that permission. A folder can be renamed, moved or deleted while other tabs show what is in it; they go along with it. Folders that
+OneDrive keeps in step are still put into the Recycle Bin by Windows.
 
 Junctions and symbolic links are copied as links. Those that point into the folder being copied, moved or renamed point to its new
 place afterwards, so a project with a `node_modules` made by pnpm keeps working. Copying a link you have selected yourself gives
@@ -193,7 +200,7 @@ what it leads to. Drives without links, such as most USB sticks, cannot take the
 Files can be dragged to and from other programs. As in Explorer, a drop from outside moves within a drive and copies to another
 one; Ctrl copies and Shift moves. A plain drag inside the window, or one with the right button, asks first. Holding files
 over a tab opens it, and near the top or bottom of a list scrolls. Things that are no files yet, such as mail attachments, are
-handed to Windows, and those cannot be undone here.
+saved by the app, and can be undone like any other copy.
 
 The Windows menu has everything other programs add to it. Right-clicking empty space opens the one for the folder, with New.
 It works on items from one folder at a time. Copy, cut, rename and delete go through this app, so they can be undone; what other
@@ -226,7 +233,8 @@ adding, deleting or renaming inside one, and changes to an opened file are not p
 Files that are zip files underneath, such as docx, jar and apk, open in their own program; Ctrl+O or Ctrl+Enter shows what is in them.
 A password is asked for when it is needed and remembered until the app closes, never on disk. Zip files are read by the app itself, on several processor cores.
 For the rest it uses the library that comes with Windows, so what works depends on the version: there is none before 1803, and
-Windows 10 knows fewer formats than Windows 11. A few 7z files packed with PPMd fail in that library, and discs in the UDF format may show very little.
+Windows 10 knows fewer formats than Windows 11, and discs in the UDF format may show very little. In 7z files the app does by itself what that library
+can't do or gets wrong: passwords, PPMd, and the filters for programs for other processors than x86.
 
 **Making a zip file**, with Alt+C, uses Deflate on all processor cores, about as tight as other zip programs, and it opens everywhere. With a password
 it is encrypted with AES-256, which 7-Zip and WinRAR can open, but File Explorer may not; names, sizes and dates stay readable. Links are left out, and so
@@ -246,9 +254,10 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `src/ignore.cpp` | Git's ignore rules |
 | `src/git.cpp` | Git status |
 | `src/tree.cpp`, `src/tree.h` | Folder listings kept in memory, adding up disk space |
-| `src/copy.cpp` | Copying and moving, links |
+| `src/copy.cpp` | Copying, moving and deleting, links |
 | `src/tools.cpp`, `src/tools.inl` | Renaming many items, folder sync, disk space: the work, and the views |
-| `src/archive.cpp`, `src/seven.cpp`, `src/inflate.cpp` | Archives: reading them, 7z passwords, unpacking Deflate |
+| `src/archive.cpp`, `src/seven.cpp` | Archives: reading them, 7z passwords and filters |
+| `src/inflate.cpp`, `src/ppmd.cpp` | Unpacking Deflate and PPMd |
 | `src/pack.inl`, `src/deflate.cpp` | Making zip files, packing with Deflate |
 | `src/drives.cpp` | Drives, eject, Recycle Bin |
 | `src/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
@@ -258,6 +267,7 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 ## Not done yet
 
 - RAR files with a password
+- 7z files packed with Deflate64, which 7-Zip only does when told to
 
 ## License
 

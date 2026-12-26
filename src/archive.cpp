@@ -55,14 +55,6 @@ bool IsArchive(Str name, bool any) {
            (any && HasExt(x, L" jar war ear apk aab ipa nupkg vsix appx msix xpi crx whl egg epub cbz cbr cb7 cbt docx xlsx pptx docm xlsm pptm odt ods odp 3mf kmz pak pk3 "));
 }
 
-static wchar_t* Long(const wchar_t* p) {     // so that paths may be long
-    size_t n = wcslen(p) + 10;
-    wchar_t* out = (wchar_t*)malloc(n * sizeof(wchar_t));
-    if (!out) abort();
-    bool unc = p[0] == '\\' && p[1] == '\\', done = unc && p[2] == '?';
-    swprintf_s(out, n, L"%s%s", done ? L"" : unc ? L"\\\\?\\UNC\\" : L"\\\\?\\", unc && !done ? p + 2 : p);
-    return out;
-}
 static bool FileAt(const wchar_t* p) {
     wchar_t* l = Long(p);
     DWORD a = GetFileAttributesW(l);
@@ -595,6 +587,7 @@ struct Reader {         // one run through an archive
     struct Part { Bytes* b; u64 at; u8* buf; } parts[64];
     int n;
     archive* a;
+    bool seven;         // that is what it is, so there is no need to try the others
 
     static constexpr u32 kBuf = 1 << 18;
     static SSIZE_T __stdcall Read(archive*, void* ctx, const void** out) {
@@ -621,7 +614,7 @@ struct Reader {         // one run through an archive
     bool Open(bool seeks = true, bool unchecked = false) {
         if (!HasLibrary() || (a = la.read_new()) == nullptr) return false;
         for (int i = 0; i < la.filters_n; i++) la.filters[i](a);
-        for (int i = 0; i < la.formats_n; i++) la.formats[i](a);
+        for (int i = 0; i < (seven ? 1 : la.formats_n); i++) la.formats[i](a);
         if (unchecked) la.read_set_format_option(a, "zip", "ignorecrc32", "1");
         la.read_set_read_callback(a, Read);
         if (seeks) { la.read_set_skip_callback(a, Skip); la.read_set_seek_callback(a, Seek); }
@@ -640,9 +633,31 @@ struct Reader {         // one run through an archive
     }
 };
 
+struct OneFlow final : Flow {
+    Reader r;
+    bool over;
+    void Close() override { r.Close(false); free(this); }
+    u32 More(u8* to, u32 n) override {
+        SSIZE_T k = over ? 0 : la.read_data(r.a, to, n);
+        if (k <= 0) { over = true; return 0; }
+        return (u32)k;
+    }
+};
+Flow* FlowSeven(Bytes* packed) {
+    void* p = calloc(1, sizeof(OneFlow));
+    if (!p) return nullptr;
+    OneFlow* f = ::new (p) OneFlow();
+    archive_entry* e = nullptr;
+    f->r.seven = true;
+    f->r.Add(packed);
+    if (f->r.Open() && la.read_next_header(f->r.a, &e) >= -20) return f;
+    f->Close();
+    return nullptr;
+}
 bool DecodeSeven(Bytes* packed, Arr<u8>& out, u64 max) {
     Reader r{};
     archive_entry* e = nullptr;
+    r.seven = true;
     r.Add(packed);
     bool ok = r.Open() && la.read_next_header(r.a, &e) >= -20;
     int64_t size = ok ? la.entry_size(e) : 0;
@@ -660,7 +675,7 @@ bool DecodeSeven(Bytes* packed, Arr<u8>& out, u64 max) {
 }
 
 // All files that make up an archive, and the encryption off if there is any.
-struct Source { Reader r; Bytes *disk, *plain; };
+struct Source { Reader r; Bytes *disk, *plain; bool locked; };
 static void CloseSource(Source& s) {
     if (s.r.a) la.read_free(s.r.a);
     for (int i = 0; i < s.r.n; i++) { free(s.r.parts[i].buf); if (i) s.r.parts[i].b->Close(); }
@@ -674,7 +689,8 @@ static ArcError OpenSource(const Archive& a, const wchar_t* word, Source& s) {
     if (!s.disk) return ArcError::Missing;
     if (a.kind == Kind::Seven) {
         ArcError err;
-        s.plain = OpenSeven(s.disk, word, err);
+        s.r.seven = true;
+        s.plain = OpenSeven(s.disk, word, err, s.locked);
         if (!s.plain && err != ArcError::None) return err;
     }
     s.r.Add(s.plain ? s.plain : s.disk);
@@ -746,7 +762,7 @@ static ArcError ListOther(Archive& a, const wchar_t* word) {
         u16 type = la.entry_filetype(e) & 0170000;
         bool dir = type == 0040000;
         v.link = type == 0120000;
-        v.locked = la.entry_is_encrypted(e) || (s.plain && !dir);
+        v.locked = la.entry_is_encrypted(e) || (s.locked && !dir);
         v.vague = !dir && !la.entry_size_is_set(e);
         v.size = dir || v.vague ? 0 : (u64)Max(la.entry_size(e), (int64_t)0);
         v.time = UnixTime(la.entry_mtime(e), (u32)la.entry_mtime_nsec(e));
@@ -785,7 +801,7 @@ static ArcError ListOther(Archive& a, const wchar_t* word) {
     }
     if (r < -20 && err == ArcError::None) {
         a.cut = true;
-        if (!nth) err = la.read_has_encrypted_entries(s.r.a) == 1 ? ArcError::NoCrypt : s.plain ? ArcError::Wrong : ArcError::NotOne;
+        if (!nth) err = la.read_has_encrypted_entries(s.r.a) == 1 ? ArcError::NoCrypt : s.locked ? ArcError::Wrong : ArcError::NotOne;
     }
     if (a.kind == Kind::Rar && !nth && err == ArcError::None && la.read_has_encrypted_entries(s.r.a) == 1) err = ArcError::NoCrypt;
     name.Free();
@@ -1024,7 +1040,7 @@ template <class P, class D> static ArcError FromOther(const Archive& a, const wc
         if (!out) { if (one != ArcError::None) err = one; continue; }
         SSIZE_T k;
         while ((k = la.read_data(s.r.a, buf, 1 << 18)) > 0) if (!out->Take(buf, (u32)k)) { one = out->err; break; }
-        if (k < 0) one = s.plain ? ArcError::Wrong : la.entry_is_encrypted(e) ? ArcError::NoCrypt : ArcError::Damaged;
+        if (k < 0) one = s.locked ? ArcError::Wrong : la.entry_is_encrypted(e) ? ArcError::NoCrypt : ArcError::Damaged;
         left--;
         if (one == ArcError::Stopped || one == ArcError::Full || one == ArcError::Write || one == ArcError::Wrong || one == ArcError::NoCrypt) err = one;
         done(at, *out, one);

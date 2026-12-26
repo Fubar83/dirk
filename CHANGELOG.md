@@ -4,6 +4,17 @@ The text under a version becomes the text of its release on GitHub.
 
 ## Next
 
+- Deleting, renaming and undo are many times faster: 1,000 files go to the Recycle Bin in about one second instead of ten, and one file at once.
+  Moving many files takes half the time, and copying many small ones about a fifth less
+- No more windows from Windows while copying, moving, deleting, renaming or undoing. If a file is in use, Dirk says by which program, and can try again
+- Del no longer asks first, since Ctrl+Z brings everything back. It only asks about what the Recycle Bin can't take
+- A folder can be renamed or moved while another tab shows what is in it, and that tab goes along
+- Dirk starts faster, and the files are there with the first picture
+- "Open with another app" in the list of commands (F1), which also comes up for files that have no app yet
+- Mail attachments that are dropped on a folder can be undone
+- Fixed: a damaged Git index file in a folder could crash Dirk
+- Fixed: files could be missing after unpacking 7z files packed with PPMd, and those with programs for ARM and other processors
+- Deleting on network drives and USB sticks, which have no Recycle Bin, always asks first
 - Tabs can be dragged to another Dirk window, or outside for a new one. Alt+N opens a window, Alt+Shift+N moves the tab to one
 - Dirk can be the default for opening folders and for Win+E: "Make Dirk the default for opening folders" in the list of commands (F1)
 - Several windows no longer overwrite each other's bookmarks and settings

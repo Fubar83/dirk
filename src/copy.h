@@ -1,6 +1,6 @@
-// Copies and moves files itself, on several threads. Links are copied as links, and those that point into what is being
-// copied point into the copy afterwards. Names that are taken and files that need more than a plain copy are collected,
-// for the caller to deal with.
+// Copies, moves and deletes files itself, on several threads. Links are copied as links, and those that point into what is
+// being copied point into the copy afterwards. Names that are taken and files that need an answer are collected, for the
+// caller to deal with.
 #pragma once
 #include "files.h"
 
@@ -11,13 +11,15 @@ struct CopyTask {
     bool fresh;             // inside a folder that this run created
     int unit;               // index into Copier::units, or -1
     haft::u64 size, time;
-    wchar_t *from, *to;
+    wchar_t *from, *to;     // to: null if it is to be deleted
+    Snag snag;              // once it has failed
+    long err;
 };
 struct CopyRoot { wchar_t *from, *real, *to; };                 // real: from without links on the way
 struct CopyUnit { wchar_t *from, *to; volatile long failed; };  // something new at the destination; its source goes once all of it is there
 
 struct CopySwap { CopyTask t; wchar_t* fresh; bool slid; };     // fresh: the new one, complete, next to what it replaces. slid: it is the original itself, on the same drive
-struct Binned { const wchar_t* path; _ITEMIDLIST* id; wchar_t* bin; };        // where it is in the Recycle Bin, or null. id only if Windows put it there
+struct Binned { const wchar_t* path; _ITEMIDLIST* id; wchar_t* bin; bool no; };        // where it is in the Recycle Bin, or null. id only if Windows put it there. no: it can't go there
 
 struct Copier {
     UndoSet* set;                   // receives the steps that reverse it
@@ -26,7 +28,7 @@ struct Copier {
     volatile long long bytes, total, files, of;
     volatile long scanning;         // folders not listed yet
     haft::Arr<CopyTask> clash;        // the name is taken
-    haft::Arr<CopyTask> failed;       // left to Windows
+    haft::Arr<CopyTask> failed;       // could not be done as things are
     int kept;                       // could not be moved completely, so the originals are still there
     int gone, lost;                 // sources that disappeared; links that could not be made
     int here;                       // already where they should go
@@ -42,6 +44,7 @@ struct Copier {
     haft::Arr<CopySwap> swaps;
     haft::Arr<wchar_t*> emptied;      // folders that were merged into others, innermost first
     int active, listing, threads;
+    Slider slide;
     void *lock, *more;              // SRWLOCK, CONDITION_VARIABLE
 };
 
@@ -50,9 +53,17 @@ void RunCopy(Copier& c);
 void ResolveCopy(Copier& c, Clash how);
 void AddRelink(Copier& c, const wchar_t* was, const wchar_t* now);  // repairs links into a folder that has moved
 void RelinkRenamed(Copier& c, const UndoSet& set);                  // the same for moves that build on each other
-int ThreadsFor(const wchar_t* path);      // how many make sense: one for a hard disk
+int ThreadsFor(const wchar_t* path, int most = 8);      // how many make sense: one for a hard disk
 void RenamePairs(Copier& c, const wchar_t* paths);         // pairs of the old and the new path, within one folder each
-bool EraseTree(const wchar_t* path);     // deletes for good, never following a link
+void AddAgain(Copier& c, CopyTask t);    // one that had failed. Takes over its paths
+void Unable(Copier& c, const wchar_t* path, Snag why, long err);      // could not be deleted
+void FreeTask(CopyTask& t);
+// Everything below a path that starts with \\?\, never following a link. False if something could not be deleted.
+struct TreeWork { bool erase; volatile long* stop; volatile long long *files, *bytes; };      // all but erase may be null
+bool WalkTree(const wchar_t* path, const TreeWork& w);
+bool EraseTree(const wchar_t* path);     // deletes for good
+wchar_t* Long(const wchar_t* path);      // with \\?\ in front, and
+wchar_t* Plain(const wchar_t* path);     // without. Free what they return
 int CountLinks(const wchar_t* folder);
 void FreeCopy(Copier& c);
 bool UniqueName(const wchar_t* path, bool copy, wchar_t (&out)[kMaxPath]);     // "a - Copy.txt" or "a (2).txt"

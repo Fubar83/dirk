@@ -219,6 +219,11 @@ struct OpJob {
     UndoSet* set;           // what it takes to reverse this
     Copier copy;
     bool asked; Clash how;
+    bool fixing; Fix fix; Snag snag;                // the same for what is stuck
+    Arr<UndoStep> aside;    // what was skipped of an undo
+    int skipped, forever, blocked;
+    long blocked_why;                   // 0: the names are taken
+    bool tidied;            // Sync: what is too much has been deleted
     volatile bool own;
     ULONGLONG since, spent;
     // For copies out of an archive: they are unpacked to a hidden folder next to where they go, and then moved.
@@ -226,11 +231,11 @@ struct OpJob {
     ArcError arc;
     int bad, odd;
     wchar_t* locked;
-    int unread;
+    int unread, unsaved;
     u8* grab; size_t grabbed; HBITMAP picture;       // for Paste: what goes into the file, or a picture that still has to be made into one
 };
 static Arr<wchar_t*> s_temps;       // the same folders, for FinishOps
-static volatile LONG s_busy;        // operations that are not waiting for Windows
+static volatile LONG s_busy;        // operations that are not waiting for an administrator
 static volatile bool s_closing;
 
 UndoSet* NewUndo(Op op, int count) {
@@ -252,10 +257,13 @@ void FreeUndo(UndoSet* set) {
     free(set);
 }
 
-static bool Exists(const wchar_t* p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
-static bool Below(const wchar_t* folder, const wchar_t* p) {
-    size_t n = wcslen(folder);
-    return !_wcsnicmp(folder, p, n) && p[n] == '\\';
+static bool Exists(const wchar_t* p) {
+    if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return true;
+    if (wcslen(p) < MAX_PATH - 12) return false;
+    wchar_t* deep = Long(p);
+    bool there = GetFileAttributesW(deep) != INVALID_FILE_ATTRIBUTES;
+    free(deep);
+    return there;
 }
 static bool PathOf(IShellItem* it, wchar_t (&out)[kMaxPath], SIGDN form = SIGDN_FILESYSPATH) {
     wchar_t* s = nullptr;
@@ -266,92 +274,27 @@ static bool PathOf(IShellItem* it, wchar_t (&out)[kMaxPath], SIGDN form = SIGDN_
     return ok;
 }
 
-// Notes what an operation really did, item by item, and collects the steps that reverse it. Windows may skip, merge,
-// replace or rename along the way, so this cannot be worked out beforehand.
-struct Recorder final : IFileOperationProgressSink {
-    UndoSet* set;
-    Arr<wchar_t*> taken;            // destinations that already existed
-    wchar_t made[kMaxPath] = {};    // the last folder that is new. It is reported before its contents, which need no steps of their own
+// Windows never shows a window of its own for any of this. What needs an answer is asked by the app, see Snag.
+constexpr DWORD kQuiet = FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOCONFIRMMKDIR | FOF_SILENT | FOF_NOERRORUI;
+constexpr DWORD kAsAdmin = FOFX_SHOWELEVATIONPROMPT;      // but for this one, which no program may draw
 
-    explicit Recorder(UndoSet* s) : set(s) {}
-    void Done() { for (wchar_t* t : taken) free(t); taken.Free(); }
-
-    void Before(IShellItem* item, IShellItem* folder, LPCWSTR name) {
-        wchar_t dir[kMaxPath], leaf[kMaxPath], p[kMaxPath];
-        if (!PathOf(folder, dir) || ((!name || !*name) && !PathOf(item, leaf, SIGDN_PARENTRELATIVEPARSING))) return;
-        size_t n = wcslen(dir);
-        _snwprintf_s(p, _TRUNCATE, L"%s%s%s", dir, n && dir[n - 1] == '\\' ? L"" : L"\\", name && *name ? name : leaf);
-        if ((!made[0] || !Below(made, p)) && Exists(p)) taken.Push(_wcsdup(p));
-    }
-    void After(IShellItem* item, IShellItem* result, HRESULT hr, bool moved) {
-        wchar_t from[kMaxPath], to[kMaxPath], record[kMaxPath];
-        if (FAILED(hr) || hr == COPYENGINE_S_USER_IGNORED || !PathOf(result, to)) return;
-        bool named = PathOf(item, from), restoring = named && BinRecord(from, record);      // reversing that means recycling it
-        if (made[0] && Below(made, to)) return;
-        bool existed = false;
-        for (int i = taken.n; i-- && !existed;) if (!_wcsicmp(taken[i], to)) { existed = true; free(taken[i]); taken.Remove(i); }
-        DWORD a = GetFileAttributesW(to);
-        bool folder = a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY;
-        if (existed) {
-            if (folder) return;     // merged: its contents report themselves
-            set->replaced++;
-            if (!moved || restoring) return;
-        }
-        if (folder) wcscpy_s(made, to);
-        if (restoring || !moved) AddStep(set, UndoStep::Recycle, to, nullptr);
-        else if (named) AddStep(set, UndoStep::Move, to, from);
-    }
-
-    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
-        *out = id == __uuidof(IUnknown) || id == __uuidof(IFileOperationProgressSink) ? this : nullptr;
-        return *out ? S_OK : E_NOINTERFACE;
-    }
-    ULONG STDMETHODCALLTYPE AddRef() override { return 2; }     // lives on the stack of the thread that runs the operation
-    ULONG STDMETHODCALLTYPE Release() override { return 1; }
-    HRESULT STDMETHODCALLTYPE StartOperations() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE FinishOperations(HRESULT) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreRenameItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostRenameItem(DWORD, IShellItem* item, LPCWSTR, HRESULT hr, IShellItem* result) override { After(item, result, hr, true); return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreMoveItem(DWORD, IShellItem* item, IShellItem* folder, LPCWSTR name) override { Before(item, folder, name); return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* result) override { After(item, result, hr, true); return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem* item, IShellItem* folder, LPCWSTR name) override { Before(item, folder, name); return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem* item, IShellItem*, LPCWSTR, HRESULT hr, IShellItem* result) override { After(item, result, hr, false); return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem* item, HRESULT hr, IShellItem* result) override {
-        wchar_t p[kMaxPath];
-        PIDLIST_ABSOLUTE id = nullptr;
-        // No result: it was too big for the Recycle Bin, or the drive has none, and it is gone.
-        if (SUCCEEDED(hr) && result && PathOf(item, p) && SUCCEEDED(SHGetIDListFromObject(result, &id))) AddStep(set, UndoStep::Restore, nullptr, p, (_ITEMIDLIST*)id);
-        return S_OK;
-    }
-    HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
-};
-
-static HRESULT Finish(IFileOperation* op, Recorder& rec, bool& aborted) {
-    DWORD cookie = 0;
-    HRESULT hr = op->Advise(&rec, &cookie);
-    if (SUCCEEDED(hr)) {
-        InterlockedDecrement(&s_busy);
-        hr = op->PerformOperations();
-        InterlockedIncrement(&s_busy);
-        op->Unadvise(cookie);
-    }
-    BOOL any = FALSE;
-    op->GetAnyOperationsAborted(&any);
-    aborted = any;
-    return hr;
-}
-
-// For the files that a copy or a move replaces. Without questions: that they go was agreed to, and where there is no Recycle Bin they go for good.
+// Finds out where in the Recycle Bin things went. strict: what can't go there stays, and is marked.
 struct BinSink final : IFileOperationProgressSink {
     Binned* list;
     int n, at = 0;
-    BinSink(Binned* l, int count) : list(l), n(count) {}
+    bool strict, refused = false;
+    volatile long* stop;
+    BinSink(Binned* l, int count, bool s, volatile long* st) : list(l), n(count), strict(s), stop(st) {}
+    Binned* Find(IShellItem* item) {
+        wchar_t p[kMaxPath];
+        if (PathOf(item, p)) for (int i = 0; i < n; i++) {       // they come in the order in which they were given
+            Binned& r = list[(at + i) % n];
+            if (_wcsicmp(r.path, p)) continue;
+            at = (at + i) % n;
+            return &r;
+        }
+        return nullptr;
+    }
     HRESULT STDMETHODCALLTYPE QueryInterface(REFIID id, void** out) override {
         *out = id == __uuidof(IUnknown) || id == __uuidof(IFileOperationProgressSink) ? this : nullptr;
         return *out ? S_OK : E_NOINTERFACE;
@@ -366,23 +309,22 @@ struct BinSink final : IFileOperationProgressSink {
     HRESULT STDMETHODCALLTYPE PostMoveItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE PreCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE PostCopyItem(DWORD, IShellItem*, IShellItem*, LPCWSTR, HRESULT, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD, IShellItem*) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE PreDeleteItem(DWORD flags, IShellItem* item) override {
+        if (!strict || flags & TSF_DELETE_RECYCLE_IF_POSSIBLE) return S_OK;
+        if (Binned* r = Find(item)) { r->no = refused = true; }
+        return E_ABORT;     // it would be gone for good
+    }
     HRESULT STDMETHODCALLTYPE PostDeleteItem(DWORD, IShellItem* item, HRESULT hr, IShellItem* result) override {
-        wchar_t p[kMaxPath], bin[kMaxPath];
+        wchar_t bin[kMaxPath];
         PIDLIST_ABSOLUTE id = nullptr;
-        if (FAILED(hr) || !result || !PathOf(item, p) || !PathOf(result, bin)) return S_OK;
-        for (int i = 0; i < n; i++) {       // they come in the order in which they were given
-            Binned& r = list[(at + i) % n];
-            if (_wcsicmp(r.path, p)) continue;
-            at = (at + i + 1) % n;
-            if (!r.bin && SUCCEEDED(SHGetIDListFromObject(result, &id))) { r.id = (_ITEMIDLIST*)id; r.bin = _wcsdup(bin); }
-            break;
-        }
+        if (FAILED(hr) || !result || !PathOf(result, bin)) return S_OK;
+        Binned* r = Find(item);
+        if (r && !r->bin && SUCCEEDED(SHGetIDListFromObject(result, &id))) { r->id = (_ITEMIDLIST*)id; r->bin = _wcsdup(bin); }
         return S_OK;
     }
     HRESULT STDMETHODCALLTYPE PreNewItem(DWORD, IShellItem*, LPCWSTR) override { return S_OK; }
     HRESULT STDMETHODCALLTYPE PostNewItem(DWORD, IShellItem*, LPCWSTR, LPCWSTR, DWORD, HRESULT, IShellItem*) override { return S_OK; }
-    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return S_OK; }
+    HRESULT STDMETHODCALLTYPE UpdateProgress(UINT, UINT) override { return stop && *stop ? E_ABORT : S_OK; }
     HRESULT STDMETHODCALLTYPE ResetTimer() override { return S_OK; }
     HRESULT STDMETHODCALLTYPE PauseTimer() override { return S_OK; }
     HRESULT STDMETHODCALLTYPE ResumeTimer() override { return S_OK; }
@@ -393,73 +335,265 @@ static void BinChanged() {      // so that Explorer looks again, for the list an
     SHChangeNotify(SHCNE_UPDATEDIR, SHCNF_IDLIST, id, nullptr);
     CoTaskMemFree(id);
 }
+static void ByWindows(Binned* list, int n, bool strict, volatile long* stop = nullptr, HWND owner = nullptr) {      // owner: as an administrator
+    for (bool again = true; again && !(stop && *stop);) {
+        again = false;
+        IFileOperation* op = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) return;
+        BinSink sink(list, n, strict, stop);
+        DWORD cookie = 0;
+        int queued = 0;
+        HRESULT hr = op->SetOperationFlags(kQuiet | FOFX_RECYCLEONDELETE | (owner ? kAsAdmin : 0));
+        if (owner) op->SetOwnerWindow(owner);
+        for (int i = 0; i < n && SUCCEEDED(hr); i++) {
+            if (list[i].bin || list[i].no) continue;
+            IShellItem* it = nullptr;
+            if (FAILED(SHCreateItemFromParsingName(list[i].path, nullptr, IID_PPV_ARGS(&it)))) continue;
+            queued += SUCCEEDED(op->DeleteItem(it, nullptr));
+            it->Release();
+        }
+        if (SUCCEEDED(hr) && queued && SUCCEEDED(op->Advise(&sink, &cookie))) { op->PerformOperations(); op->Unadvise(cookie); }
+        op->Release();
+        if (!sink.refused) return;
+        // One that can't go to the bin ends all of it. The rest gets another try, unless it is on a drive that has none.
+        again = true;
+        for (int i = 0; i < n; i++) if (list[i].no) {
+            wchar_t root[] = {list[i].path[0], ':', '\\', 0};
+            if (list[i].path[0] != '\\' && GetDriveTypeW(root) == DRIVE_FIXED) continue;
+            for (int k = 0; k < n; k++) if (!list[k].bin && !_wcsnicmp(list[k].path, list[i].path, 3)) list[k].no = true;
+            break;
+        }
+    }
+}
+// For the files that a copy or a move replaces. That they go was agreed to, and where there is no Recycle Bin they go for good.
 static void ToBin(Binned* list, int n) {
     BinRun run{};
     wchar_t bin[kMaxPath];
     int left = 0;
-    for (int i = 0; i < n; i++) if (BinFile(list[i].path, bin, run)) list[i].bin = _wcsdup(bin); else left++;
+    for (int i = 0; i < n; i++) if (BinFile(list[i].path, bin, run) == BinEnd::Done) list[i].bin = _wcsdup(bin); else left++;
+    EndSlide(run.to);
     if (left < n) BinChanged();
-    if (!left) return;
-    IFileOperation* op = nullptr;
-    if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) return;
-    BinSink sink(list, n);
-    DWORD cookie = 0;
-    int queued = 0;
-    HRESULT hr = op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI);
-    for (int i = 0; i < n && SUCCEEDED(hr); i++) {
-        if (list[i].bin) continue;
-        IShellItem* it = nullptr;
-        if (FAILED(SHCreateItemFromParsingName(list[i].path, nullptr, IID_PPV_ARGS(&it)))) continue;
-        queued += SUCCEEDED(op->DeleteItem(it, nullptr));
-        it->Release();
+    if (left) ByWindows(list, n, false);
+    if (n) AskBin(list[0].path[0]);
+}
+
+// ----------------------------------------------------------- what is in the way
+bool IsAdmin() { return IsUserAnAdmin(); }
+extern "C" LONG NTAPI NtQueryInformationFile(HANDLE, void*, void*, ULONG, int);
+
+// Why something can't be deleted.
+static long WhyNot(const wchar_t* path) {
+    wchar_t* p = Long(path);
+    HANDLE h = CreateFileW(p, DELETE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    long err = h == INVALID_HANDLE_VALUE ? (long)GetLastError() : ERROR_ACCESS_DENIED;
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    free(p);
+    return err;
+}
+// The first thing at or below a path that a program has open. Windows won't rename a folder while there is one.
+static wchar_t* FindOpen(const wchar_t* p, int& left, ULONGLONG until) {
+    HANDLE h = CreateFileW(p, DELETE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    else if (GetLastError() == ERROR_SHARING_VIOLATION) return _wcsdup(p);
+    WIN32_FIND_DATAW d;
+    DWORD a = GetFileAttributesW(p);
+    if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY) || a & FILE_ATTRIBUTE_REPARSE_POINT) return nullptr;
+    size_t n = wcslen(p);
+    wchar_t* sub = (wchar_t*)malloc((n + MAX_PATH + 2) * sizeof(wchar_t));
+    if (!sub) abort();
+    swprintf_s(sub, n + 3, L"%s\\*", p);
+    wchar_t* found = nullptr;
+    HANDLE f = FindFirstFileExW(sub, FindExInfoBasic, &d, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            if (!wcscmp(d.cFileName, L".") || !wcscmp(d.cFileName, L"..")) continue;
+            wcscpy_s(sub + n + 1, MAX_PATH + 1, d.cFileName);
+            if (--left > 0 && GetTickCount64() < until) found = FindOpen(sub, left, until);
+        } while (!found && left > 0 && FindNextFileW(f, &d));
+        FindClose(f);
     }
-    if (SUCCEEDED(hr) && queued && SUCCEEDED(op->Advise(&sink, &cookie))) { op->PerformOperations(); op->Unadvise(cookie); }
-    op->Release();
+    free(sub);
+    return found;
+}
+static bool ProgramName(DWORD pid, wchar_t (&out)[80]) {
+    wchar_t exe[MAX_PATH], key[80];
+    DWORD n = MAX_PATH, unused;
+    HANDLE h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    bool ok = h && QueryFullProcessImageNameW(h, 0, exe, &n);
+    if (h) CloseHandle(h);
+    if (!ok) return false;
+    const wchar_t* leaf = wcsrchr(exe, L'\\');
+    wcsncpy_s(out, leaf ? leaf + 1 : exe, _TRUNCATE);
+    DWORD size = GetFileVersionInfoSizeW(exe, &unused);
+    void* info = size ? malloc(size) : nullptr;
+    struct { WORD language, page; }* t;
+    wchar_t* text;
+    UINT len;
+    if (info && GetFileVersionInfoW(exe, 0, size, info) && VerQueryValueW(info, L"\\VarFileInfo\\Translation", (void**)&t, &len) && len >= 4) {
+        swprintf_s(key, L"\\StringFileInfo\\%04x%04x\\FileDescription", t->language, t->page);
+        if (VerQueryValueW(info, key, (void**)&text, &len) && len > 1 && text[0] > ' ') wcsncpy_s(out, text, _TRUNCATE);
+    }
+    free(info);
+    return true;
+}
+// Which program has it open.
+static void WhoHas(const wchar_t* p, wchar_t (&out)[80]) {
+    HANDLE h = CreateFileW(p, FILE_READ_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+    struct { ULONG n; ULONG_PTR id[250]; } b{};
+    void* status[2];
+    if (h == INVALID_HANDLE_VALUE) return;
+    if (NtQueryInformationFile(h, status, &b, sizeof b, 47 /*FileProcessIdsUsingFileInformation*/) >= 0)
+        for (ULONG i = 0; i < b.n && i < 250 && !out[0]; i++) if (b.id[i] != GetCurrentProcessId()) ProgramName((DWORD)b.id[i], out);
+    CloseHandle(h);
+}
+static Snag SnagOf(const CopyTask& t) {
+    switch (t.err) {
+    case ERROR_SHARING_VIOLATION: case ERROR_LOCK_VIOLATION: case ERROR_USER_MAPPED_FILE: case ERROR_BUSY: case ERROR_DELETE_PENDING: return Snag::Busy;
+    case ERROR_PRIVILEGE_NOT_HELD: case ERROR_ELEVATION_REQUIRED: return Snag::Rights;
+    case ERROR_ACCESS_DENIED: {     // also what Windows says about a folder with something open in it
+        int left = 20000;
+        wchar_t *from = Long(t.from), *open = FindOpen(from, left, GetTickCount64() + 700);
+        free(from);
+        free(open);
+        return open ? Snag::Busy : Snag::Rights;
+    }
+    }
+    return Snag::Other;
+}
+// Fills in what the app needs to ask about the first kind of problem there is.
+static void Describe(OpJob* j, DoneMsg* m) {
+    Arr<CopyTask>& all = j->copy.failed;
+    for (CopyTask& t : all) if (t.snag == Snag::None) t.snag = SnagOf(t);
+    const CopyTask& t = all[0];
+    j->snag = m->snag = t.snag;
+    for (CopyTask& x : all) m->stuck += x.snag == t.snag;
+    m->erase = !t.to;
+    m->why = t.err;
+    const wchar_t* named = t.from;
+    wchar_t *open = nullptr, *from = Long(t.from);
+    if (t.snag == Snag::Busy) {
+        int left = 20000;
+        open = FindOpen(from, left, GetTickCount64() + 700);
+        if (!open && t.to) { wchar_t* to = Long(t.to); open = FindOpen(to, left = 100, GetTickCount64() + 200); free(to); }      // the one to be replaced
+        if (open) { WhoHas(open, m->who); named = open; }
+    }
+    const wchar_t* leaf = wcsrchr(named, L'\\');
+    wcsncpy_s(m->what, leaf && leaf[1] ? leaf + 1 : named, _TRUNCATE);
+    free(open);
+    free(from);
+}
+Str Reason(long err, wchar_t (&buf)[200]) {
+    DWORD code = HRESULT_FACILITY(err) == FACILITY_WIN32 && err < 0 ? HRESULT_CODE(err) : (DWORD)err;
+    switch (code) {
+    case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: return L"Something with that name already exists";
+    case ERROR_ACCESS_DENIED: return L"Windows doesn't allow it here";
+    case ERROR_WRITE_PROTECT: return L"It can only be read, not changed";
+    case ERROR_PATH_NOT_FOUND: case ERROR_FILE_NOT_FOUND: return L"It is no longer there";
+    case ERROR_FILENAME_EXCED_RANGE: return L"The path would be too long";
+    case ERROR_INVALID_NAME: return L"That drive doesn't allow such a name";
+    case ERROR_FILE_TOO_LARGE: return L"The file is too large for that drive";
+    case ERROR_CRC: case ERROR_READ_FAULT: case ERROR_SECTOR_NOT_FOUND: return L"The drive can't read it";
+    case ERROR_NOT_READY: case ERROR_DEV_NOT_EXIST: case ERROR_BAD_NETPATH: case ERROR_NETNAME_DELETED: case ERROR_DEVICE_NOT_CONNECTED: return L"The drive isn't connected any more";
+    }
+    DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD)err, 0, buf, ARRAYSIZE(buf), nullptr);
+    while (n && (buf[n - 1] <= ' ' || buf[n - 1] == '.')) n--;
+    for (DWORD i = 0; i < n; i++) if (buf[i] < ' ') buf[i] = ' ';
+    if (n) return {buf, n};
+    n = swprintf_s(buf, L"Windows error %08lX", err);
+    return {buf, n};
 }
 
+struct Own {        // while the job is at work, for the progress
+    OpJob* j;
+    bool outer;
+    explicit Own(OpJob* job) : j(job), outer(!job->own) { if (outer) { j->since = GetTickCount64(); j->own = true; } }
+    ~Own() { if (outer) { j->spent += GetTickCount64() - j->since; j->own = false; } }
+};
 static void RunOwn(OpJob* j) {
-    j->since = GetTickCount64();
-    j->own = true;
+    Own own(j);
     if (j->asked) ResolveCopy(j->copy, j->how); else RunCopy(j->copy);
-    j->spent += GetTickCount64() - j->since;
-    j->own = false;
 }
 
-static void DropTemp(OpJob* j) {
-    if (!j->temp) return;
-    EraseTree(j->temp);
-    AcquireSRWLockExclusive(&s_lock);
-    for (int i = 0; i < s_temps.n; i++) if (s_temps[i] == j->temp) { s_temps.Remove(i); break; }
-    ReleaseSRWLockExclusive(&s_lock);
-    free(j->temp);
-    j->temp = nullptr;
-}
-static HRESULT FromArchive(OpJob* j) {
+// Into the Recycle Bin. Takes over the paths.
+static void Recycle(OpJob* j, Arr<wchar_t*>& paths) {
     Copier& c = j->copy;
+    Own own(j);
+    BinRun run{};
+    Arr<Binned> rest;
+    bool any = false;
+    wchar_t bin[kMaxPath];
+    c.of += paths.n;
+    for (wchar_t* p : paths) {
+        BinEnd end = BinEnd::Done;
+        if (c.stop) {}
+        else if ((end = BinFile(p, bin, run)) == BinEnd::Done) { AddStep(j->set, UndoStep::Restore, bin, p); any = true; }
+        else if ((end == BinEnd::Never || end == BinEnd::Windows) && !Exists(p)) { c.gone++; end = BinEnd::Done; }
+        else if (end == BinEnd::Never) Unable(c, p, Snag::NoBin, 0);
+        else if (end == BinEnd::Failed) { long err = (long)GetLastError(); if (Exists(p)) Unable(c, p, Snag::None, err); else c.gone++; }
+        if (end == BinEnd::Windows) { rest.Push({p}); continue; }
+        c.files++;
+        free(p);
+    }
+    paths.Free();
+    EndSlide(run.to);
+    if (rest.n) ByWindows(rest.data, rest.n, true, &c.stop);
+    for (Binned& r : rest) {
+        if (r.bin) AddStep(j->set, UndoStep::Restore, r.bin, r.path, r.id);
+        else if (r.no) Unable(c, r.path, Snag::NoBin, 0);
+        else if (!c.stop && Exists(r.path)) Unable(c, r.path, Snag::None, WhyNot(r.path));
+        free(r.bin);
+        free((wchar_t*)r.path);
+        c.files++;
+    }
+    rest.Free();
+    if (any) { BinChanged(); AskBin(run.root); }
+}
+static void AddPath(Arr<wchar_t*>& to, const wchar_t* p) { to.Push(_wcsdup(p)); }
+
+void DropTemp(wchar_t* temp) {
+    if (!temp) return;
+    EraseTree(temp);
+    AcquireSRWLockExclusive(&s_lock);
+    for (int i = 0; i < s_temps.n; i++) if (s_temps[i] == temp) { s_temps.Remove(i); break; }
+    ReleaseSRWLockExclusive(&s_lock);
+    free(temp);
+}
+wchar_t* MakeTemp(const wchar_t* folder, long& err) {
     wchar_t dir[kMaxPath], deep[kMaxPath + 8];
     static volatile long runs;
     u32 id = GetCurrentProcessId() * 1000 + InterlockedIncrement(&runs);
-    size_t n = wcslen(j->arg);
-    while (n && j->arg[n - 1] == '\\') n--;
+    size_t n = wcslen(folder);
+    while (n && folder[n - 1] == '\\') n--;
     auto make = [&] {
         swprintf_s(deep, dir[0] == '\\' ? L"\\\\?\\UNC%s" : L"\\\\?\\%s", dir[0] == '\\' ? dir + 1 : dir);
-        if (!CreateDirectoryW(deep, nullptr)) return false;
-        SetFileAttributesW(deep, FILE_ATTRIBUTE_HIDDEN);
-        return true;
+        bool ok = CreateDirectoryW(deep, nullptr);
+        err = ok ? 0 : (long)GetLastError();
+        if (ok) SetFileAttributesW(deep, FILE_ATTRIBUTE_HIDDEN);
+        return ok;
     };
-    if (_snwprintf_s(dir, _TRUNCATE, L"%.*s\\~dirk-%x", (int)n, j->arg, id) < 0) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
-    if (!make()) {      // what may not be written to at all, such as Program Files, is left to Windows, which can ask
-        DWORD err = GetLastError();
+    if (_snwprintf_s(dir, _TRUNCATE, L"%.*s\\~dirk-%x", (int)n, folder, id) < 0) { err = ERROR_FILENAME_EXCED_RANGE; return nullptr; }
+    if (!make()) {      // what may not be written to at all, such as Program Files, takes an administrator in the end
         wchar_t t[MAX_PATH];
         DWORD k = err == ERROR_ACCESS_DENIED ? GetTempPathW(MAX_PATH, t) : 0;
-        if (!k || k >= MAX_PATH) return HRESULT_FROM_WIN32(err);
+        if (!k || k >= MAX_PATH) return nullptr;
         swprintf_s(dir, L"%s~dirk-%x", t, id);
-        if (!make()) return HRESULT_FROM_WIN32(GetLastError());
+        if (!make()) return nullptr;
     }
-    j->temp = _wcsdup(deep);
+    wchar_t* temp = _wcsdup(deep);
     AcquireSRWLockExclusive(&s_lock);
-    s_temps.Push(j->temp);
+    s_temps.Push(temp);
     ReleaseSRWLockExclusive(&s_lock);
+    return temp;
+}
+static HRESULT FromArchive(OpJob* j) {
+    Copier& c = j->copy;
+    long err;
+    size_t n = wcslen(j->arg);
+    while (n && j->arg[n - 1] == '\\') n--;
+    if (!(j->temp = MakeTemp(j->arg, err))) return HRESULT_FROM_WIN32(err);
+    wchar_t dir[kMaxPath], *plain = Plain(j->temp);
+    wcscpy_s(dir, plain);
+    free(plain);
 
     Unpacking* u = (Unpacking*)calloc(1, sizeof(Unpacking));
     if (!u) abort();
@@ -491,19 +625,20 @@ static HRESULT FromArchive(OpJob* j) {
     return j->arc == ArcError::None ? S_OK : j->arc == ArcError::Full ? HRESULT_FROM_WIN32(ERROR_DISK_FULL) : j->arc == ArcError::Write ? HRESULT_FROM_WIN32(ERROR_WRITE_FAULT) : E_FAIL;
 }
 
-// Copies and moves, except for what only Windows can do.
+// Copies and moves.
 static HRESULT Transfer(OpJob* j) {
     Copier& c = j->copy;
     bool packed = j->temp || (!j->asked && (InArchive(j->paths.data)));
     if (packed && j->op == Op::Move) return HRESULT_FROM_WIN32(ERROR_WRITE_PROTECT);
     c.move = j->op == Op::Move || packed;
+    bool arrived = j->temp && !j->asked;        // what is in there came from another program
     if (!j->asked) {
         DWORD a = GetFileAttributesW(j->arg);
         if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
-        if (packed) if (HRESULT hr = FromArchive(j); FAILED(hr) || c.stop) return hr;
+        if (packed && !arrived) if (HRESULT hr = FromArchive(j); FAILED(hr) || c.stop) return hr;
         size_t n = wcslen(j->arg);
         while (n && j->arg[n - 1] == '\\') n--;
-        if (!packed) for (const wchar_t* p = j->paths.data; *p && !c.stop; p += wcslen(p) + 1) {
+        if (!packed || arrived) for (const wchar_t* p = j->paths.data; *p && !c.stop; p += wcslen(p) + 1) {
             const wchar_t* leaf = wcsrchr(p, L'\\');
             wchar_t to[kMaxPath];
             if (!leaf || !leaf[1] || _snwprintf_s(to, _TRUNCATE, L"%.*s%s", (int)n, j->arg, leaf) < 0) { c.gone++; continue; }
@@ -516,28 +651,120 @@ static HRESULT Transfer(OpJob* j) {
     return c.hr;
 }
 
-// The rest: Windows knows how to ask, retry and get more rights.
-static HRESULT Leftovers(Copier& c, IFileOperation* op, int& queued) {
-    HRESULT hr = S_OK;
-    for (CopyTask& t : c.failed) {
-        wchar_t* path[] = {t.from, t.to};
-        for (wchar_t*& p : path) {       // the shell has no use for the prefix
-            if (!wcsncmp(p, L"\\\\?\\UNC\\", 8)) { p += 6; p[0] = '\\'; }
-            else if (!wcsncmp(p, L"\\\\?\\", 4)) p += 4;
-        }
-        if (!c.move && t.kind == CopyTask::Folder) c.lost += CountLinks(t.from);
-        wchar_t* leaf = wcsrchr(path[1], L'\\');
-        wchar_t dir[kMaxPath];
-        if (!leaf || _snwprintf_s(dir, _TRUNCATE, L"%.*s\\", (int)(leaf - path[1]), path[1]) < 0) { c.gone++; continue; }
-        IShellItem *it = nullptr, *dest = nullptr;
-        HRESULT r = SHCreateItemFromParsingName(path[0], nullptr, IID_PPV_ARGS(&it));
-        if (SUCCEEDED(r)) r = SHCreateItemFromParsingName(dir, nullptr, IID_PPV_ARGS(&dest));
-        if (SUCCEEDED(r)) r = c.move ? op->MoveItem(it, dest, leaf + 1, nullptr) : op->CopyItem(it, dest, leaf + 1, nullptr);
-        if (SUCCEEDED(r)) queued++; else hr = r;
-        if (it) it->Release();
-        if (dest) dest->Release();
+// What only an administrator can copy or move. Windows asks for one, and does it.
+static void AsAdmin(OpJob* j, Arr<CopyTask>& tasks) {
+    Copier& c = j->copy;
+    for (CopyTask& t : tasks) {
+        wchar_t *a = Plain(t.from), *b = Plain(t.to);
+        free(t.from);
+        free(t.to);
+        t.from = a;
+        t.to = b;
+        if (t.kind == CopyTask::Folder) { RemoveDirectoryW(t.to); if (!c.move) c.lost += CountLinks(t.from); }     // one that was made for it and is still empty
     }
-    return hr;
+    for (bool replace : {false, true}) {
+        IFileOperation* op = nullptr;
+        if (FAILED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) break;
+        op->SetOperationFlags(kQuiet | kAsAdmin | (replace ? 0 : FOF_RENAMEONCOLLISION));
+        op->SetOwnerWindow(j->owner);
+        int queued = 0;
+        for (CopyTask& t : tasks) {
+            wchar_t* leaf = wcsrchr(t.to, L'\\');
+            wchar_t dir[kMaxPath];
+            if (t.replace != replace || !leaf || _snwprintf_s(dir, _TRUNCATE, L"%.*s\\", (int)(leaf - t.to), t.to) < 0) continue;
+            IShellItem *it = nullptr, *dest = nullptr;
+            HRESULT r = SHCreateItemFromParsingName(t.from, nullptr, IID_PPV_ARGS(&it));
+            if (SUCCEEDED(r)) r = SHCreateItemFromParsingName(dir, nullptr, IID_PPV_ARGS(&dest));
+            if (SUCCEEDED(r)) queued += SUCCEEDED(c.move ? op->MoveItem(it, dest, leaf + 1, nullptr) : op->CopyItem(it, dest, leaf + 1, nullptr));
+            if (it) it->Release();
+            if (dest) dest->Release();
+        }
+        if (queued) op->PerformOperations();
+        op->Release();
+    }
+    for (CopyTask& t : tasks) {
+        if (!Exists(t.to) || (c.move && Exists(t.from) && _wcsicmp(t.from, t.to))) c.kept++;
+        else {
+            if (t.replace) j->set->replaced++;
+            if (c.move) AddStep(j->set, UndoStep::Move, t.to, t.from);
+            else if (!t.replace && !t.fresh) AddStep(j->set, UndoStep::Recycle, t.to, nullptr);
+        }
+        FreeTask(t);
+    }
+}
+
+// Deletes for good, after a look at how much there is.
+static void Erase(OpJob* j, Arr<wchar_t*>& paths) {
+    Copier& c = j->copy;
+    Own own(j);
+    c.scanning++;
+    for (wchar_t* p : paths) WalkTree(p, {false, &c.stop, &c.of, nullptr});
+    c.scanning--;
+    for (wchar_t* p : paths) {
+        if (!c.stop) {
+            if (!Exists(p)) c.gone++;
+            else if (WalkTree(p, {true, &c.stop, &c.files, nullptr})) j->forever++;
+            else if (!c.stop) {
+                wchar_t* plain = Plain(p);
+                Unable(c, plain, Snag::None, WhyNot(plain));
+                free(plain);
+            }
+        }
+        free(p);
+    }
+    paths.Free();
+}
+
+// Goes on with what was stuck, as the user said.
+static void GoOn(OpJob* j) {
+    Copier& c = j->copy;
+    Arr<CopyTask> mine, others;
+    for (CopyTask& t : c.failed) (t.snag == j->snag ? mine : others).Push(t);
+    c.failed.Free();
+    c.failed = others;
+    j->asked = false;
+    if (j->fix == Fix::Skip) {
+        for (CopyTask& t : mine) {
+            if (j->undo) {      // it can be tried again
+                wchar_t *a = Plain(t.from), *b = t.to ? Plain(t.to) : nullptr;
+                j->aside.Push({b ? UndoStep::Move : UndoStep::Recycle, a, b, nullptr, t.kind == CopyTask::Folder});
+            }
+            j->skipped++;
+            FreeTask(t);
+        }
+        mine.Free();
+        return;
+    }
+    Arr<wchar_t*> paths;        // to delete
+    Arr<CopyTask> rest;
+    for (CopyTask& t : mine) {
+        if (t.to) { rest.Push(t); continue; }
+        paths.Push(j->fix == Fix::Forever || j->op == Op::Erase ? Long(t.from) : _wcsdup(t.from));
+        FreeTask(t);
+    }
+    mine.Free();
+    if (j->fix == Fix::Admin) {
+        InterlockedDecrement(&s_busy);      // the program may be closed meanwhile
+        if (rest.n) AsAdmin(j, rest);
+        Arr<Binned> list;
+        for (wchar_t* p : paths) list.Push({p});
+        if (list.n) ByWindows(list.data, list.n, true, nullptr, j->owner);
+        InterlockedIncrement(&s_busy);
+        for (Binned& b : list) {
+            if (b.bin) AddStep(j->set, UndoStep::Restore, b.bin, b.path, b.id);
+            else if (b.no) Unable(c, b.path, Snag::NoBin, 0);
+            else if (Exists(b.path)) c.kept++;
+            free(b.bin);
+            free((wchar_t*)b.path);
+        }
+        list.Free();
+        paths.Free();
+    } else {
+        if (paths.n) { if (j->fix == Fix::Forever || j->op == Op::Erase) Erase(j, paths); else Recycle(j, paths); }
+        for (CopyTask& t : rest) AddAgain(c, t);
+        if (rest.n) RunOwn(j);
+    }
+    rest.Free();
 }
 
 // Out of the Recycle Bin: back to where things were, or gone for good.
@@ -545,11 +772,7 @@ static HRESULT FromBin(OpJob* j) {
     Copier& c = j->copy;
     c.move = true;
     wchar_t record[kMaxPath];
-    if (j->op == Op::Erase) {
-        j->since = GetTickCount64();
-        c.of = j->count;
-        j->own = true;
-    }
+    Arr<wchar_t*> gone;
     if (!j->asked) for (const wchar_t* p = j->paths.data; *p && !c.stop;) {
         const wchar_t* to = p + wcslen(p) + 1;
         if (!BinRecord(p, record)) c.gone++;            // nothing but the contents of the bin is ever touched
@@ -559,16 +782,10 @@ static HRESULT FromBin(OpJob* j) {
             if (wchar_t* slash = wcsrchr(up, L'\\')) *slash = 0;
             if (!Exists(up)) SHCreateDirectoryExW(nullptr, up, nullptr);
             AddCopy(c, p, to);
-        } else {
-            wchar_t deep[kMaxPath + 8];
-            swprintf_s(deep, L"\\\\?\\%s", p);
-            if (!Exists(p)) c.gone++;
-            else if (!EraseTree(deep)) c.kept++;
-            InterlockedIncrement64(&c.files);
-        }
+        } else gone.Push(Long(p));
         p = to + wcslen(to) + 1;
     }
-    if (j->op == Op::Erase) j->own = false;
+    if (j->op == Op::Erase) Erase(j, gone);
     else RunOwn(j);
     return c.hr;
 }
@@ -613,25 +830,15 @@ static HRESULT SyncOwn(OpJob* j) {
     }
     return c.hr;
 }
-static HRESULT SyncDelete(OpJob* j, Recorder& rec, bool& aborted) {
-    IFileOperation* op = nullptr;
-    HRESULT hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
-    if (FAILED(hr)) return hr;
-    hr = op->SetOperationFlags(FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_ADDUNDORECORD);
-    if (SUCCEEDED(hr)) hr = op->SetOwnerWindow(j->owner);
-    int queued = 0;
-    for (const wchar_t* p = j->paths.data; SUCCEEDED(hr) && *p;) {
+static void SyncDelete(OpJob* j) {
+    Arr<wchar_t*> paths;
+    j->tidied = true;
+    for (const wchar_t* p = j->paths.data; *p;) {
         const wchar_t *from = p + wcslen(p) + 1, *to = from + wcslen(from) + 1;
-        if (*p == 'd') {
-            IShellItem* it = nullptr;
-            if (FAILED(SHCreateItemFromParsingName(from, nullptr, IID_PPV_ARGS(&it)))) j->copy.gone++;
-            else { hr = op->DeleteItem(it, nullptr); it->Release(); queued++; }
-        }
+        if (*p == 'd') AddPath(paths, from);
         p = to + wcslen(to) + 1;
     }
-    if (SUCCEEDED(hr) && queued) hr = Finish(op, rec, aborted);
-    op->Release();
-    return hr;
+    if (paths.n) Recycle(j, paths);
 }
 
 static HRESULT PackJob(OpJob* j, bool& aborted) {
@@ -698,36 +905,35 @@ static HRESULT PasteJob(OpJob* j) {
     return hr;
 }
 
-static HRESULT Perform(OpJob* j, Recorder& rec, bool& aborted) {
-    if (j->op == Op::Pack) return PackJob(j, aborted);
-    if (j->op == Op::Paste) return PasteJob(j);
-    bool bin = j->op == Op::Restore || j->op == Op::Erase, own = bin || j->op == Op::Copy || j->op == Op::Move || j->op == Op::RenameAll || j->op == Op::Sync;
-    if (j->op == Op::RenameAll) RenamePairs(j->copy, j->paths.data);
-    HRESULT hr = bin ? FromBin(j) : j->op == Op::Sync ? SyncOwn(j) : j->op == Op::RenameAll ? S_OK : own ? Transfer(j) : S_OK;
-    aborted = j->copy.stop && SUCCEEDED(hr);
-    if (j->op == Op::Sync && SUCCEEDED(hr) && !aborted && !j->copy.clash.n && !s_closing) hr = SyncDelete(j, rec, aborted);
-    if (FAILED(hr) || aborted || (own && (!j->copy.failed.n || s_closing))) return hr;
-    IFileOperation* op = nullptr;
-    hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
-    if (FAILED(hr)) return hr;
-    DWORD flags = FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR | FOFX_ADDUNDORECORD;
-    // Deleting recycles; Windows still asks before anything is destroyed for good.
-    if (j->op == Op::Delete) flags = FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING | FOFX_ADDUNDORECORD;
-    hr = op->SetOperationFlags(flags);
-    if (SUCCEEDED(hr)) hr = op->SetOwnerWindow(j->owner);
-    int queued = 0;
-    HRESULT left = own && SUCCEEDED(hr) ? Leftovers(j->copy, op, queued) : S_OK;
-    if (!own) for (const wchar_t* p = j->paths.data; SUCCEEDED(hr) && *p; p += wcslen(p) + 1) {
-        queued++;
-        IShellItem* it = nullptr;
-        hr = SHCreateItemFromParsingName(p, nullptr, IID_PPV_ARGS(&it));
-        if (FAILED(hr)) break;
-        hr = j->op == Op::Delete ? op->DeleteItem(it, nullptr) : op->RenameItem(it, j->arg, nullptr);
-        it->Release();
+static HRESULT Rename(OpJob* j) {
+    const wchar_t *p = j->paths.data, *leaf = wcsrchr(p, L'\\');
+    wchar_t to[kMaxPath];
+    if (!leaf || _snwprintf_s(to, _TRUNCATE, L"%.*s\\%s", (int)(leaf - p), p, j->arg) < 0) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
+    if (_wcsicmp(p, to) && Exists(to)) return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);       // never into a folder of that name
+    j->copy.move = true;
+    AddCopy(j->copy, p, to);
+    RunOwn(j);
+    return j->copy.hr;
+}
+static HRESULT Perform(OpJob* j, bool& aborted) {
+    Copier& c = j->copy;
+    HRESULT hr = S_OK;
+    switch (j->op) {
+    case Op::Pack: return PackJob(j, aborted);
+    case Op::Paste: return PasteJob(j);
+    case Op::Restore: case Op::Erase: hr = FromBin(j); break;
+    case Op::RenameAll: RenamePairs(c, j->paths.data); break;
+    case Op::Rename: hr = Rename(j); break;
+    case Op::Sync: hr = SyncOwn(j); break;
+    case Op::Delete: {
+        Arr<wchar_t*> paths;
+        for (const wchar_t* p = j->paths.data; *p; p += wcslen(p) + 1) AddPath(paths, p);
+        Recycle(j, paths);
+        break;
     }
-    if (SUCCEEDED(hr) && queued) hr = Finish(op, rec, aborted);
-    op->Release();
-    return FAILED(hr) ? hr : left;
+    default: hr = Transfer(j);
+    }
+    return hr;
 }
 
 static bool StillThere(const UndoStep& s) {
@@ -745,112 +951,89 @@ static bool MakeParent(const wchar_t* p) {
     if (wchar_t* slash = wcsrchr(up, L'\\')) *slash = 0;
     return Exists(up) || SHCreateDirectoryExW(nullptr, up, nullptr) == ERROR_SUCCESS;
 }
-// Carries out j->undo. What could not be done yet stays in it; things that no longer exist are dropped and counted.
-static HRESULT Reverse(OpJob* j, Recorder& rec, bool& aborted, int& missing) {
+// Carries out j->undo, the last step first: something may have been put inside something moved earlier. Steps that can't be
+// done since their place is taken stay in it; things that no longer exist are dropped and counted.
+static HRESULT Reverse(OpJob* j, int& missing) {
     Arr<UndoStep>& steps = j->undo->steps;
-    IFileOperation* op = nullptr;
+    Copier& c = j->copy;
     HRESULT hr = S_OK;
-    bool recycle = false;
-    int queued = 0;
-    // What Windows has to do is collected, and done as soon as something else follows that depends on it.
-    BinRun run{};
-    bool binned = false;
-    int judged = steps.n;       // steps from here on are over
-    auto flush = [&](int first) {
-        if (SUCCEEDED(hr) && queued) {
-            hr = op->SetOperationFlags(recycle ? FOFX_RECYCLEONDELETE | FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_WANTNUKEWARNING : FOF_ALLOWUNDO | FOF_NOCONFIRMMKDIR);
-            if (SUCCEEDED(hr)) hr = op->SetOwnerWindow(j->owner);
-            if (SUCCEEDED(hr)) hr = Finish(op, rec, aborted);
-            // Now, since what comes next may put something else in the same place.
-            int keep = first, left = 0;
-            for (int i = first; i < steps.n; i++) {
-                UndoStep& s = steps[i];
-                bool same = s.from && s.to && !_wcsicmp(s.from, s.to);      // only the case changed
-                if (i >= judged || (same ? FAILED(hr) || aborted : StillThere(s))) { left += i < judged; steps[keep++] = s; }
-                else {
-                    wchar_t record[kMaxPath];
-                    if (s.kind == UndoStep::Restore && !s.id && BinRecord(s.from, record)) DeleteFileW(record);
-                    FreeStep(s);
-                }
-            }
-            steps.n = keep;
-            judged = first;
-            aborted |= left && first;       // the rest may depend on it
-        }
-        queued = 0;
-        if (op) op->Release();
-        op = nullptr;
+    Arr<wchar_t*> old;          // to the Recycle Bin, together, before anything else needs their place
+    bool emptier = false;
+    Slider slide{};
+    auto flush = [&] {
+        EndSlide(slide);
+        if (old.n) { Recycle(j, old); old = {}; }
+        if (c.work.n || c.folders.n) { RunOwn(j); if (FAILED(c.hr)) hr = c.hr; }
     };
-    auto own = [&] { if (j->copy.work.n || j->copy.folders.n) { RunOwn(j); if (FAILED(j->copy.hr)) hr = j->copy.hr; } };
-    // Last in, first out: something may have been put inside something moved earlier.
-    for (int i = steps.n; i-- && SUCCEEDED(hr);) {
+    Own own(j);
+    j->blocked = 0;
+    j->blocked_why = 0;
+    c.move = true;
+    for (UndoStep& s : steps) c.of += s.kind != UndoStep::Recycle;
+    for (int i = steps.n; i-- && SUCCEEDED(hr) && !c.stop;) {
         UndoStep& s = steps[i];
-        IShellItem *it = nullptr, *dir = nullptr;
-        if (s.kind != UndoStep::Move) own();
-        if (queued && (s.kind == UndoStep::Recycle) != recycle) flush(i + 1);
-        if (FAILED(hr) || aborted) break;
-        if (!op) hr = CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op));
-        if (FAILED(hr)) break;
-        if (s.kind == UndoStep::RemoveFolder || s.kind == UndoStep::MakeFolder) {
+        if (s.kind != UndoStep::Recycle && (old.n || s.kind != UndoStep::Move)) flush();
+        if (FAILED(hr) || c.stop) break;
+        bool taken = false;
+        wchar_t record[kMaxPath];
+        switch (s.kind) {
+        case UndoStep::RemoveFolder: case UndoStep::MakeFolder: {
             bool make = s.kind == UndoStep::MakeFolder;
+            EndSlide(slide);
             if (!make && !Exists(s.from)) missing++;
-            else if (make ? CreateDirectoryW(s.from, nullptr) : RemoveDirectoryW(s.from)) AddStep(rec.set, make ? UndoStep::RemoveFolder : UndoStep::MakeFolder, s.from, nullptr);
-            else { hr = HRESULT_FROM_WIN32(GetLastError()); break; }
-            FreeStep(s);
-            steps.Remove(i);
-            judged--;
-            continue;
+            else if (make ? CreateDirectoryW(s.from, nullptr) : RemoveDirectoryW(s.from)) AddStep(j->set, make ? UndoStep::RemoveFolder : UndoStep::MakeFolder, s.from, nullptr);
+            else hr = HRESULT_FROM_WIN32(GetLastError());
+            break;
         }
-        // Moves are done here, unless only the case changes or Windows has to ask.
-        bool quick = false;
-        wchar_t bin[kMaxPath];
-        if (s.kind == UndoStep::Recycle && BinFile(s.from, bin, run)) { AddStep(rec.set, UndoStep::Restore, bin, s.from); quick = binned = true; }
-        if (s.kind == UndoStep::Restore && s.from && BinRecord(s.from, bin) && !Exists(s.to) && (MoveFileExW(s.from, s.to, 0) || (GetLastError() == ERROR_PATH_NOT_FOUND && MakeParent(s.to) && MoveFileExW(s.from, s.to, 0)))) {
-            DeleteFileW(bin);
-            AddStep(rec.set, UndoStep::Recycle, s.to, nullptr);
-            quick = binned = true;
-        }
-        if (s.kind == UndoStep::Move && !Exists(s.to) && Exists(s.from)) {
-            if (MoveFileExW(s.from, s.to, 0)) { AddStep(rec.set, UndoStep::Move, s.to, s.from); quick = true; }
-            else if (GetLastError() == ERROR_NOT_SAME_DEVICE || GetLastError() == ERROR_PATH_NOT_FOUND) {
+        case UndoStep::Recycle:
+            if (Exists(s.from)) AddPath(old, s.from); else missing++;
+            break;
+        case UndoStep::Restore: case UndoStep::Move: {
+            bool bin = s.kind == UndoStep::Restore;
+            if (bin && !s.from) {       // somewhere that only Windows knows
+                if (!StillThere(s)) { missing++; break; }
+                if (Exists(s.to)) { taken = true; break; }
+                IShellItem *it = nullptr, *dir = nullptr;
+                IFileOperation* op = nullptr;
+                wchar_t up[kMaxPath];
                 MakeParent(s.to);
-                j->copy.move = true;
-                AddCopy(j->copy, s.from, s.to);
-                quick = true;
-            }
-        }
-        if (quick || !StillThere(s) || FAILED(s.id ? SHCreateItemFromIDList(s.id, IID_PPV_ARGS(&it)) : SHCreateItemFromParsingName(s.from, nullptr, IID_PPV_ARGS(&it)))) {
-            if (!quick) missing++;
-            FreeStep(s);
-            steps.Remove(i);
-            judged--;
-            continue;
-        }
-        recycle = s.kind == UndoStep::Recycle;
-        if (recycle) hr = op->DeleteItem(it, nullptr);
-        else {
-            wchar_t p[kMaxPath];
-            wcscpy_s(p, s.to);
-            if (wchar_t* name = wcsrchr(p, L'\\')) {
-                // Renaming in place also covers a change from a to A, which counts as a conflict when moving.
-                size_t n = name - p;
-                bool here = s.from && !_wcsnicmp(s.from, p, n + 1) && !wcschr(s.from + n + 1, L'\\');
-                if (here) hr = op->RenameItem(it, name + 1, nullptr);
-                else {
-                    name[p + 2 == name ? 1 : 0] = 0;
-                    if (!Exists(p)) SHCreateDirectoryExW(nullptr, p, nullptr);
-                    hr = SHCreateItemFromParsingName(p, nullptr, IID_PPV_ARGS(&dir));
-                    if (SUCCEEDED(hr)) hr = op->MoveItem(it, dir, wcsrchr(s.to, L'\\') + 1, nullptr);
+                wcscpy_s(up, s.to);
+                if (wchar_t* slash = wcsrchr(up, L'\\')) slash[1] = 0;
+                if (SUCCEEDED(SHCreateItemFromIDList(s.id, IID_PPV_ARGS(&it))) && SUCCEEDED(SHCreateItemFromParsingName(up, nullptr, IID_PPV_ARGS(&dir))) &&
+                    SUCCEEDED(CoCreateInstance(CLSID_FileOperation, nullptr, CLSCTX_ALL, IID_PPV_ARGS(&op)))) {
+                    op->SetOperationFlags(kQuiet);
+                    if (SUCCEEDED(op->MoveItem(it, dir, wcsrchr(s.to, L'\\') + 1, nullptr))) op->PerformOperations();
                 }
+                for (IUnknown* u : {(IUnknown*)it, (IUnknown*)dir, (IUnknown*)op}) if (u) u->Release();
+                if (Exists(s.to)) AddStep(j->set, UndoStep::Recycle, s.to, nullptr); else taken = true;
+                break;
             }
+            if (!Exists(s.from)) { missing++; break; }
+            if (_wcsicmp(s.from, s.to) && Exists(s.to)) { taken = true; break; }
+            wchar_t *from = Long(s.from), *to = Long(s.to);
+            bool ok = Slide(slide, from, to);
+            DWORD err = GetLastError();
+            if (!ok && err == ERROR_PATH_NOT_FOUND && MakeParent(s.to)) { ok = MoveFileExW(from, to, 0); err = GetLastError(); }
+            free(from);
+            free(to);
+            if (ok && bin) {
+                if (BinRecord(s.from, record)) DeleteFileW(record);
+                emptier = true;
+                AddStep(j->set, UndoStep::Recycle, s.to, nullptr);
+            } else if (ok) AddStep(j->set, UndoStep::Move, s.to, s.from);
+            else if (bin) { taken = true; if (err != ERROR_ALREADY_EXISTS) j->blocked_why = (long)err; }
+            else { MakeParent(s.to); AddCopy(c, s.from, s.to); }        // to another drive, or it will say what is wrong
+            break;
         }
-        queued++;
-        if (dir) dir->Release();
-        it->Release();
+        }
+        c.files += s.kind != UndoStep::Recycle;
+        if (taken) { j->blocked++; continue; }
+        if (FAILED(hr)) break;
+        FreeStep(s);
+        steps.Remove(i);
     }
-    if (SUCCEEDED(hr) && !aborted) own();
-    flush(0);
-    if (binned) BinChanged();
+    flush();
+    if (emptier) BinChanged();
     return hr;
 }
 
@@ -868,16 +1051,33 @@ static DWORD WINAPI OpThread(void* ctx) {
     c.set = j->set;
     c.recycle = ToBin;
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
-    Recorder rec(j->set);
-    m->hr = j->undo ? Reverse(j, rec, m->aborted, m->missing) : Perform(j, rec, m->aborted);
-    rec.Done();
+    // Our own look at a folder must not be what keeps the one above it in place.
+    if (j->undo) { for (UndoStep& s : j->undo->steps) if (s.dir) LetGoCaches(s.from); }
+    else if (j->op != Op::Copy && j->op != Op::Pack && j->op != Op::Paste) for (const wchar_t* p = j->paths.data; *p; p += wcslen(p) + 1) if (p[1]) LetGoCaches(p);
+    if (j->fixing) { GoOn(j); m->hr = c.hr; }
+    if (SUCCEEDED(m->hr) && !c.stop) {
+        if (j->undo) m->hr = Reverse(j, m->missing);
+        else if (!j->fixing) m->hr = Perform(j, m->aborted);
+    }
+    // Only after everything else went well.
+    if (j->op == Op::Sync && !j->undo && SUCCEEDED(m->hr) && !c.stop && !c.clash.n && !c.failed.n && !j->skipped && !j->tidied && !s_closing) SyncDelete(j);
+    j->fixing = false;
+    m->aborted |= c.stop && SUCCEEDED(m->hr);
+    bool fine = SUCCEEDED(m->hr) && !m->aborted;
+    if (!j->undo && fine) m->clashes = c.clash.n;
+    if (!m->clashes && fine && c.failed.n && !s_closing) Describe(j, m);
     CoUninitialize();
-    for (CopyTask& t : c.failed) { free(t.from); free(t.to); }
-    c.failed.Clear();
-    if (!j->undo && SUCCEEDED(m->hr) && !m->aborted) m->clashes = c.clash.n;
-    if (!m->clashes) {
+    if (!m->clashes && !m->stuck) {
+        for (CopyTask& t : c.failed) FreeTask(t);
+        c.failed.Clear();
         if (!j->undo && (j->op == Op::Restore || j->op == Op::Erase)) TidyBin(j);
-        if (j->temp) { Recycled(*j->set); DropTemp(j); }
+        if (j->temp) { Recycled(*j->set); DropTemp(j->temp); j->temp = nullptr; }
+        if (j->undo) for (UndoStep& s : j->aside) j->undo->steps.Push(s); else for (UndoStep& s : j->aside) FreeStep(s);
+        j->aside.Free();
+        m->skipped = j->skipped;
+        m->forever = j->forever;
+        m->blocked = j->blocked;
+        if (j->blocked) m->why = j->blocked_why;
         // Links into a folder that was moved or renamed would lead nowhere now.
         if (j->op == Op::RenameAll) RelinkRenamed(c, *j->set);
         else if (!c.crossed) for (UndoStep& s : j->set->steps) if (s.kind == UndoStep::Move) AddRelink(c, s.to, s.from);
@@ -896,6 +1096,7 @@ static DWORD WINAPI OpThread(void* ctx) {
         m->here = c.here;
         m->arc = (u8)j->arc;
         m->unread = j->unread;
+        m->unsaved = j->unsaved;
         m->bad = j->bad;
         m->odd = j->odd;
         m->locked = j->locked;
@@ -925,6 +1126,32 @@ OpJob* StartOp(HWND__* owner, Op op, Arr<wchar_t> paths, int count, const wchar_
     return StartJob(j);
 }
 
+OpJob* StartArrival(HWND__* owner, wchar_t* temp, const wchar_t* folder, int unsaved) {
+    OpJob* j = (OpJob*)calloc(1, sizeof(OpJob));
+    if (!j) abort();
+    j->owner = owner;
+    j->op = Op::Copy;
+    j->temp = temp;
+    j->unsaved = unsaved;
+    wcscpy_s(j->arg, folder);
+    wchar_t p[kMaxPath + 8];
+    WIN32_FIND_DATAW d;
+    swprintf_s(p, L"%s\\*", temp);
+    HANDLE h = FindFirstFileW(p, &d);
+    if (h != INVALID_HANDLE_VALUE) {
+        do if (wcscmp(d.cFileName, L".") && wcscmp(d.cFileName, L"..") && _snwprintf_s(p, _TRUNCATE, L"%s\\%s", temp, d.cFileName) > 0) {
+            wchar_t* plain = Plain(p);
+            size_t n = wcslen(plain) + 1;
+            memcpy(j->paths.Grow((int)n), plain, n * sizeof(wchar_t));
+            free(plain);
+            j->count++;
+        } while (FindNextFileW(h, &d));
+        FindClose(h);
+    }
+    j->paths.Push(0);
+    return StartJob(j);
+}
+
 OpJob* StartUndo(HWND__* owner, UndoSet* set, Turn turn) {
     OpJob* j = (OpJob*)calloc(1, sizeof(OpJob));
     if (!j) abort();
@@ -941,10 +1168,15 @@ void AnswerClash(OpJob* j, Clash how) {
     j->how = how;
     StartJob(j);
 }
+void AnswerSnag(OpJob* j, Fix how) {
+    j->fixing = true;
+    j->fix = how;
+    StartJob(j);
+}
 OpState GetOp(OpJob* j) {
     const Copier& c = j->copy;
     bool own = j->own;
-    return {own, c.scanning > 0, !j->undo && !c.swapping, c.stop != 0, j->op, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
+    return {own, c.scanning > 0, !j->undo && !c.swapping, c.stop != 0, j->op, j->turn, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
 }
 void StopOp(OpJob* j) { j->copy.stop = 1; WakeAllConditionVariable((CONDITION_VARIABLE*)&j->copy.more); }
 void RetryOp(OpJob* j) {
@@ -1102,6 +1334,51 @@ OpJob* StartPaste(HWND__* owner, const wchar_t* folder) {
     _snwprintf_s(j->arg, _TRUNCATE, L"%s%s%s %04d-%02d-%02d %02d.%02d.%02d%s", folder, n && folder[n - 1] == '\\' ? L"" : L"\\", text ? L"Text" : L"Picture",
                  t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, text ? L".txt" : L".png");
     return StartJob(j);
+}
+
+// ------------------------------------------------------------- opening files
+bool HasApp(const wchar_t* path) {
+    const wchar_t* ext = PathFindExtensionW(path);
+    wchar_t b[300];
+    if (!*ext) return false;
+    for (ASSOCSTR what : {ASSOCSTR_PROGID, ASSOCSTR_COMMAND}) {
+        DWORD n = ARRAYSIZE(b);
+        HRESULT hr = AssocQueryStringW(ASSOCF_INIT_IGNOREUNKNOWN, what, ext, nullptr, b, &n);
+        if (hr == S_OK || hr == E_POINTER) return true;
+    }
+    return false;
+}
+static Arr<IAssocHandler*> s_apps;
+void ListApps(const wchar_t* path, Arr<AppName>& out) {
+    for (IAssocHandler* a : s_apps) a->Release();
+    s_apps.Clear();
+    out.Clear();
+    const wchar_t* ext = PathFindExtensionW(path);
+    IEnumAssocHandlers* e = nullptr;
+    IAssocHandler* a;
+    ULONG got;
+    if (FAILED(SHAssocEnumHandlers(*ext ? ext : L".", ASSOC_FILTER_NONE, &e))) return;
+    while (e->Next(1, &a, &got) == S_OK && got) {
+        LPWSTR name = nullptr;
+        AppName x{};
+        bool known = FAILED(a->GetUIName(&name)) || !name || !*name;
+        if (!known) wcsncpy_s(x.name, name, _TRUNCATE);
+        CoTaskMemFree(name);
+        for (AppName& o : out) known |= !_wcsicmp(o.name, x.name);
+        if (known) { a->Release(); continue; }
+        out.Push(x);
+        s_apps.Push(a);
+    }
+    e->Release();
+}
+bool OpenWith(int app, const wchar_t* path) {
+    IShellItem* it = nullptr;
+    IDataObject* d = nullptr;
+    HRESULT hr = SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&it));
+    if (SUCCEEDED(hr)) hr = it->BindToHandler(nullptr, BHID_DataObject, IID_PPV_ARGS(&d));
+    if (SUCCEEDED(hr)) hr = s_apps[app]->Invoke(d);
+    for (IUnknown* u : {(IUnknown*)it, (IUnknown*)d}) if (u) u->Release();
+    return SUCCEEDED(hr);
 }
 
 // ------------------------------------------------------- Windows' own menu

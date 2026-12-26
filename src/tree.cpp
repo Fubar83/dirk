@@ -276,6 +276,22 @@ void KeepCaches(const wchar_t* const* paths, int n) {
     }
 }
 
+void LetGoCaches(const wchar_t* path) {
+    size_t n = wcslen(path);
+    for (int i = 0; i < 3; i++) {
+        AcquireSRWLockExclusive(&s_lock);
+        Cache* c = s_caches[i];
+        bool in = c && wcslen(c->root) > n + 5 && !_wcsnicmp(c->root + 4, path, n) && c->root[4 + n] == '\\';     // a folder itself can be moved while it is watched
+        if (in) s_caches[i] = nullptr;
+        ReleaseSRWLockExclusive(&s_lock);
+        if (!in) continue;
+        c->dead = true;
+        SetEvent(c->stop);
+        for (int k = 0; k < 60 && c->refs > 1; k++) Sleep(5);       // its thread, or a search that is ending
+        CloseCache(c);
+    }
+}
+
 // ------------------------------------------------------------------- reading
 bool OpenFolder(FolderReader& r, Cache* c, const wchar_t* dir) {
     r.cache = c;

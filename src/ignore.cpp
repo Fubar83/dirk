@@ -296,9 +296,10 @@ static void ReadIndex(Tracked* t, const u8* d, int size, int hash, bool fold) {
         p += fixed;
         int keep = 0;
         if (version == 4) {         // each name says how much of the previous one to drop
+            if (p >= end) return;
             u32 drop = *p & 127;
             while (*p++ & 128) { if (p >= end) return; drop = ((drop + 1) << 7) + (*p & 127); }
-            if ((int)drop > len) return;
+            if (drop > (u32)len) return;
             keep = len - (int)drop;
         }
         const u8* z = p < end ? (const u8*)memchr(p, 0, end - p) : nullptr;

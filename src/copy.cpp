@@ -21,11 +21,11 @@ static wchar_t* Under(const wchar_t* dir, const wchar_t* name) {
     size_t n = wcslen(dir);
     return Glue(dir, n && dir[n - 1] == '\\' ? L"" : L"\\", name);
 }
-static wchar_t* Long(const wchar_t* p) {
+wchar_t* Long(const wchar_t* p) {
     if (!wcsncmp(p, L"\\\\?\\", 4)) return _wcsdup(p);
     return p[0] == '\\' && p[1] == '\\' ? Glue(L"\\\\?\\UNC", p + 1) : Glue(L"\\\\?\\", p);
 }
-static wchar_t* Plain(const wchar_t* p) {
+wchar_t* Plain(const wchar_t* p) {
     if (!_wcsnicmp(p, L"\\\\?\\UNC\\", 8)) return Glue(L"\\", p + 7);
     return _wcsdup(!wcsncmp(p, L"\\\\?\\", 4) ? p + 4 : p);
 }
@@ -263,7 +263,7 @@ static bool RepairLink(const Copier& c, const wchar_t* p, bool folder) {
 // ------------------------------------------------------------------- workers
 static void Lock(Copier& c) { AcquireSRWLockExclusive((SRWLOCK*)&c.lock); }
 static void Unlock(Copier& c) { ReleaseSRWLockExclusive((SRWLOCK*)&c.lock); }
-static void FreeTask(CopyTask& t) { free(t.from); free(t.to); }
+void FreeTask(CopyTask& t) { free(t.from); free(t.to); }
 static void Step(Copier& c, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to) {
     wchar_t *a = Plain(from), *b = to ? Plain(to) : nullptr;
     Lock(c);
@@ -291,6 +291,8 @@ static void Made(Copier& c, CopyTask& t) {
 // Takes over the paths of t.
 static void Fail(Copier& c, CopyTask& t, DWORD err) {
     if (err == ERROR_DISK_FULL || err == ERROR_HANDLE_DISK_FULL) { c.hr = HRESULT_FROM_WIN32(ERROR_DISK_FULL); c.stop = 1; }
+    t.err = (long)err;
+    t.snag = Snag::None;
     Lock(c);
     bool keep = false;
     if (t.unit >= 0) c.units[t.unit].failed++;
@@ -321,7 +323,26 @@ static bool CopyData(Copier& c, const CopyTask& t, const wchar_t* to) {
     return ok;
 }
 
-static bool Slide(const wchar_t* from, const wchar_t* to) { return MoveFileExW(from, to, 0); }
+void EndSlide(Slider& s) {
+    if (s.open) CloseHandle(s.open);
+    free(s.dir);
+    s = {};
+}
+bool Slide(Slider& s, const wchar_t* from, const wchar_t* to, DWORD flags) {
+    if (s.dir && Within(from, s.dir)) EndSlide(s);     // it can't move while it is open
+    const wchar_t* leaf = wcsrchr(to, '\\');
+    size_t n = leaf ? leaf - to + 1 : 0;
+    if (!s.dir || _wcsnicmp(s.dir, to, n) || s.dir[n]) {
+        EndSlide(s);
+        s.dir = _wcsdup(to);
+        if (!s.dir) abort();
+        s.dir[n] = 0;
+    } else if (!s.open) {       // the second one
+        s.open = CreateFileW(s.dir, FILE_ADD_FILE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
+        if (s.open == INVALID_HANDLE_VALUE) s.open = nullptr;
+    }
+    return MoveFileExW(from, to, flags);
+}
 static bool SameDrive(const wchar_t* a, const wchar_t* b) {
     DWORD serial[2];
     for (int i = 0; i < 2; i++) {
@@ -374,12 +395,13 @@ static void SwapAll(Copier& c) {
         for (CopySwap& s : c.swaps) { plain.Push(Plain(s.t.to)); old.Push({plain[plain.n - 1], nullptr, nullptr}); }
         if (c.recycle) c.recycle(old.data, old.n);
         memset(done.Grow(c.swaps.n), 0, c.swaps.n);
+        Slider slide{};
         for (int i = 0; i < c.swaps.n; i++) {       // one at a time: several threads renaming in one folder take ten times as long
             CopySwap& s = c.swaps[i];
             DWORD a = Attr(s.t.to);
             bool still = a != INVALID_FILE_ATTRIBUTES;      // it would not go: then it is replaced the plain way
             if (still && a & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(s.t.to, a & ~FILE_ATTRIBUTE_READONLY);
-            bool ok = MoveFileExW(s.fresh, s.t.to, still && !old[i].bin ? MOVEFILE_REPLACE_EXISTING : 0);
+            bool ok = Slide(slide, s.fresh, s.t.to, still && !old[i].bin ? MOVEFILE_REPLACE_EXISTING : 0);
             DWORD err = GetLastError();
             done[i] = ok ? old[i].bin ? 2 : 1 : 0;
             if (ok) continue;
@@ -395,6 +417,7 @@ static void SwapAll(Copier& c) {
             drop(s);
             Fail(c, s.t, err);
         }
+        EndSlide(slide);
         // Undo goes from the last step to the first: the new ones leave before the old ones come back.
         for (int i = 0; i < old.n; i++) if (old[i].bin) {
             Lock(c);
@@ -519,11 +542,11 @@ static DWORD WINAPI CopyThread(void* ctx) {
 }
 
 // Several files at once is much faster on an SSD or a network, and much slower where a disk head has to move.
-int ThreadsFor(const wchar_t* path) {
+int ThreadsFor(const wchar_t* path, int most) {
     wchar_t root[kMaxPath], vol[64];
     SYSTEM_INFO si;
     GetSystemInfo(&si);
-    int n = Clamp((int)si.dwNumberOfProcessors, 2, 8);
+    int n = Clamp((int)si.dwNumberOfProcessors, 2, most);
     if (!GetVolumePathNameW(path, root, ARRAYSIZE(root))) return n;
     if (GetDriveTypeW(root) == DRIVE_REMOVABLE) return 2;
     if (!GetVolumeNameForVolumeMountPointW(root, vol, ARRAYSIZE(vol))) return n;
@@ -540,12 +563,13 @@ int ThreadsFor(const wchar_t* path) {
 
 static void Work(Copier& c) {
     if (!c.folders.n && !c.work.n) return;
-    c.threads = 8;
+    HANDLE t[15];
+    constexpr int kMost = ARRAYSIZE(t) + 1;
+    c.threads = kMost;
     for (Arr<CopyTask>* a : {&c.folders, &c.work}) if (a->n) {
-        c.threads = Min(c.threads, ThreadsFor((*a)[0].from));
-        if ((*a)[0].to) c.threads = Min(c.threads, ThreadsFor((*a)[0].to));
+        c.threads = Min(c.threads, ThreadsFor((*a)[0].from, kMost));
+        if ((*a)[0].to) c.threads = Min(c.threads, ThreadsFor((*a)[0].to, kMost));
     }
-    HANDLE t[8];
     int n = 0;
     for (int i = 1; i < c.threads; i++) if ((t[n] = CreateThread(nullptr, 0, CopyThread, &c, 0, nullptr)) != nullptr) n++;
     CopyThread(&c);
@@ -554,20 +578,107 @@ static void Work(Copier& c) {
     c.scanning = 0;
 }
 
-// -------------------------------------------------------------------- moving
-bool EraseTree(const wchar_t* p) {
+// --------------------------------------------------------------- whole trees
+// Several folders at a time. A folder can go once everything in it has gone, and whoever finishes the last of that sees to it.
+struct TreeDir { TreeDir* up; volatile LONG left; wchar_t* path; };
+struct TreeRun {
+    const TreeWork& w;
+    const wchar_t* root;
+    SRWLOCK lock;
+    CONDITION_VARIABLE more;
+    Arr<TreeDir*> todo;
+    int active, helpers, limit;
+    HANDLE t[7];
+    volatile bool failed;
+};
+static DWORD WINAPI TreeThread(void* ctx) {
+    TreeRun& r = *(TreeRun*)ctx;
+    const TreeWork& w = r.w;
+    auto stopped = [&] { return w.stop && *w.stop; };
+    AcquireSRWLockExclusive(&r.lock);
+    for (;;) {
+        if (!r.todo.n) {
+            if (!r.active) break;
+            SleepConditionVariableSRW(&r.more, &r.lock, INFINITE, 0);
+            continue;
+        }
+        TreeDir* d = r.todo[--r.todo.n];
+        r.active++;
+        ReleaseSRWLockExclusive(&r.lock);
+        Arr<TreeDir*> kids;
+        LONG64 files = 0, bytes = 0;
+        bool ok = stopped() || Each(d->path, [&](const WIN32_FIND_DATAW& k) {
+            if (stopped()) return;
+            bool dir = k.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+            if (dir && !Surrogate(k.dwFileAttributes, k.dwReserved0)) {
+                TreeDir* sub = (TreeDir*)malloc(sizeof(TreeDir));
+                if (!sub) abort();
+                *sub = {d, 1, Under(d->path, k.cFileName)};
+                kids.Push(sub);
+                return;
+            }
+            files++;
+            bytes += (LONG64)k.nFileSizeHigh << 32 | k.nFileSizeLow;
+            if (!w.erase) return;
+            wchar_t* p = Under(d->path, k.cFileName);
+            if (k.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p, k.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
+            if (!(dir ? RemoveDirectoryW(p) : DeleteFileW(p))) r.failed = true;
+            free(p);
+            if (w.files && files == 64) { InterlockedAdd64(w.files, files); files = 0; }
+        });
+        if (!ok) r.failed = true;
+        if (w.files) InterlockedAdd64(w.files, files);
+        if (w.bytes) InterlockedAdd64(w.bytes, bytes);
+        InterlockedAdd(&d->left, kids.n);
+        // This one is done, and so may be those it was the last in.
+        TreeDir* up = kids.n ? nullptr : d;
+        if (kids.n) InterlockedDecrement(&d->left);     // not the last: the kids are still there
+        AcquireSRWLockExclusive(&r.lock);
+        if (kids.n) memcpy(r.todo.Grow(kids.n), kids.data, kids.n * sizeof(TreeDir*));
+        ReleaseSRWLockExclusive(&r.lock);
+        kids.Free();
+        while (up && !InterlockedDecrement(&up->left)) {
+            TreeDir* next = up->up;
+            if (w.erase && !stopped() && !Erase(up->path, true)) r.failed = true;
+            free(up->path);
+            free(up);
+            up = next;
+        }
+        AcquireSRWLockExclusive(&r.lock);
+        if (r.todo.n > 1 && !r.limit) r.limit = ThreadsFor(r.root);
+        while (r.helpers < r.limit - 1 && r.helpers < r.todo.n - 1 && r.helpers < (int)ARRAYSIZE(r.t)) {
+            r.t[r.helpers] = CreateThread(nullptr, 0, TreeThread, &r, 0, nullptr);
+            if (!r.t[r.helpers]) { r.limit = 1; break; }
+            r.helpers++;
+        }
+        r.active--;
+        if (r.todo.n || !r.active) WakeAllConditionVariable(&r.more);
+    }
+    ReleaseSRWLockExclusive(&r.lock);
+    return 0;
+}
+bool WalkTree(const wchar_t* p, const TreeWork& w) {
     WIN32_FIND_DATAW d;
     if (!Probe(p, d)) return !Taken(p);
-    bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, ok = true;
-    if (dir && !Surrogate(d.dwFileAttributes, d.dwReserved0)) ok = Each(p, [&](const WIN32_FIND_DATAW& k) {
-        wchar_t* sub = Under(p, k.cFileName);
-        bool folder = k.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
-        ok &= folder && !Surrogate(k.dwFileAttributes, k.dwReserved0) ? EraseTree(sub) : Erase(sub, folder);
-        free(sub);
-    }) && ok;
-    return Erase(p, dir) && ok;
+    bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
+    if (!dir || Surrogate(d.dwFileAttributes, d.dwReserved0)) {
+        if (w.files) InterlockedIncrement64(w.files);
+        if (w.bytes) InterlockedAdd64(w.bytes, (LONG64)d.nFileSizeHigh << 32 | d.nFileSizeLow);
+        return !w.erase || Erase(p, dir);
+    }
+    TreeRun r{w, p, SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
+    TreeDir* top = (TreeDir*)malloc(sizeof(TreeDir));
+    if (!top) abort();
+    *top = {nullptr, 1, _wcsdup(p)};
+    r.todo.Push(top);
+    TreeThread(&r);
+    for (int i = 0; i < r.helpers; i++) { WaitForSingleObject(r.t[i], INFINITE); CloseHandle(r.t[i]); }
+    r.todo.Free();
+    return !r.failed && !(w.stop && *w.stop);
 }
+bool EraseTree(const wchar_t* p) { return WalkTree(p, {true, nullptr, nullptr, nullptr}); }
 
+// -------------------------------------------------------------------- moving
 static bool SameLetter(const wchar_t* a, const wchar_t* b) {
     if (!wcsncmp(a, L"\\\\?\\", 4)) a += 4;
     if (!wcsncmp(b, L"\\\\?\\", 4)) b += 4;
@@ -576,12 +687,12 @@ static bool SameLetter(const wchar_t* a, const wchar_t* b) {
 
 // Within a drive a move is only a change of name. Takes over the paths.
 static void MoveTree(Copier& c, CopyTask t) {
-    if (!Taken(t.to)) {
-        if (Slide(t.from, t.to)) { Step(c, UndoStep::Move, t.to, t.from); FreeTask(t); return; }
+    if (!Taken(t.to) || !_wcsicmp(t.from, t.to)) {      // the same one, if only upper and lower case change
+        if (Slide(c.slide, t.from, t.to)) { Step(c, UndoStep::Move, t.to, t.from); FreeTask(t); return; }
         DWORD err = GetLastError();
         // A write-protected disc says that before it says that it is another drive. What is on it can still be copied.
         bool guarded = (err == ERROR_WRITE_PROTECT || err == ERROR_ACCESS_DENIED) && !SameLetter(t.from, t.to);
-        if (err != ERROR_NOT_SAME_DEVICE && !guarded) { Lock(c); c.failed.Push(t); Unlock(c); return; }     // in use, or not allowed: Windows can ask
+        if (err != ERROR_NOT_SAME_DEVICE && !guarded) { t.snag = Snag::None; t.err = (long)err; Lock(c); c.failed.Push(t); Unlock(c); return; }     // in use, or not allowed
         c.crossed = true;
         if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
         else { c.work.Push(t); if (t.kind == CopyTask::File) { c.total += t.size; c.of++; } }
@@ -637,7 +748,7 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to) {
 
     wchar_t *at = RealParent(t.from), *real = t.kind == CopyTask::Folder ? Real(t.from) : _wcsdup(at), *dest = RealParent(t.to);
     bool same = c.move && !_wcsicmp(at, dest) && !wcscmp(wcsrchr(at, '\\'), wcsrchr(dest, '\\'));
-    bool inside = t.kind == CopyTask::Folder && Within(real, dest);
+    bool inside = t.kind == CopyTask::Folder && Within(real, dest) && !(c.move && !_wcsicmp(real, dest));      // or it only gets other capitals
     if (same) { c.here++; free(at); free(real); free(dest); FreeTask(t); return; }          // already there
     if (inside) c.inside = true;
     if (t.kind == CopyTask::Folder && !inside) { c.roots.Push({_wcsdup(from), Plain(real), Plain(t.to)}); }
@@ -650,7 +761,22 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to) {
     else { c.work.Push(t); if (t.kind == CopyTask::File) { c.total += t.size; c.of++; } }
 }
 
+void AddAgain(Copier& c, CopyTask t) {
+    t.snag = Snag::None;
+    if (c.move && t.unit < 0 && !t.replace) { MoveTree(c, t); return; }
+    if (t.kind == CopyTask::File) { c.total += t.size; c.of++; }
+    if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
+    else c.work.Push(t);
+}
+void Unable(Copier& c, const wchar_t* path, Snag why, long err) {
+    CopyTask t{CopyTask::File, false, false, false, -1, 0, 0, _wcsdup(path), nullptr, why, err};
+    Lock(c);
+    c.failed.Push(t);
+    Unlock(c);
+}
+
 void RunCopy(Copier& c) {
+    EndSlide(c.slide);
     Work(c);
     SwapAll(c);
     if (c.move) Settle(c);
@@ -751,6 +877,7 @@ int CountLinks(const wchar_t* folder) {
 }
 
 void FreeCopy(Copier& c) {
+    EndSlide(c.slide);
     for (Arr<CopyTask>* a : {&c.clash, &c.failed, &c.folders, &c.work}) { for (CopyTask& t : *a) FreeTask(t); a->Free(); }
     for (CopyRoot& r : c.roots) { free(r.from); free(r.real); free(r.to); }
     for (wchar_t* p : c.emptied) free(p);

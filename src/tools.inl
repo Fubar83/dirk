@@ -494,7 +494,6 @@ static void SyncView(Ui& ui, Rect r) {
 }
 
 // ---------------------------------------------------------------- disk space
-constexpr Id kSpaceAsk = 0xD1A106ED;
 
 static void OpenSpace(Ui& ui, const wchar_t* path) {
     auto& g = g_space;
@@ -776,20 +775,17 @@ static void SpaceView(Ui& ui, Rect r) {
                 ui.PopClip();
                 return;
             }
-        } else if (remove) ui.OpenDialog(kSpaceAsk);
-        if (ui.IsOpen(kSpaceAsk) && sel) {
-            Str name = m.Name(m.nodes[sel]);
-            if (ui.Dialog(kSpaceAsk, Fmt(b, L"Delete \u201C%.*s\u201D", Min((int)name.size(), 60), name.data()), L"This goes to the Recycle Bin, so the space is only free once you empty that.", L"Delete", nullptr, true) == 1) {
-                wchar_t p[kMaxPath];
-                SpacePath(sel, p);
-                g_op_paths.Clear();
-                int n = (int)wcslen(p) + 1;
-                memcpy(g_op_paths.Grow(n), p, n * sizeof(wchar_t));
-                g_op_paths.Push(0);
-                g_op_count = 1;
-                g.deleting = sel;
-                GiveOp(ui, Op::Delete, nullptr);
-            }
+        }
+        else if (remove) {          // at once: Ctrl+Z works here too
+            wchar_t p[kMaxPath];
+            SpacePath(sel, p);
+            g_op_paths.Clear();
+            int n = (int)wcslen(p) + 1;
+            memcpy(g_op_paths.Grow(n), p, n * sizeof(wchar_t));
+            g_op_paths.Push(0);
+            g_op_count = 1;
+            g.deleting = sel;
+            GiveOp(ui, Op::Delete, nullptr);
         }
     }
     if (!g.m || g.m->failed) {
