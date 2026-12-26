@@ -4,11 +4,65 @@
 
 using namespace haft;
 
-static wchar_t Fold(wchar_t c) { return FoldCase(c); }
 static bool Digit(wchar_t c) { return c >= '0' && c <= '9'; }
+
+int Icmp(const wchar_t* a, const wchar_t* b) { return CompareStringOrdinal(a, -1, b, -1, TRUE) - CSTR_EQUAL; }
+int Nicmp(const wchar_t* a, const wchar_t* b, size_t n) {
+    int x = (int)wcsnlen(a, n), y = (int)wcsnlen(b, n);
+    return x && y ? CompareStringOrdinal(a, x, b, y, TRUE) - CSTR_EQUAL : x - y;
+}
+
+// Where a letter goes depends on the language: an a with a ring comes after z in Swedish, and is an a in English. Windows
+// knows, but asking it about every pair of names is slow. So it is asked once, about the letters of Latin alphabets. Letters
+// with the same weight, such as e with and without an accent, only count as different if everything else is the same.
+constexpr int kLatin = 0x250;
+static u16 s_weight[kLatin];        // 64 for each of the characters in ASCII, with room for others between them
+static wchar_t s_letter[kLatin];
+static BOOL CALLBACK FindWeights(PINIT_ONCE, void*, void**) {
+    auto compare = [](wchar_t a, wchar_t b) {
+        return CompareStringEx(LOCALE_NAME_USER_DEFAULT, NORM_IGNORECASE | LINGUISTIC_IGNOREDIACRITIC, &a, 1, &b, 1, nullptr, nullptr, 0) - CSTR_EQUAL;
+    };
+    struct Letter { wchar_t c; int after; } order[kLatin];
+    int n = 0;
+    for (wchar_t c = 0; c < kLatin; c++) {
+        wchar_t low = FoldCase(c);
+        s_letter[c] = low < kLatin ? low : c;
+        s_weight[c] = c < 0x80 ? u16(low << 6) : u16(0x2000 + c - 0x80);
+        if (c < 0x80 || !IsCharAlphaW(c)) continue;
+        int lo = 0, hi = 26;        // how many of a to z come before it or are the same
+        while (lo < hi) { int m = (lo + hi) / 2; if (compare(c, wchar_t('a' + m)) >= 0) lo = m + 1; else hi = m; }
+        if (lo && !compare(c, wchar_t('a' + lo - 1))) { s_letter[c] = wchar_t('a' + lo - 1); s_weight[c] = u16(s_letter[c] << 6); continue; }
+        int at = n++;
+        while (at && (order[at - 1].after > lo || (order[at - 1].after == lo && compare(order[at - 1].c, c) > 0))) { order[at] = order[at - 1]; at--; }
+        order[at] = {c, lo};
+    }
+    for (int i = 0, rank = 0; i < n; i++) {
+        bool same = i && order[i].after == order[i - 1].after;
+        if (same && !compare(order[i - 1].c, order[i].c)) s_letter[order[i].c] = s_letter[order[i - 1].c];
+        else rank = same ? Min(rank + 1, 63) : 1;
+        s_weight[order[i].c] = u16((('a' + order[i].after - 1) << 6) + rank);
+    }
+    return TRUE;
+}
+static void NeedWeights() {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, FindWeights, nullptr, nullptr);
+}
+static u32 Weight(wchar_t c) {
+    if (c < 0x80) return u32(c >= 'A' && c <= 'Z' ? c + 32 : c) << 6;
+    if (c >= kLatin) return 0x10000 + FoldCase(c);
+    NeedWeights();
+    return s_weight[c];
+}
+wchar_t SortLetter(wchar_t c) {
+    if (c < 0x80 || c >= kLatin) return FoldCase(c);
+    NeedWeights();
+    return s_letter[c];
+}
 
 int NaturalCompare(Str a, Str b) {
     size_t i = 0, j = 0;
+    int accent = 0;
     while (i < a.size() && j < b.size()) {
         if (Digit(a[i]) && Digit(b[j])) {
             while (i < a.size() && a[i] == '0') i++;
@@ -21,11 +75,14 @@ int NaturalCompare(Str a, Str b) {
                 if (a[si + k] != b[sj + k]) return a[si + k] < b[sj + k] ? -1 : 1;
             continue;
         }
-        wchar_t x = Fold(a[i++]), y = Fold(b[j++]);
+        wchar_t p = a[i++], q = b[j++];
+        if (p == q) continue;
+        u32 x = Weight(p), y = Weight(q);
         if (x != y) return x < y ? -1 : 1;
+        if (!accent) accent = (int)FoldCase(p) - (int)FoldCase(q);
     }
     if (i < a.size()) return 1;
-    return j < b.size() ? -1 : 0;
+    return j < b.size() ? -1 : accent;
 }
 
 // Junctions and symbolic links, but not other reparse points such as OneDrive folders.
@@ -139,6 +196,7 @@ static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
     if (!ListInto(l, l->path, {}, set, set ? RulesAbove(set, top) : nullptr, inside)) {
         l->error = GetLastError();
         if (l->error == ERROR_FILE_NOT_FOUND) l->error = 0;     // empty drive root
+        else l->file = !(FileAttr(l->path) & FILE_ATTRIBUTE_DIRECTORY);         // which it says about a path to nothing as well
     }
     // The growing item list doubles as the breadth-first queue.
     if (l->flat) for (int i = 0; i < l->items.n; i++) {
@@ -227,9 +285,10 @@ void BuildView(Listing& l, const Query& q, bool hidden, bool ignored, SortColumn
             Str n = l.Name(e).substr(e.tail);
             bool more = true;
             for (size_t j = 0; j < 3; j++) {
-                wchar_t c = more && j < n.size() ? Fold(n[j]) : 0;
-                if (Digit(c)) { c = '0'; more = false; }
-                k = k << 16 | c;
+                u32 w = more && j < n.size() ? Weight(n[j]) : 0;
+                if (w && Digit(n[j])) { w = Weight('0'); more = false; }
+                if (w > 0xffff) { w = 0x2200 + (w & 0xffff) / 2; more = false; }        // shares its number with another
+                k = k << 16 | w;
             }
             if (!asc) k = ~k & 0xffffffffffff;
             k |= (u64)e.rank << 56;
@@ -264,11 +323,34 @@ Str FormatSize(u64 b, wchar_t (&buf)[32]) {
     return {buf, (size_t)n};
 }
 
+// Whole minutes go through Windows' own conversion, and the rest stays as it is.
+static u64 Convert(u64 t, bool local) {
+    constexpr u64 minute = 600000000;
+    u64 rest = t % minute;
+    FILETIME f{(DWORD)(t - rest), DWORD((t - rest) >> 32)};
+    SYSTEMTIME a, b;
+    if (!FileTimeToSystemTime(&f, &a) || !(local ? SystemTimeToTzSpecificLocalTimeEx(nullptr, &a, &b) : TzSpecificLocalTimeToSystemTimeEx(nullptr, &a, &b)) || !SystemTimeToFileTime(&b, &f)) return t;
+    return ((u64)f.dwHighDateTime << 32 | f.dwLowDateTime) + rest;
+}
+u64 ToLocal(u64 utc) { return Convert(utc, true); }
+u64 ToUtc(u64 local) { return Convert(local, false); }
+u64 LocalShift(u64 t) {
+    constexpr int span = 43;            // ten days. If it is the same on the first and the last one, so it is between
+    static struct { u64 key, shift; bool split; } seen[256];
+    auto& s = seen[t >> span & 255];
+    if (s.key != (t >> span) + 1) {
+        u64 a = t >> span << span, b = a + (1ull << span) - 1;
+        s = {(t >> span) + 1, ToLocal(a) - a, false};
+        s.split = ToLocal(b) - b != s.shift;
+    }
+    return s.split ? ToLocal(t) - t : s.shift;
+}
+
 Str FormatTime(u64 t, wchar_t (&buf)[32]) {
     if (!t) return {};
-    FILETIME ft{(DWORD)t, (DWORD)(t >> 32)}, local;
-    SYSTEMTIME s;
-    FileTimeToLocalFileTime(&ft, &local);
+    t += LocalShift(t);
+    FILETIME local{(DWORD)t, (DWORD)(t >> 32)};
+    SYSTEMTIME s{};
     FileTimeToSystemTime(&local, &s);
     int n = swprintf_s(buf, L"%04d-%02d-%02d  %02d:%02d", s.wYear, s.wMonth, s.wDay, s.wHour, s.wMinute);
     return {buf, (size_t)n};

@@ -223,9 +223,9 @@ static const Rules* OpenRepo(IgnoreSet* set, Str root) {
     wcscpy_s(repo->dir, git);
     swprintf_s(p, L"%s\\config", common);
     GetPrivateProfileStringW(L"core", L"ignorecase", L"true", v, 16, p);
-    repo->fold = _wcsicmp(v, L"false") != 0;
+    repo->fold = Icmp(v, L"false") != 0;
     GetPrivateProfileStringW(L"extensions", L"objectformat", L"sha1", v, 16, p);
-    repo->hash_bytes = _wcsicmp(v, L"sha256") ? 20 : 32;
+    repo->hash_bytes = Icmp(v, L"sha256") ? 20 : 32;
     AcquireSRWLockExclusive(&set->lock);
     set->repos.Push(repo);
     ReleaseSRWLockExclusive(&set->lock);

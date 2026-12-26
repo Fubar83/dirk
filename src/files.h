@@ -12,6 +12,7 @@ struct Entry {
     haft::u16 tail;       // where the name proper starts, after any relative path
     haft::u16 len, ext;   // ext: offset of the extension within the name, or len
     bool dir, hidden, marked;
+    bool was;           // marked when the box over the thumbnails was begun
     bool special;       // the folder has its own icon (desktop.ini)
     bool ignored;       // by git
     bool link;          // a junction or symbolic link to a folder
@@ -30,6 +31,7 @@ struct Listing : Msg {
     haft::Arr<Entry> items;
     haft::Arr<wchar_t> names;
     unsigned long error;
+    bool file;          // it failed since the path leads to a file
     float ms;
     bool flat, truncated;
     bool skip_ignored;  // do not read ignored folders when flattening
@@ -126,7 +128,16 @@ void PostMsg(Msg* m);                                               // frees the
 void FreeMsg(Msg* m);
 
 void LoadListing(haft::u32 tab, haft::u32 gen, const wchar_t* path, bool flat = false, bool skip_ignored = false);
-int NaturalCompare(haft::Str a, haft::Str b);                           // case-insensitive, "file2" < "file10"
+int NaturalCompare(haft::Str a, haft::Str b);                           // case-insensitive, "file2" < "file10", and letters in the order of the user's language
+wchar_t SortLetter(wchar_t c);                                      // the plain letter that c is sorted with, or itself in lower case
+// Names, as Windows compares them: whatever the case, and not only for the letters of English.
+int Icmp(const wchar_t* a, const wchar_t* b);
+int Nicmp(const wchar_t* a, const wchar_t* b, size_t n);
+haft::u32 FileAttr(const wchar_t* path);                            // GetFileAttributesW for a path of any length
+// Times as a clock here showed them then. Summer time in the other half of the year counts.
+haft::u64 ToLocal(haft::u64 utc);
+haft::u64 ToUtc(haft::u64 local);
+haft::u64 LocalShift(haft::u64 utc);                                // what ToLocal adds, remembered. Only for the thread of the window
 struct _WIN32_FIND_DATAW;
 Entry MakeEntry(const _WIN32_FIND_DATAW& d, int prefix, int len);   // without Entry::name
 
@@ -299,9 +310,10 @@ UndoSet* NewUndo(Op op, int count);
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id = nullptr);     // takes over id
 void FreeUndo(UndoSet* set);
 void ClipboardClear(HWND__* owner);
-void ClipboardPutFiles(HWND__* owner, const haft::Arr<wchar_t>& paths, bool cut);
+// False if another program keeps the clipboard to itself.
+bool ClipboardPutFiles(HWND__* owner, const haft::Arr<wchar_t>& paths, bool cut);
 // What is in an archive goes there as paths into it, for this program. Others get files, made when they ask for them.
-void ClipboardPutPacked(HWND__* owner, const haft::Arr<wchar_t>& paths);
+bool ClipboardPutPacked(HWND__* owner, const haft::Arr<wchar_t>& paths);
 void ClipboardRender(haft::u32 format, bool (*fetch)(haft::Arr<wchar_t>& paths));      // they are asking
 OpJob* StartPaste(HWND__* owner, const wchar_t* folder);           // the text or picture on the clipboard becomes a file there; null if there is none
 bool ClipboardGetFiles(HWND__* owner, haft::Arr<wchar_t>& paths, int& count, bool& cut);

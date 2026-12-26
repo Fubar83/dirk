@@ -94,7 +94,7 @@ static bool WordStart(Str s, size_t i) {
     return !(Number(a) && Number(b));
 }
 
-static bool IsPrefix(Str part, const wchar_t* whole) { return part.size() >= 2 && !_wcsnicmp(part.data(), whole, part.size()) && part.size() <= wcslen(whole); }
+static bool IsPrefix(Str part, const wchar_t* whole) { return part.size() >= 2 && !Nicmp(part.data(), whole, part.size()) && part.size() <= wcslen(whole); }
 
 static void AddOperator(Query& q, Str t, bool exclude) {
     if (t[0] == ':') {
@@ -107,13 +107,10 @@ static void AddOperator(Query& q, Str t, bool exclude) {
         if (kind) { (exclude ? q.not_kinds : q.kinds) |= kind; return; }
         int days = IsPrefix(t, L"today") ? 0 : IsPrefix(t, L"week") ? 7 : IsPrefix(t, L"month") ? 31 : IsPrefix(t, L"year") ? 365 : -1;
         if (days < 0 || exclude) return;
-        SYSTEMTIME now;
-        FILETIME local, utc;
-        GetLocalTime(&now);
-        now.wHour = now.wMinute = now.wSecond = now.wMilliseconds = 0;
-        SystemTimeToFileTime(&now, &local);
-        LocalFileTimeToFileTime(&local, &utc);
-        q.since = Max(q.since, ((u64)utc.dwHighDateTime << 32 | utc.dwLowDateTime) - days * 864000000000ull);
+        constexpr u64 day = 864000000000ull;
+        FILETIME now;
+        GetSystemTimeAsFileTime(&now);
+        q.since = Max(q.since, ToUtc(ToLocal((u64)now.dwHighDateTime << 32 | now.dwLowDateTime) / day * day - days * day));
         return;
     }
     double v = 0, scale = 0;

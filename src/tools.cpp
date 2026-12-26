@@ -5,9 +5,7 @@
 
 using namespace haft;
 
-static bool Exists(const wchar_t* p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
-// As Windows compares names, which covers more than the letters of English.
-static int Compare(const wchar_t* a, const wchar_t* b) { return CompareStringOrdinal(a, -1, b, -1, TRUE) - CSTR_EQUAL; }
+static bool Exists(const wchar_t* p) { return FileAttr(p) != INVALID_FILE_ATTRIBUTES; }
 
 // -------------------------------------------------------------- batch rename
 // New names may be the old names of others in the batch, as when two files swap theirs. Those go through a temporary name.
@@ -25,16 +23,19 @@ void RenamePairs(Copier& c, const wchar_t* paths) {
     }
     // What is inside a folder goes before the folder itself.
     Sort(items.data, items.n, [](const Item& a, const Item& b) { return a.depth != b.depth ? a.depth > b.depth : a.at < b.at; });
-    Sort(names.data, names.n, [](const wchar_t* a, const wchar_t* b) { return Compare(a, b) < 0; });
+    Sort(names.data, names.n, [](const wchar_t* a, const wchar_t* b) { return Icmp(a, b) < 0; });
     auto listed = [&](const wchar_t* p) {
         int lo = 0, hi = names.n;
-        while (lo < hi) { int m = (lo + hi) / 2; if (Compare(names[m], p) < 0) lo = m + 1; else hi = m; }
-        return lo < names.n && !Compare(names[lo], p);
+        while (lo < hi) { int m = (lo + hi) / 2; if (Icmp(names[m], p) < 0) lo = m + 1; else hi = m; }
+        return lo < names.n && !Icmp(names[lo], p);
     };
     auto move = [&](const wchar_t* from, const wchar_t* to) {
-        if (!Slide(c.slide, from, to)) return false;
-        AddStep(c.set, UndoStep::Move, to, from);
-        return true;
+        wchar_t *a = Long(from), *b = Long(to);
+        bool ok = Slide(c.slide, a, b);
+        free(a);
+        free(b);
+        if (ok) AddStep(c.set, UndoStep::Move, to, from);
+        return ok;
     };
     ULONGLONG stamp = GetTickCount64();
     for (int a = 0, b; a < items.n; a = b) {
@@ -42,7 +43,7 @@ void RenamePairs(Copier& c, const wchar_t* paths) {
         for (int i = a; i < b; i++) {
             Item& x = items[i];
             if (!Exists(x.from)) { c.gone++; x.to = nullptr; continue; }
-            if (!Compare(x.from, x.to) || !Exists(x.to)) continue;      // only upper and lower case changes, or the name is free
+            if (!Icmp(x.from, x.to) || !Exists(x.to)) continue;      // only upper and lower case changes, or the name is free
             wchar_t temp[kMaxPath];
             const wchar_t* leaf = wcsrchr(x.from, '\\');
             if (!listed(x.to) || !leaf || _snwprintf_s(temp, _TRUNCATE, L"%.*s\\~dirk-%llx-%d", (int)(leaf - x.from), x.from, stamp, i) < 0 || !move(x.from, temp)) { c.kept++; x.to = nullptr; }
@@ -108,7 +109,7 @@ static bool List(const wchar_t* dir, Arr<Found>& out, volatile LONG& cancel) {
     } while (!cancel && FindNextFileW(h, &f.d));
     err = GetLastError();
     FindClose(h);
-    Sort(out.data, out.n, [](const Found& a, const Found& b) { return Compare(a.d.cFileName, b.d.cFileName) < 0; });
+    Sort(out.data, out.n, [](const Found& a, const Found& b) { return Icmp(a.d.cFileName, b.d.cFileName) < 0; });
     return cancel || err == ERROR_NO_MORE_FILES;
 }
 
@@ -176,7 +177,7 @@ static DWORD WINAPI SyncThread(void* ctx) {
         }
         if (!ok) { unread++; side[0].Clear(); side[1].Clear(); }
         for (int a = 0, b = 0; (a < side[0].n || b < side[1].n) && !s->cancel;) {
-            int c = a == side[0].n ? 1 : b == side[1].n ? -1 : Compare(side[0][a].d.cFileName, side[1][b].d.cFileName);
+            int c = a == side[0].n ? 1 : b == side[1].n ? -1 : Icmp(side[0][a].d.cFileName, side[1][b].d.cFileName);
             const WIN32_FIND_DATAW *l = c <= 0 ? &side[0][a++].d : nullptr, *r = c >= 0 ? &side[1][b++].d : nullptr, *any = l ? l : r;
             int n = (int)wcslen(any->cFileName);
             if ((l && Link(*l)) || (r && Link(*r))) { links++; continue; }

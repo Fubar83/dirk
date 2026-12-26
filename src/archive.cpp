@@ -168,7 +168,7 @@ static u32 HashItem(u32 up, Str name) {
     for (wchar_t c : name) h = (h ^ FoldCase(c)) * 16777619u;
     return h ^ h >> 15;
 }
-static bool Same(Str a, Str b) { return a.size() == b.size() && !_wcsnicmp(a.data(), b.data(), a.size()); }
+static bool Same(Str a, Str b) { return a.size() == b.size() && !Nicmp(a.data(), b.data(), a.size()); }
 static u32 Lookup(const Archive& a, u32 up, Str name) {      // 0 if there is none
     if (!a.hash.n) return 0;
     u32 mask = a.hash.n - 1;
@@ -298,9 +298,9 @@ static u64 UnixTime(int64_t s, u32 ns) { return s < -11644473600ll || s > 900000
 
 // ----------------------------------------------------------------------- zip
 static u64 DosTime(u16 date, u16 time) {
-    FILETIME local, ft;
-    if (!date || !DosDateTimeToFileTime(date, time, &local) || !LocalFileTimeToFileTime(&local, &ft)) return 0;
-    return (u64)ft.dwHighDateTime << 32 | ft.dwLowDateTime;
+    FILETIME local;
+    if (!date || !DosDateTimeToFileTime(date, time, &local)) return 0;
+    return ToUtc((u64)local.dwHighDateTime << 32 | local.dwLowDateTime);
 }
 static void ZipName(const u8* p, int n, bool utf8, Arr<wchar_t>& out) {
     out.Clear();
@@ -701,7 +701,7 @@ static ArcError OpenSource(const Archive& a, const wchar_t* word, Source& s) {
             wcscpy_s(p, a.file);
             size_t digit = n - 5, k = 0;
             while (digit - k > 0 && p[digit - k] >= '0' && p[digit - k] <= '9') k++;
-            bool parts = k && k < 6 && digit - k >= 5 && !_wcsnicmp(p + digit - k - 4, L".part", 5);
+            bool parts = k && k < 6 && digit - k >= 5 && !Nicmp(p + digit - k - 4, L".part", 5);
             if (parts && _wtoi(p + digit - k + 1) != 1) parts = false, k = 0;
             for (int i = 2; i < 64; i++) {
                 if (parts) swprintf_s(p + digit - k + 1, kMaxPath - (digit - k + 1), L"%0*d%s", (int)k, i, a.file + n - 4);
@@ -818,13 +818,13 @@ static void Wipe(wchar_t* p) { if (p) { SecureZeroMemory(p, wcslen(p) * sizeof(w
 static wchar_t* WordFor(const wchar_t* key) {       // a copy, or null
     wchar_t* w = nullptr;
     AcquireSRWLockShared(&s_words_lock);
-    for (Word& x : s_words) if (!_wcsicmp(x.key, key)) w = _wcsdup(x.word);
+    for (Word& x : s_words) if (!Icmp(x.key, key)) w = _wcsdup(x.word);
     ReleaseSRWLockShared(&s_words_lock);
     return w;
 }
 void SetPassword(const wchar_t* key, const wchar_t* word) {
     AcquireSRWLockExclusive(&s_words_lock);
-    for (int i = s_words.n; i--;) if (!_wcsicmp(s_words[i].key, key)) { free(s_words[i].key); Wipe(s_words[i].word); s_words.Remove(i); }
+    for (int i = s_words.n; i--;) if (!Icmp(s_words[i].key, key)) { free(s_words[i].key); Wipe(s_words[i].word); s_words.Remove(i); }
     if (word) s_words.Push({_wcsdup(key), _wcsdup(word)});
     ReleaseSRWLockExclusive(&s_words_lock);
 }
@@ -838,7 +838,7 @@ static Archive* Known(const wchar_t* key, u64 size, u64 time) {
     AcquireSRWLockExclusive(&s_open_lock);
     for (int i = 0; i < (int)ARRAYSIZE(s_open); i++) {
         Archive* a = s_open[i];
-        if (!a || a->size != size || a->time != time || _wcsicmp(a->key, key)) continue;
+        if (!a || a->size != size || a->time != time || Icmp(a->key, key)) continue;
         memmove(s_open + 1, s_open, i * sizeof s_open[0]);
         s_open[0] = found = a;
         InterlockedIncrement(&a->refs);
@@ -1422,7 +1422,7 @@ ArcError Unpack(const wchar_t* paths, const wchar_t* dir, Unpacking& u, Arr<wcha
         Arr<Pick> picks;
         size_t kn = wcslen(a.key);
         for (const wchar_t* q = paths; *q; q += wcslen(q) + 1) {
-            u32 i = !_wcsnicmp(q, a.key, kn) ? Find(a, q + kn) : ~0u;
+            u32 i = !Nicmp(q, a.key, kn) ? Find(a, q + kn) : ~0u;
             if (i == ~0u || !i) { u.gone++; continue; }
             picks.Push({HashItem(0, a.Name(a.items[i])), i, picks.n});
         }
@@ -1551,7 +1551,7 @@ u64 PackedSize(const wchar_t* paths, wchar_t (&locked)[kMaxPath], int& files) {
     Archive& a = *s.a;
     size_t kn = wcslen(a.key);
     u8* in = (u8*)calloc(a.items.n, 1);
-    for (const wchar_t* q = paths; in && *q; q += wcslen(q) + 1) { u32 i = !_wcsnicmp(q, a.key, kn) ? Find(a, q + kn) : ~0u; if (i != ~0u) in[i] = 1; }
+    for (const wchar_t* q = paths; in && *q; q += wcslen(q) + 1) { u32 i = !Nicmp(q, a.key, kn) ? Find(a, q + kn) : ~0u; if (i != ~0u) in[i] = 1; }
     wchar_t* word = WordFor(a.key);
     if (in) for (int i = 0; i < a.items.n; i++) {
         const Item& x = a.items[i];

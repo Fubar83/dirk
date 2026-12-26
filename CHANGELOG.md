@@ -2,6 +2,30 @@
 
 The text under a version becomes the text of its release on GitHub.
 
+## Next
+
+- Dirk opens the way it was left: the size and place of the window, the width of the columns, and which parts of the side bar are open
+- Fixed: a question, such as what to do with files that are already there, went away by itself after a switch to another program. The rest of
+  the copying was then left out without a word
+- Fixed: bookmarks and settings could be lost if another program had the settings file open when Dirk started
+- Fixed: Del, copying and moving also took files that were marked but hidden by a filter. Now only what can be seen counts, and the
+  line at the bottom says if there is more
+- Fixed: while a slow folder was still being read, keys worked on the files of the folder before
+- Fixed: new files and folders, renaming, previews and undo in folders with very long paths
+- Fixed: skipped files were counted as copied
+- Fixed: a zip file could get too little of a file that another program was still writing, or none of it, without a word
+- Fixed: moving the mouse too early after a double click on a folder dragged something inside it
+- Fixed: copying did nothing, without saying so, if another program was using the clipboard
+- Names with letters like å, ä, ö and é are sorted the way the language of Windows does it, and changing only their case works
+- Dates of the other half of the year no longer show an hour off
+- Bookmarks, tabs and remembered views go along when a folder is renamed or moved
+- Enter opens all the marked files, and "Copy path" copies the path of each
+- The path box and "Go to folder" take paths in quotes, with forward slashes, or to a file
+- New file keeps .txt unless another ending is typed, and a name that can't be used is not lost
+- Many tabs can be scrolled, and menus fit in low windows
+- Ctrl and a box adds to the marks, a click beside the files clears them, and sorting keeps the place in a filtered list
+- The title of the window says which folder it shows
+
 ## 0.3.0
 
 - Deleting, renaming and undo are many times faster: 1,000 files go to the Recycle Bin in about one second instead of ten, and one file at once.

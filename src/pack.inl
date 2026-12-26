@@ -119,6 +119,7 @@ struct Slot {
     u64 off;
     u32 n, got, out_n, in_cap, out_cap;
     bool first, last, failed, store, ready;
+    u64 real, time;             // what the file says itself, once it is open
     u8 *in, *out;
     Seal* seal;
 };
@@ -130,7 +131,7 @@ struct Press {
     int slots, made, taken;
     bool quit;
     SRWLOCK lock, disk;         // disk: held while reading, if that is better done one by one
-    bool one_by_one;
+    bool one_by_one, again;
     CONDITION_VARIABLE work, done;
 };
 static void Fit(u8*& p, u32& cap, u32 n) {
@@ -144,12 +145,17 @@ static void DoSlot(Press& w, Deflater* d, Slot& s) {
     const Added& f = w.files[s.file];
     s.failed = s.store = false;
     s.got = s.out_n = 0;
+    s.real = f.size;
     if (f.dir || *w.stop) return;
     u32 before = (u32)Min(s.off, (u64)kDeflateBack);
     Fit(s.in, s.in_cap, before + s.n + 1);
     if (w.one_by_one) AcquireSRWLockExclusive(&w.disk);
     HANDLE h = CreateFileW(f.from, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     s.failed = h == INVALID_HANDLE_VALUE;
+    LARGE_INTEGER z;
+    FILETIME t;
+    if (!s.failed && s.first && !w.again && GetFileSizeEx(h, &z) && GetFileTime(h, nullptr, nullptr, &t)) { s.real = (u64)z.QuadPart; s.time = (u64)t.dwHighDateTime << 32 | t.dwLowDateTime; }
+    if (s.real != f.size) { CloseHandle(h); if (w.one_by_one) ReleaseSRWLockExclusive(&w.disk); return; }
     u32 have = 0, want = before + s.n;
     u64 at = s.off - before;
     while (!s.failed && have < want) {
@@ -203,9 +209,10 @@ static void NameRecord(Record& r, const Added& f) {
     r.dir = f.dir;
     r.attr = (f.attr & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_HIDDEN | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_ARCHIVE)) | (f.dir ? FILE_ATTRIBUTE_DIRECTORY : 0);
     r.time = f.time;
-    FILETIME ft{(DWORD)f.time, DWORD(f.time >> 32)}, local;
+    u64 at = ToLocal(f.time);
+    FILETIME local{(DWORD)at, DWORD(at >> 32)};
     WORD date = 0x21, clock = 0;        // the first day there is
-    if (!FileTimeToLocalFileTime(&ft, &local) || !FileTimeToDosDateTime(&local, &date, &clock)) { date = 0x21; clock = 0; }
+    if (!FileTimeToDosDateTime(&local, &date, &clock)) { date = 0x21; clock = 0; }
     r.date = date;
     r.clock = clock;
 }
@@ -241,7 +248,9 @@ static void PutHead(const Record& r, bool list, Arr<u8>& out) {     // list: the
 }
 
 // Packs files[0..n) into m, and adds them to the list. unread: those that could not be read, and are left out.
-static void PackAll(Maker& m, Arr<Added>& files, const wchar_t* word, Arr<u8>& list, u64& count, Packing& p) {
+// What a folder says about a file can be old, if it is being written or was changed under another of its names. Files that turn
+// out to have another size go to later, with the right one. Without later, the size given is how much of a file is packed.
+static void PackAll(Maker& m, Arr<Added>& files, const wchar_t* word, Arr<u8>& list, u64& count, Packing& p, Arr<Added>* later) {
     if (!files.n) return;
     Press* w = (Press*)calloc(1, sizeof(Press));
     if (!w) abort();
@@ -254,6 +263,7 @@ static void PackAll(Maker& m, Arr<Added>& files, const wchar_t* word, Arr<u8>& l
     w->files = files.data;
     w->word = word;
     w->stop = p.stop;
+    w->again = !later;
     w->slots = threads * 2;
     HANDLE run[16];
     int running = 0;
@@ -265,7 +275,7 @@ static void PackAll(Maker& m, Arr<Added>& files, const wchar_t* word, Arr<u8>& l
     Seal* seal = nullptr;
     int file = 0, done = 0;
     u64 off = 0, begun = 0;
-    bool dead = false;
+    bool dead = false, put_off = false;
     while (m.err == ArcError::None && (file < files.n || done < w->made)) {
         AcquireSRWLockExclusive(&w->lock);
         while (file < files.n && w->made - done < w->slots) {
@@ -289,6 +299,13 @@ static void PackAll(Maker& m, Arr<Added>& files, const wchar_t* word, Arr<u8>& l
         done++;
         const Added& f = files[s.file];
         if (s.first) { Free(seal); seal = s.seal; s.seal = nullptr; dead = false; begun = m.at; }
+        if (s.first) if ((put_off = !f.dir && s.real != f.size) == true) {
+            InterlockedAdd64(p.total, (LONG64)(s.real - f.size));
+            later->Push(f);
+            (*later)[later->n - 1].size = s.real;
+            (*later)[later->n - 1].time = s.time;
+        }
+        if (put_off) continue;
         InterlockedAdd64(p.bytes, s.n);
         if (s.last && !f.dir) InterlockedIncrement64(p.files);
         if (dead) continue;
@@ -417,7 +434,10 @@ ArcError MakeZip(const wchar_t* paths, const wchar_t* zip, Packing& p) {
     u64 count = 0;
     wchar_t* word = WordFor(zip);
     if (!*p.stop && NewMaker(m, zip)) {
-        PackAll(m, adds, word, list, count, p);
+        Arr<Added> later;
+        PackAll(m, adds, word, list, count, p, &later);
+        if (m.err == ArcError::None) PackAll(m, later, word, list, count, p, nullptr);
+        later.Free();
         if (m.err == ArcError::None && !count) m.err = ArcError::Empty;
         // The list, and the way to it.
         u64 at = m.at, size = list.n;

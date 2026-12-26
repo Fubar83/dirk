@@ -152,7 +152,9 @@ static void CALLBACK PreviewWork(PTP_CALLBACK_INSTANCE, void* ctx) {
         n = got;
         m->cut = size > n;
     }
-    HANDLE f = packed ? INVALID_HANDLE_VALUE : CreateFileW(j->path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    wchar_t* deep = Long(j->path);
+    HANDLE f = packed ? INVALID_HANDLE_VALUE : CreateFileW(deep, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+    free(deep);
     if (f != INVALID_HANDLE_VALUE) {
         if (buf) ReadFile(f, buf, kMax, &n, nullptr);
         LARGE_INTEGER size;
@@ -245,7 +247,7 @@ UndoSet* NewUndo(Op op, int count) {
     s->count = count;
     return s;
 }
-static bool Folder(const wchar_t* p) { DWORD a = GetFileAttributesW(p); return a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY; }
+static bool Folder(const wchar_t* p) { DWORD a = FileAttr(p); return a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY; }
 void AddStep(UndoSet* set, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to, _ITEMIDLIST* id) {
     set->steps.Push({kind, from ? _wcsdup(from) : nullptr, to ? _wcsdup(to) : nullptr, id, kind == UndoStep::Move && Folder(from)});
 }
@@ -257,14 +259,7 @@ void FreeUndo(UndoSet* set) {
     free(set);
 }
 
-static bool Exists(const wchar_t* p) {
-    if (GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES) return true;
-    if (wcslen(p) < MAX_PATH - 12) return false;
-    wchar_t* deep = Long(p);
-    bool there = GetFileAttributesW(deep) != INVALID_FILE_ATTRIBUTES;
-    free(deep);
-    return there;
-}
+static bool Exists(const wchar_t* p) { return FileAttr(p) != INVALID_FILE_ATTRIBUTES; }
 static bool PathOf(IShellItem* it, wchar_t (&out)[kMaxPath], SIGDN form = SIGDN_FILESYSPATH) {
     wchar_t* s = nullptr;
     out[0] = 0;
@@ -289,7 +284,7 @@ struct BinSink final : IFileOperationProgressSink {
         wchar_t p[kMaxPath];
         if (PathOf(item, p)) for (int i = 0; i < n; i++) {       // they come in the order in which they were given
             Binned& r = list[(at + i) % n];
-            if (_wcsicmp(r.path, p)) continue;
+            if (Icmp(r.path, p)) continue;
             at = (at + i) % n;
             return &r;
         }
@@ -360,7 +355,7 @@ static void ByWindows(Binned* list, int n, bool strict, volatile long* stop = nu
         for (int i = 0; i < n; i++) if (list[i].no) {
             wchar_t root[] = {list[i].path[0], ':', '\\', 0};
             if (list[i].path[0] != '\\' && GetDriveTypeW(root) == DRIVE_FIXED) continue;
-            for (int k = 0; k < n; k++) if (!list[k].bin && !_wcsnicmp(list[k].path, list[i].path, 3)) list[k].no = true;
+            for (int k = 0; k < n; k++) if (!list[k].bin && !Nicmp(list[k].path, list[i].path, 3)) list[k].no = true;
             break;
         }
     }
@@ -633,7 +628,7 @@ static HRESULT Transfer(OpJob* j) {
     c.move = j->op == Op::Move || packed;
     bool arrived = j->temp && !j->asked;        // what is in there came from another program
     if (!j->asked) {
-        DWORD a = GetFileAttributesW(j->arg);
+        DWORD a = FileAttr(j->arg);
         if (a == INVALID_FILE_ATTRIBUTES || !(a & FILE_ATTRIBUTE_DIRECTORY)) return HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND);
         if (packed && !arrived) if (HRESULT hr = FromArchive(j); FAILED(hr) || c.stop) return hr;
         size_t n = wcslen(j->arg);
@@ -643,7 +638,7 @@ static HRESULT Transfer(OpJob* j) {
             wchar_t to[kMaxPath];
             if (!leaf || !leaf[1] || _snwprintf_s(to, _TRUNCATE, L"%.*s%s", (int)n, j->arg, leaf) < 0) { c.gone++; continue; }
             // Copying into the folder something is already in makes a duplicate, as in Explorer.
-            if (j->op == Op::Copy && !_wcsicmp(p, to) && !UniqueName(p, true, to)) { c.gone++; continue; }
+            if (j->op == Op::Copy && !Icmp(p, to) && !UniqueName(p, true, to)) { c.gone++; continue; }
             AddCopy(c, p, to);
         }
     }
@@ -683,7 +678,7 @@ static void AsAdmin(OpJob* j, Arr<CopyTask>& tasks) {
         op->Release();
     }
     for (CopyTask& t : tasks) {
-        if (!Exists(t.to) || (c.move && Exists(t.from) && _wcsicmp(t.from, t.to))) c.kept++;
+        if (!Exists(t.to) || (c.move && Exists(t.from) && Icmp(t.from, t.to))) c.kept++;
         else {
             if (t.replace) j->set->replaced++;
             if (c.move) AddStep(j->set, UndoStep::Move, t.to, t.from);
@@ -887,10 +882,13 @@ static HRESULT PasteJob(OpJob* j) {
     wchar_t p[kMaxPath], other[kMaxPath];
     wcscpy_s(p, j->arg);
     HANDLE h;
-    while ((h = CreateFileW(p, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) {
+    wchar_t* deep = Long(p);
+    while ((h = CreateFileW(deep, GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr)) == INVALID_HANDLE_VALUE) {
         DWORD err = GetLastError();
+        free(deep);
         if (err != ERROR_FILE_EXISTS || !UniqueName(j->arg, false, other)) return HRESULT_FROM_WIN32(err);
         wcscpy_s(p, other);
+        deep = Long(p);
     }
     HRESULT hr = S_OK;
     for (size_t at = 0; at < j->grabbed && SUCCEEDED(hr);) {
@@ -899,9 +897,10 @@ static HRESULT PasteJob(OpJob* j) {
         at += did;
     }
     CloseHandle(h);
-    if (j->picture) hr = SavePng(j->picture, p);
-    if (FAILED(hr)) DeleteFileW(p);
+    if (j->picture) hr = SavePng(j->picture, deep);
+    if (FAILED(hr)) DeleteFileW(deep);
     else AddStep(j->set, UndoStep::Recycle, p, nullptr);
+    free(deep);
     return hr;
 }
 
@@ -909,7 +908,7 @@ static HRESULT Rename(OpJob* j) {
     const wchar_t *p = j->paths.data, *leaf = wcsrchr(p, L'\\');
     wchar_t to[kMaxPath];
     if (!leaf || _snwprintf_s(to, _TRUNCATE, L"%.*s\\%s", (int)(leaf - p), p, j->arg) < 0) return HRESULT_FROM_WIN32(ERROR_FILENAME_EXCED_RANGE);
-    if (_wcsicmp(p, to) && Exists(to)) return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);       // never into a folder of that name
+    if (Icmp(p, to) && Exists(to)) return HRESULT_FROM_WIN32(ERROR_ALREADY_EXISTS);       // never into a folder of that name
     j->copy.move = true;
     AddCopy(j->copy, p, to);
     RunOwn(j);
@@ -948,8 +947,15 @@ static bool StillThere(const UndoStep& s) {
 static bool MakeParent(const wchar_t* p) {
     wchar_t up[kMaxPath];
     wcscpy_s(up, p);
-    if (wchar_t* slash = wcsrchr(up, L'\\')) *slash = 0;
-    return Exists(up) || SHCreateDirectoryExW(nullptr, up, nullptr) == ERROR_SUCCESS;
+    wchar_t* slash = wcsrchr(up, L'\\');
+    if (!slash || slash < up + 3) return false;
+    *slash = 0;
+    if (Exists(up)) return true;
+    if (!MakeParent(up)) return false;
+    wchar_t* deep = Long(up);
+    bool ok = CreateDirectoryW(deep, nullptr);
+    free(deep);
+    return ok;
 }
 // Carries out j->undo, the last step first: something may have been put inside something moved earlier. Steps that can't be
 // done since their place is taken stay in it; things that no longer exist are dropped and counted.
@@ -980,9 +986,11 @@ static HRESULT Reverse(OpJob* j, int& missing) {
         case UndoStep::RemoveFolder: case UndoStep::MakeFolder: {
             bool make = s.kind == UndoStep::MakeFolder;
             EndSlide(slide);
+            wchar_t* deep = Long(s.from);
             if (!make && !Exists(s.from)) missing++;
-            else if (make ? CreateDirectoryW(s.from, nullptr) : RemoveDirectoryW(s.from)) AddStep(j->set, make ? UndoStep::RemoveFolder : UndoStep::MakeFolder, s.from, nullptr);
+            else if (make ? CreateDirectoryW(deep, nullptr) : RemoveDirectoryW(deep)) AddStep(j->set, make ? UndoStep::RemoveFolder : UndoStep::MakeFolder, s.from, nullptr);
             else hr = HRESULT_FROM_WIN32(GetLastError());
+            free(deep);
             break;
         }
         case UndoStep::Recycle:
@@ -1009,7 +1017,7 @@ static HRESULT Reverse(OpJob* j, int& missing) {
                 break;
             }
             if (!Exists(s.from)) { missing++; break; }
-            if (_wcsicmp(s.from, s.to) && Exists(s.to)) { taken = true; break; }
+            if (Icmp(s.from, s.to) && Exists(s.to)) { taken = true; break; }
             wchar_t *from = Long(s.from), *to = Long(s.to);
             bool ok = Slide(slide, from, to);
             DWORD err = GetLastError();
@@ -1074,7 +1082,7 @@ static DWORD WINAPI OpThread(void* ctx) {
         if (j->temp) { Recycled(*j->set); DropTemp(j->temp); j->temp = nullptr; }
         if (j->undo) for (UndoStep& s : j->aside) j->undo->steps.Push(s); else for (UndoStep& s : j->aside) FreeStep(s);
         j->aside.Free();
-        m->skipped = j->skipped;
+        m->skipped = j->skipped + c.passed;
         m->forever = j->forever;
         m->blocked = j->blocked;
         if (j->blocked) m->why = j->blocked_why;
@@ -1214,30 +1222,35 @@ static HGLOBAL DropList(const Arr<wchar_t>& paths) {
 }
 static UINT EffectFormat() { return RegisterClipboardFormatW(L"Preferred DropEffect"); }
 
-void ClipboardPutFiles(HWND__* owner, const Arr<wchar_t>& paths, bool cut) {
-    if (!OpenClipboard(owner)) return;
+bool ClipboardPutFiles(HWND__* owner, const Arr<wchar_t>& paths, bool cut) {
+    if (!ClipboardOpen(owner)) return false;
     EmptyClipboard();
-    if (HGLOBAL h = DropList(paths)) if (!SetClipboardData(CF_HDROP, h)) GlobalFree(h);
+    bool ok = false;
+    if (HGLOBAL h = DropList(paths)) { ok = SetClipboardData(CF_HDROP, h); if (!ok) GlobalFree(h); }
     if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, sizeof(DWORD))) {
         *(DWORD*)GlobalLock(h) = cut ? DROPEFFECT_MOVE : DROPEFFECT_COPY;
         GlobalUnlock(h);
         if (!SetClipboardData(EffectFormat(), h)) GlobalFree(h);
     }
     CloseClipboard();
+    return ok;
 }
 
 static UINT PackedFormat() { return RegisterClipboardFormatW(L"Dirk Packed Files"); }
 
-void ClipboardPutPacked(HWND__* owner, const Arr<wchar_t>& paths) {
-    if (!OpenClipboard(owner)) return;
+bool ClipboardPutPacked(HWND__* owner, const Arr<wchar_t>& paths) {
+    if (!ClipboardOpen(owner)) return false;
     EmptyClipboard();
+    bool ok = false;
     if (HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, paths.n * sizeof(wchar_t))) {
         memcpy(GlobalLock(h), paths.data, paths.n * sizeof(wchar_t));
         GlobalUnlock(h);
-        if (!SetClipboardData(PackedFormat(), h)) GlobalFree(h);
+        ok = SetClipboardData(PackedFormat(), h);
+        if (!ok) GlobalFree(h);
         else SetClipboardData(CF_HDROP, nullptr);
     }
     CloseClipboard();
+    return ok;
 }
 static bool PackedPaths(Arr<wchar_t>& paths, int& count) {     // the clipboard is open
     HANDLE h = GetClipboardData(PackedFormat());
@@ -1264,12 +1277,12 @@ void ClipboardRender(u32 format, bool (*fetch)(Arr<wchar_t>& paths)) {
     paths.Free();
 }
 
-void ClipboardClear(HWND__* owner) { if (OpenClipboard(owner)) { EmptyClipboard(); CloseClipboard(); } }
+void ClipboardClear(HWND__* owner) { if (ClipboardOpen(owner)) { EmptyClipboard(); CloseClipboard(); } }
 
 bool ClipboardGetFiles(HWND__* owner, Arr<wchar_t>& paths, int& count, bool& cut) {
     count = 0;
     cut = false;
-    if (!OpenClipboard(owner)) return false;
+    if (!ClipboardOpen(owner)) return false;
     if (PackedPaths(paths, count)) { CloseClipboard(); return true; }
     if (HDROP d = (HDROP)GetClipboardData(CF_HDROP)) {
         count = (int)DragQueryFileW(d, 0xFFFFFFFF, nullptr, 0);
@@ -1299,7 +1312,7 @@ static size_t PngSize(const u8* p, size_t n) {
 // Text comes first: spreadsheets and the like add a picture of it. Many programs offer a picture as a PNG file, which
 // may be transparent; the others leave it to Windows to make a bitmap of whatever they have.
 OpJob* StartPaste(HWND__* owner, const wchar_t* folder) {
-    if (!OpenClipboard(owner)) return nullptr;
+    if (!ClipboardOpen(owner)) return nullptr;
     u8* grab = nullptr;
     size_t size = 0;
     HBITMAP picture = nullptr;
@@ -1364,7 +1377,7 @@ void ListApps(const wchar_t* path, Arr<AppName>& out) {
         bool known = FAILED(a->GetUIName(&name)) || !name || !*name;
         if (!known) wcsncpy_s(x.name, name, _TRUNCATE);
         CoTaskMemFree(name);
-        for (AppName& o : out) known |= !_wcsicmp(o.name, x.name);
+        for (AppName& o : out) known |= !Icmp(o.name, x.name);
         if (known) { a->Release(); continue; }
         out.Push(x);
         s_apps.Push(a);
@@ -1464,7 +1477,7 @@ static MenuEntry EntryAt(IContextMenu* cm, HMENU m, int i) {
 static void Prune(IContextMenu* cm, HMENU m, const IdList& skip) {
     for (int i = GetMenuItemCount(m); i--;) {
         MenuEntry e = EntryAt(cm, m, i);
-        if (e.verb[0]) for (int k = 0; k < skip.n; k++) if (skip[k][0] == '=' && !_wcsicmp(skip[k] + 1, e.verb)) { DeleteMenu(m, i, MF_BYPOSITION); break; }
+        if (e.verb[0]) for (int k = 0; k < skip.n; k++) if (skip[k][0] == '=' && !Icmp(skip[k] + 1, e.verb)) { DeleteMenu(m, i, MF_BYPOSITION); break; }
     }
     // Leaving entries out can put lines next to each other or at an end.
     bool line = true;
@@ -1519,9 +1532,9 @@ MenuDo ShowShellMenu(HWND__* owner, const wchar_t* folder, const wchar_t* paths,
             // Ours can be undone, and stay in this window.
             static const struct { const wchar_t* verb; MenuDo what; } ours[] = {{L"rename", MenuDo::Rename}, {L"delete", MenuDo::Delete},
                 {L"copy", MenuDo::Copy}, {L"cut", MenuDo::Cut}, {L"open", MenuDo::Open}};
-            DWORD attr = GetFileAttributesW(paths);
+            DWORD attr = FileAttr(paths);
             bool one_folder = paths[0] && !paths[wcslen(paths) + 1] && attr != INVALID_FILE_ATTRIBUTES && attr & FILE_ATTRIBUTE_DIRECTORY;
-            if (paths[0]) for (auto& o : ours) if (!_wcsicmp(verb, o.verb) && (o.what != MenuDo::Open || one_folder)) out = o.what;
+            if (paths[0]) for (auto& o : ours) if (!Icmp(verb, o.verb) && (o.what != MenuDo::Open || one_folder)) out = o.what;
             if (out == MenuDo::Nothing) {
                 CMINVOKECOMMANDINFOEX ci{sizeof ci};
                 ci.fMask = CMIC_MASK_UNICODE | CMIC_MASK_PTINVOKE;
@@ -1606,9 +1619,9 @@ bool TakesFiles(const wchar_t* path) {
     takes = false;
     const wchar_t* ext = PathFindExtensionW(path);
     bool known = false;
-    for (const wchar_t* x : {L".exe", L".com", L".bat", L".cmd", L".lnk", L".vbs", L".vbe", L".js", L".jse", L".wsf", L".py", L".pyw"}) known |= !_wcsicmp(ext, x);
+    for (const wchar_t* x : {L".exe", L".com", L".bat", L".cmd", L".lnk", L".vbs", L".vbe", L".js", L".jse", L".wsf", L".py", L".pyw"}) known |= !Icmp(ext, x);
     if (!known) return false;
-    if (!_wcsicmp(ext, L".lnk")) {      // one to a folder is no program
+    if (!Icmp(ext, L".lnk")) {      // one to a folder is no program
         IShellLinkW* l = nullptr;
         IPersistFile* f = nullptr;
         wchar_t to[MAX_PATH] = L"";
@@ -1617,7 +1630,7 @@ bool TakesFiles(const wchar_t* path) {
             SUCCEEDED(f->Load(path, STGM_READ))) l->GetPath(to, MAX_PATH, &d, 0);
         if (f) f->Release();
         if (l) l->Release();
-        return takes = to[0] && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && _wcsicmp(PathFindExtensionW(to), L".lnk") && RunsFiles(PathFindExtensionW(to));
+        return takes = to[0] && !(d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && Icmp(PathFindExtensionW(to), L".lnk") && RunsFiles(PathFindExtensionW(to));
     }
     return takes = RunsFiles(ext);
 }
@@ -1638,7 +1651,7 @@ static bool FileText(const wchar_t* file, const wchar_t* what, wchar_t* out, siz
     return ok;
 }
 
-static bool Listed(const Arr<MenuExt>& a, const wchar_t* id) { for (int i = 0; i < a.n; i++) if (!_wcsicmp(a[i].id, id)) return true; return false; }
+static bool Listed(const Arr<MenuExt>& a, const wchar_t* id) { for (int i = 0; i < a.n; i++) if (!Icmp(a[i].id, id)) return true; return false; }
 
 static void AddHandlers(const wchar_t* cls, Arr<MenuExt>& out) {
     wchar_t path[300], sub[128], key[400], dll[MAX_PATH], full[MAX_PATH], sys[MAX_PATH];
@@ -1655,9 +1668,9 @@ static void AddHandlers(const wchar_t* cls, Arr<MenuExt>& out) {
         swprintf_s(key, L"CLSID\\%s\\InprocServer32", x.id);
         if (!RegText(key, nullptr, dll, ARRAYSIZE(dll))) continue;
         if (!SearchPathW(nullptr, dll, nullptr, MAX_PATH, full, nullptr)) wcscpy_s(full, dll);
-        x.windows = !_wcsnicmp(full, sys, sn);
+        x.windows = !Nicmp(full, sys, sn);
         const wchar_t* file = wcsrchr(full, '\\');
-        if (x.windows && file && !_wcsicmp(file, L"\\shell32.dll")) continue;     // built in: Windows does not ask COM for these, so they are left out entry by entry
+        if (x.windows && file && !Icmp(file, L"\\shell32.dll")) continue;     // built in: Windows does not ask COM for these, so they are left out entry by entry
         swprintf_s(key, L"CLSID\\%s", x.id);
         if (!RegText(key, nullptr, x.name, ARRAYSIZE(x.name)) && !(!x.windows && FileText(full, L"FileDescription", x.name, ARRAYSIZE(x.name))))
             wcsncpy_s(x.name, sub[0] == '{' ? wcsrchr(full, '\\') ? wcsrchr(full, '\\') + 1 : full : sub, _TRUNCATE);
@@ -1679,7 +1692,7 @@ static void AddEntries(const wchar_t* folder, const wchar_t* path, Arr<MenuExt>&
         MenuEntry e = EntryAt(cm, m, i);
         MenuExt x{};
         bool basic = e.line || !e.verb[0] || !e.text[0];
-        for (const wchar_t* k : keep) basic |= !_wcsicmp(e.verb, k);
+        for (const wchar_t* k : keep) basic |= !Icmp(e.verb, k);
         swprintf_s(x.id, L"=%.90s", e.verb);
         if (basic || Listed(out, x.id)) continue;
         int n = 0;
@@ -1705,7 +1718,7 @@ void ListMenuExts(const wchar_t* folder, const wchar_t* item, Arr<MenuExt>& out)
     AddEntries(folder, folder, out);
     AddEntries(folder, L"", out);
     block.Lift();
-    Sort(out.data, out.n, [](const MenuExt& a, const MenuExt& b) { return a.windows != b.windows ? b.windows : _wcsicmp(a.name, b.name) < 0; });
+    Sort(out.data, out.n, [](const MenuExt& a, const MenuExt& b) { return a.windows != b.windows ? b.windows : Icmp(a.name, b.name) < 0; });
 }
 
 // ------------------------------------------------- opening folders with Dirk
@@ -1751,7 +1764,7 @@ static void DropUserKey(const wchar_t* key) {      // only if nothing is in it
 // The program in the command that opens a folder; false if folders don't go to Dirk.
 static bool StandardExe(wchar_t (&exe)[kMaxPath]) {
     wchar_t v[64], cmd[kMaxPath + 32], key[128];
-    if (!UserText(kFolderKeys[0], nullptr, v, ARRAYSIZE(v)) || _wcsicmp(v, L"dirk")) return false;
+    if (!UserText(kFolderKeys[0], nullptr, v, ARRAYSIZE(v)) || Icmp(v, L"dirk")) return false;
     swprintf_s(key, L"%s\\dirk\\command", kFolderKeys[0]);
     if (!UserText(key, nullptr, cmd, ARRAYSIZE(cmd)) || cmd[0] != '"') { exe[0] = 0; return true; }
     wcsncpy_s(exe, cmd + 1, _TRUNCATE);
@@ -1762,7 +1775,7 @@ Standard IsStandard() {
     wchar_t exe[kMaxPath], own[kMaxPath];
     if (!StandardExe(exe)) return Standard::No;
     GetModuleFileNameW(nullptr, own, kMaxPath);
-    return _wcsicmp(exe, own) ? Standard::Other : Standard::Yes;
+    return Icmp(exe, own) ? Standard::Other : Standard::Yes;
 }
 bool SetStandard(bool on) {
     wchar_t own[kMaxPath], cmd[kMaxPath + 32], key[192], v[kMaxPath + 32];
@@ -1771,7 +1784,7 @@ bool SetStandard(bool on) {
     bool ok = true;
     for (const wchar_t* at : kFolderKeys) {
         swprintf_s(key, L"%s\\dirk", at);
-        bool had = UserText(at, nullptr, v, ARRAYSIZE(v)), ours = had && !_wcsicmp(v, L"dirk");
+        bool had = UserText(at, nullptr, v, ARRAYSIZE(v)), ours = had && !Icmp(v, L"dirk");
         if (on) {
             wchar_t sub[192];
             if (!ours) ok &= SetUserText(key, kBefore, had ? v : nullptr);

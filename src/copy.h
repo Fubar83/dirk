@@ -32,6 +32,7 @@ struct Copier {
     int kept;                       // could not be moved completely, so the originals are still there
     int gone, lost;                 // sources that disappeared; links that could not be made
     int here;                       // already where they should go
+    int passed;                     // names that were taken, and were left as they are
     bool inside, crossed;           // a folder into itself; some of the move was to another drive
     long hr;                        // why everything stopped, such as a full disk
     void (*recycle)(Binned* list, int n);     // puts files into the Recycle Bin. Where that can't be done they may go for good, or stay

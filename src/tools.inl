@@ -85,7 +85,7 @@ static void PlanRename() {
         u64 h = HashName(full);
         fresh.Push(h);
         // Names of others in the batch are free by then, or else show up as given twice.
-        if (row.state == RenameRow::Fine && !HasHash(g.listed, h) && (g.flat ? GetFileAttributesW(to) != INVALID_FILE_ATTRIBUTES : HasHash(g.there, HashName(row.to)))) row.state = RenameRow::Taken;
+        if (row.state == RenameRow::Fine && !HasHash(g.listed, h) && (g.flat ? FileAttr(to) != INVALID_FILE_ATTRIBUTES : HasHash(g.there, HashName(row.to)))) row.state = RenameRow::Taken;
     }
     Arr<u64> sorted;
     memcpy(sorted.Grow(fresh.n), fresh.data, fresh.n * sizeof(u64));
@@ -540,7 +540,7 @@ static void CheckSpace(Ui& ui) {
     if (!g.m || !g.deleting) return;
     wchar_t p[kMaxPath];
     SpacePath(g.deleting, p);
-    if (GetFileAttributesW(p) == INVALID_FILE_ATTRIBUTES) {
+    if (FileAttr(p) == INVALID_FILE_ATTRIBUTES) {
         SpaceNode& x = g.m->nodes[g.deleting];
         x.gone = true;
         u32 files = x.dir ? x.files : 1;

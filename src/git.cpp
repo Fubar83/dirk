@@ -128,7 +128,7 @@ static wchar_t* MakeEnvironment(const wchar_t* top) {
     Arr<wchar_t> out;
     auto put = [&](const wchar_t* s) { int n = (int)wcslen(s) + 1; memcpy(out.Grow(n), s, n * sizeof(wchar_t)); };
     if (wchar_t* env = GetEnvironmentStringsW()) {
-        for (wchar_t* p = env; *p; p += wcslen(p) + 1) if (_wcsnicmp(p, L"GIT_", 4)) put(p);
+        for (wchar_t* p = env; *p; p += wcslen(p) + 1) if (Nicmp(p, L"GIT_", 4)) put(p);
         FreeEnvironmentStringsW(env);
     }
     wchar_t up[kMaxPath + 32];
@@ -158,7 +158,7 @@ static bool Wanted(const Repo& r) {      // is it still on screen?
     size_t n = wcslen(r.top);
     AcquireSRWLockShared(&s_lock);
     bool in = false;
-    for (auto& s : s_shown) in |= !_wcsnicmp(s, r.top, n) && (!s[n] || s[n] == '\\');
+    for (auto& s : s_shown) in |= !Nicmp(s, r.top, n) && (!s[n] || s[n] == '\\');
     ReleaseSRWLockShared(&s_lock);
     return in;
 }
@@ -303,11 +303,11 @@ static DWORD WINAPI GitThread(void*) {
             ReleaseSRWLockExclusive(&s_lock);
             for (int i = 0; i < 2; i++) {
                 memset(&fresh[i], 0, sizeof(Repo));
-                fresh[i].shown = shown[i][0] && FindRepo(shown[i], fresh[i]) && !(i && fresh[0].shown && !_wcsicmp(fresh[0].top, fresh[1].top));
+                fresh[i].shown = shown[i][0] && FindRepo(shown[i], fresh[i]) && !(i && fresh[0].shown && !Icmp(fresh[0].top, fresh[1].top));
             }
             for (Repo& f : fresh) if (f.shown) {
                 bool known = false;
-                for (Repo& r : repos) if (r.shown && !_wcsicmp(r.top, f.top) && !_wcsicmp(r.git, f.git)) {
+                for (Repo& r : repos) if (r.shown && !Icmp(r.top, f.top) && !Icmp(r.git, f.git)) {
                     known = true;
                     f.watch = r.watch;
                     f.next = r.next;

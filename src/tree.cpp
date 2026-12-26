@@ -178,7 +178,7 @@ static void DropMoved(const wchar_t* root, size_t n) {
         ReleaseSRWLockShared(&s_lock);
         if (!c) continue;
         size_t cn = wcslen(c->root);
-        if (cn <= n && !_wcsnicmp(c->root, root, cn)) {
+        if (cn <= n && !Nicmp(c->root, root, cn)) {
             HANDLE h = CreateFileW(c->root, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS, nullptr);
             u64 id;
             u32 volume;
@@ -203,7 +203,7 @@ Cache* OpenCache(const wchar_t* root) {
         for (Cache* c : s_caches) {
             if (!c || c->dead) continue;
             size_t cn = wcslen(c->root);
-            if (cn > n || _wcsnicmp(c->root, root, cn)) continue;
+            if (cn > n || Nicmp(c->root, root, cn)) continue;
             AcquireSRWLockShared(&c->lock);
             int i = Find(c, key);
             bool in = cn == n || (i >= 0 && c->nodes[i].live && !(at & FILE_ATTRIBUTE_REPARSE_POINT));
@@ -268,7 +268,7 @@ void KeepCaches(const wchar_t* const* paths, int n) {
         bool keep = !c;
         if (c) for (int k = 0; k < n && !keep; k++) {
             size_t cn = wcslen(c->root + 4) - 1;
-            keep = !_wcsnicmp(c->root + 4, paths[k], cn) && (!paths[k][cn] || paths[k][cn] == '\\');
+            keep = !Nicmp(c->root + 4, paths[k], cn) && (!paths[k][cn] || paths[k][cn] == '\\');
         }
         if (!keep) s_caches[i] = nullptr;
         ReleaseSRWLockExclusive(&s_lock);
@@ -281,7 +281,7 @@ void LetGoCaches(const wchar_t* path) {
     for (int i = 0; i < 3; i++) {
         AcquireSRWLockExclusive(&s_lock);
         Cache* c = s_caches[i];
-        bool in = c && wcslen(c->root) > n + 5 && !_wcsnicmp(c->root + 4, path, n) && c->root[4 + n] == '\\';     // a folder itself can be moved while it is watched
+        bool in = c && wcslen(c->root) > n + 5 && !Nicmp(c->root + 4, path, n) && c->root[4 + n] == '\\';     // a folder itself can be moved while it is watched
         if (in) s_caches[i] = nullptr;
         ReleaseSRWLockExclusive(&s_lock);
         if (!in) continue;

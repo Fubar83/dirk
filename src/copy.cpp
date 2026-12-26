@@ -26,14 +26,21 @@ wchar_t* Long(const wchar_t* p) {
     return p[0] == '\\' && p[1] == '\\' ? Glue(L"\\\\?\\UNC", p + 1) : Glue(L"\\\\?\\", p);
 }
 wchar_t* Plain(const wchar_t* p) {
-    if (!_wcsnicmp(p, L"\\\\?\\UNC\\", 8)) return Glue(L"\\", p + 7);
+    if (!Nicmp(p, L"\\\\?\\UNC\\", 8)) return Glue(L"\\", p + 7);
     return _wcsdup(!wcsncmp(p, L"\\\\?\\", 4) ? p + 4 : p);
 }
 // Either path as a prefix: the length matched, or 0.
 static size_t Within(const wchar_t* dir, const wchar_t* p) {
     size_t n = wcslen(dir);
     while (n && dir[n - 1] == '\\') n--;
-    return n && !_wcsnicmp(dir, p, n) && (!p[n] || p[n] == '\\') ? n : 0;
+    return n && !Nicmp(dir, p, n) && (!p[n] || p[n] == '\\') ? n : 0;
+}
+u32 FileAttr(const wchar_t* path) {
+    wchar_t* p = Long(path);
+    DWORD a = GetFileAttributesW(p), err = GetLastError();
+    free(p);
+    SetLastError(err);
+    return a;
 }
 static DWORD Attr(const wchar_t* p) { return GetFileAttributesW(p); }
 static bool Taken(const wchar_t* p) { return Attr(p) != INVALID_FILE_ATTRIBUTES; }
@@ -96,14 +103,14 @@ template <class F> static bool Each(const wchar_t* dir, F f) {
 bool UniqueName(const wchar_t* path, bool copy, wchar_t (&out)[kMaxPath]) {
     const wchar_t* name = wcsrchr(path, '\\');
     const wchar_t* dot = name ? wcsrchr(name, '.') : nullptr;
-    DWORD a = Attr(path);
+    DWORD a = FileAttr(path);
     size_t stem = dot && dot > name + 1 && !(a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY) ? dot - path : wcslen(path);
     for (int i = 1; i < 10000; i++) {
         wchar_t n[16] = {};
         if (i > 1) swprintf_s(n, L" (%d)", i);
         else if (!copy) continue;
         if (_snwprintf_s(out, _TRUNCATE, L"%.*s%s%s%s", (int)stem, path, copy ? L" - Copy" : L"", n, path + stem) < 0) return false;
-        if (!Taken(out)) return true;
+        if (FileAttr(out) == INVALID_FILE_ATTRIBUTES) return true;
     }
     return false;
 }
@@ -165,7 +172,7 @@ static wchar_t* Target(const Reparse& r, bool& relative) {
     memcpy(s, text + r.sub_at / sizeof(wchar_t), n * sizeof(wchar_t));
     s[n] = 0;
     if (wcsncmp(s, L"\\??\\", 4)) return s;
-    wchar_t* p = !_wcsnicmp(s, L"\\??\\UNC\\", 8) ? Glue(L"\\", s + 7) : _wcsdup(s + 4);
+    wchar_t* p = !Nicmp(s, L"\\??\\UNC\\", 8) ? Glue(L"\\", s + 7) : _wcsdup(s + 4);
     free(s);
     return p;
 }
@@ -332,7 +339,7 @@ bool Slide(Slider& s, const wchar_t* from, const wchar_t* to, DWORD flags) {
     if (s.dir && Within(from, s.dir)) EndSlide(s);     // it can't move while it is open
     const wchar_t* leaf = wcsrchr(to, '\\');
     size_t n = leaf ? leaf - to + 1 : 0;
-    if (!s.dir || _wcsnicmp(s.dir, to, n) || s.dir[n]) {
+    if (!s.dir || Nicmp(s.dir, to, n) || s.dir[n]) {
         EndSlide(s);
         s.dir = _wcsdup(to);
         if (!s.dir) abort();
@@ -687,7 +694,7 @@ static bool SameLetter(const wchar_t* a, const wchar_t* b) {
 
 // Within a drive a move is only a change of name. Takes over the paths.
 static void MoveTree(Copier& c, CopyTask t) {
-    if (!Taken(t.to) || !_wcsicmp(t.from, t.to)) {      // the same one, if only upper and lower case change
+    if (!Taken(t.to) || !Icmp(t.from, t.to)) {      // the same one, if only upper and lower case change
         if (Slide(c.slide, t.from, t.to)) { Step(c, UndoStep::Move, t.to, t.from); FreeTask(t); return; }
         DWORD err = GetLastError();
         // A write-protected disc says that before it says that it is another drive. What is on it can still be copied.
@@ -747,8 +754,8 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to) {
     if (t.kind == CopyTask::File) t.size = (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow;
 
     wchar_t *at = RealParent(t.from), *real = t.kind == CopyTask::Folder ? Real(t.from) : _wcsdup(at), *dest = RealParent(t.to);
-    bool same = c.move && !_wcsicmp(at, dest) && !wcscmp(wcsrchr(at, '\\'), wcsrchr(dest, '\\'));
-    bool inside = t.kind == CopyTask::Folder && Within(real, dest) && !(c.move && !_wcsicmp(real, dest));      // or it only gets other capitals
+    bool same = c.move && !Icmp(at, dest) && !wcscmp(wcsrchr(at, '\\'), wcsrchr(dest, '\\'));
+    bool inside = t.kind == CopyTask::Folder && Within(real, dest) && !(c.move && !Icmp(real, dest));      // or it only gets other capitals
     if (same) { c.here++; free(at); free(real); free(dest); FreeTask(t); return; }          // already there
     if (inside) c.inside = true;
     if (t.kind == CopyTask::Folder && !inside) { c.roots.Push({_wcsdup(from), Plain(real), Plain(t.to)}); }
@@ -793,6 +800,7 @@ void ResolveCopy(Copier& c, Clash how) {
         bool dir = there && d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
         if (c.stop || how == Clash::Skip || (how == Clash::Newer && there && t.time <= Stamp(d.ftLastWriteTime))) {
             if (t.kind == CopyTask::File) { c.bytes += t.size; c.files++; }
+            c.passed += !c.stop;
             FreeTask(t);
             continue;
         }
@@ -838,7 +846,7 @@ void RelinkRenamed(Copier& c, const UndoSet& set) {
     struct Net { wchar_t *was, *now; int was_n, now_n; };
     Arr<Net> net;
     auto within = [](const wchar_t* dir, int n, const wchar_t* p, int pn) {
-        return n <= pn && (!p[n] || p[n] == '\\') && FoldCase(dir[n - 1]) == FoldCase(p[n - 1]) && !_wcsnicmp(dir, p, n);
+        return n <= pn && (!p[n] || p[n] == '\\') && FoldCase(dir[n - 1]) == FoldCase(p[n - 1]) && !Nicmp(dir, p, n);
     };
     for (const UndoStep& s : set.steps) {
         if (s.kind != UndoStep::Move || !s.dir) continue;

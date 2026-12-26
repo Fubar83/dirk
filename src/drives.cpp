@@ -183,11 +183,11 @@ void EjectDrive(wchar_t letter) {
 // --------------------------------------------------------------- Recycle Bin
 // Every drive has a folder per user in \$Recycle.Bin. Something deleted is "$R" and six random characters there, and "$I"
 // with the same characters says what it was: a version, the size, the time, and the path.
-bool IsBin(const wchar_t* path) { return !_wcsicmp(path, kBin); }
+bool IsBin(const wchar_t* path) { return !Icmp(path, kBin); }
 
 bool BinRecord(const wchar_t* real, wchar_t (&out)[kMaxPath]) {
     const wchar_t* leaf = wcsrchr(real, '\\');
-    if (!leaf || _wcsnicmp(leaf, L"\\$R", 3) || _wcsnicmp(real + 1, L":\\$Recycle.Bin\\", 15) || wcslen(real) >= kMaxPath) return false;
+    if (!leaf || Nicmp(leaf, L"\\$R", 3) || Nicmp(real + 1, L":\\$Recycle.Bin\\", 15) || wcslen(real) >= kMaxPath) return false;
     wcscpy_s(out, real);
     out[leaf - real + 2] = 'I';
     return true;
@@ -251,7 +251,7 @@ BinEnd BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run) {
     if (len >= kMaxPath || !leaf || !leaf[1]) return BinEnd::Windows;
     swprintf_s(deep, L"\\\\?\\%s", path);
     size_t up = leaf - path;
-    if (_wcsnicmp(run.folder, path, up) || run.folder[up]) {        // asking takes a while, so once for each folder
+    if (Nicmp(run.folder, path, up) || run.folder[up]) {        // asking takes a while, so once for each folder
         UINT type = path[0] == '\\' ? DRIVE_REMOTE : GetVolumePathNameW(path, root, kMaxPath) ? GetDriveTypeW(root) : DRIVE_UNKNOWN;
         wcsncpy_s(run.folder, path, up);
         if (type != DRIVE_FIXED || wcslen(root) != 3) {
@@ -375,12 +375,12 @@ void ListBin(Listing* l) {
             if (x.name[1] == 'I') records.Push(x);
         } while (FindNextFileW(h, &d));
         FindClose(h);
-        Sort(items.data, items.n, [](const Item& a, const Item& b) { return _wcsicmp(a.name, b.name) < 0; });
+        Sort(items.data, items.n, [](const Item& a, const Item& b) { return Icmp(a.name, b.name) < 0; });
         for (Item& r : records) {
             r.name[1] = 'R';
             int lo = 0, hi = items.n;
-            while (lo < hi) { int m = (lo + hi) / 2; if (_wcsicmp(items[m].name, r.name) < 0) lo = m + 1; else hi = m; }
-            if (lo == items.n || _wcsicmp(items[lo].name, r.name)) continue;
+            while (lo < hi) { int m = (lo + hi) / 2; if (Icmp(items[m].name, r.name) < 0) lo = m + 1; else hi = m; }
+            if (lo == items.n || Icmp(items[lo].name, r.name)) continue;
             swprintf_s(p, L"%s%s", dir, r.name);
             p[wcslen(dir) + 1] = 'I';
             struct { u64 version, size, time; union { struct { u32 len; wchar_t text[kMaxPath]; } now; wchar_t old[MAX_PATH]; }; } rec{};
