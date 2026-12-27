@@ -12,6 +12,18 @@ int Nicmp(const wchar_t* a, const wchar_t* b, size_t n) {
     return x && y ? CompareStringOrdinal(a, x, b, y, TRUE) - CSTR_EQUAL : x - y;
 }
 
+bool LongPath(const wchar_t* p, wchar_t* out, size_t cap, bool slash) {
+    bool done = !wcsncmp(p, L"\\\\?\\", 4), net = !done && p[0] == '\\' && p[1] == '\\';
+    size_t n = wcslen(p);
+    return _snwprintf_s(out, cap, _TRUNCATE, L"%s%s%s", done ? L"" : net ? L"\\\\?\\UNC" : L"\\\\?\\", net ? p + 1 : p, slash && (!n || p[n - 1] != '\\') ? L"\\" : L"") >= 0;
+}
+size_t TopLength(const wchar_t* p, size_t n) {
+    bool deep = n > 6 && !wcsncmp(p, L"\\\\?\\", 4), net = deep ? n > 8 && !Nicmp(p + 4, L"UNC\\", 4) : n > 2 && p[0] == '\\' && p[1] == '\\';
+    size_t at = deep ? net ? 8 : 4 : net ? 2 : 0;
+    for (int parts = net ? 2 : 1; at < n && parts; at++) if (p[at] == '\\') parts--;
+    return at;
+}
+
 // Where a letter goes depends on the language: an a with a ring comes after z in Swedish, and is an a in English. Windows
 // knows, but asking it about every pair of names is slow. So it is asked once, about the letters of Latin alphabets. Letters
 // with the same weight, such as e with and without an accent, only count as different if everything else is the same.
@@ -101,7 +113,7 @@ Entry MakeEntry(const WIN32_FIND_DATAW& d, int prefix, int len) {
     e.hidden = at & FILE_ATTRIBUTE_HIDDEN;
     e.special = e.dir && at & (FILE_ATTRIBUTE_READONLY | FILE_ATTRIBUTE_SYSTEM | FILE_ATTRIBUTE_REPARSE_POINT);
     e.link = e.dir && IsLink(d);
-    e.cloud = at & (0x400000 /*RECALL_ON_DATA_ACCESS*/ | FILE_ATTRIBUTE_OFFLINE);
+    e.cloud = at & kAway;
     e.ext = e.len;
     if (!e.dir) for (int i = len - 1; i > 0; i--) if (d.cFileName[i] == '.') { e.ext = u16(prefix + i + 1); break; }
     e.size = (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow;
@@ -109,14 +121,11 @@ Entry MakeEntry(const WIN32_FIND_DATAW& d, int prefix, int len) {
     return e;
 }
 
-// Lists one folder. prefix is the path relative to the root, empty or ending in a backslash.
+// Lists one folder. root is as LongPath makes it, and prefix the path relative to that, empty or ending in a backslash.
 // inside gets, per item, the rules that apply within it.
 static bool ListInto(Listing* l, const wchar_t* root, Str prefix, IgnoreSet* set, const Rules* rules, Arr<const Rules*>& inside) {
     wchar_t pattern[kMaxPath * 2 + 8];
-    size_t n = wcslen(root);
-    bool unc = n > 1 && root[0] == '\\' && root[1] == '\\';
-    if (n + prefix.size() > kMaxPath * 2 - 8) return false;
-    swprintf_s(pattern, L"%s%s%s%.*s*", unc ? L"" : L"\\\\?\\", root, n && root[n - 1] == '\\' ? L"" : L"\\", (int)prefix.size(), prefix.data());
+    if (_snwprintf_s(pattern, _TRUNCATE, L"%s%.*s*", root, (int)prefix.size(), prefix.data()) < 0) return false;
     WIN32_FIND_DATAW d;
     HANDLE h = FindFirstFileExW(pattern, FindExInfoBasic, &d, FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -132,7 +141,7 @@ static bool ListInto(Listing* l, const wchar_t* root, Str prefix, IgnoreSet* set
         int sn = (int)wcslen(s);
         if (pn + sn >= kMaxPath) continue;
         git |= !wcscmp(s, L".git");
-        file |= !wcscmp(s, L".gitignore");
+        file |= !(d.dwFileAttributes & kAway) && !wcscmp(s, L".gitignore");       // looking into a folder should not download anything
         Entry e = MakeEntry(d, pn, sn);
         e.name = (u32)l->names.n;
         memcpy(l->names.Grow(pn), pre, pn * sizeof(wchar_t));
@@ -171,12 +180,14 @@ static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
         PostMsg(l);
         return;
     }
-    int arc = ArchiveAt(l->path);
+    if (IsNet(l->path)) { ListNet(l, [](Listing* l) { PostMsg(l); }); return; }
+    if ((l->error = Reconnect(l->path)) != 0) { PostMsg(l); return; }
+    int arc = l->at = ArchiveAt(l->path);
     // Watch before reading, so nothing that changes in between is missed.
     if (l->tab && !IsLoose(l->path)) {
-        wchar_t dir[kMaxPath];          // for an archive: the folder it is in
-        wcscpy_s(dir, l->path);
-        if (arc) { dir[arc] = 0; if (wchar_t* slash = wcsrchr(dir, L'\\')) slash[1] = 0; }
+        wchar_t dir[kMaxPath + 8];      // for an archive: the folder it is in
+        LongPath(l->path, dir, ARRAYSIZE(dir));
+        if (arc) { dir[wcslen(dir) - wcslen(l->path + arc)] = 0; if (wchar_t* slash = wcsrchr(dir, L'\\')) slash[1] = 0; }
         HANDLE w = FindFirstChangeNotificationW(dir, l->flat && !arc, FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_DIR_NAME |
                                                 FILE_NOTIFY_CHANGE_LAST_WRITE | FILE_NOTIFY_CHANGE_ATTRIBUTES);
         l->watch = w == INVALID_HANDLE_VALUE ? nullptr : w;
@@ -191,12 +202,11 @@ static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
     IgnoreSet* set = HasGit() ? NewIgnores() : nullptr;
     Arr<const Rules*> inside;
     wchar_t top[kMaxPath + 8];
-    size_t pn = wcslen(l->path);
-    swprintf_s(top, L"%s%s%s", l->path[0] == '\\' && l->path[1] == '\\' ? L"" : L"\\\\?\\", l->path, pn && l->path[pn - 1] == '\\' ? L"" : L"\\");
-    if (!ListInto(l, l->path, {}, set, set ? RulesAbove(set, top) : nullptr, inside)) {
+    LongPath(l->path, top, ARRAYSIZE(top), true);
+    if (!ListInto(l, top, {}, set, set ? RulesAbove(set, top) : nullptr, inside)) {
         l->error = GetLastError();
         if (l->error == ERROR_FILE_NOT_FOUND) l->error = 0;     // empty drive root
-        else l->file = !(FileAttr(l->path) & FILE_ATTRIBUTE_DIRECTORY);         // which it says about a path to nothing as well
+        else l->file = WhyNet(l->error) == NetWhy::None && !(FileAttr(l->path) & FILE_ATTRIBUTE_DIRECTORY);         // which it says about a path to nothing as well
     }
     // The growing item list doubles as the breadth-first queue.
     if (l->flat) for (int i = 0; i < l->items.n; i++) {
@@ -206,7 +216,7 @@ static void CALLBACK LoadWork(PTP_CALLBACK_INSTANCE inst, void* ctx) {
         wchar_t pre[kMaxPath + 1];
         memcpy(pre, l->Name(e).data(), e.len * sizeof(wchar_t));
         pre[e.len] = '\\';
-        ListInto(l, l->path, {pre, (size_t)e.len + 1}, set, inside[i], inside);
+        ListInto(l, top, {pre, (size_t)e.len + 1}, set, inside[i], inside);
     }
     inside.Free();
     FreeIgnores(set);
@@ -577,8 +587,8 @@ SizeBatch* StartSizes(const Listing& l, const Arr<int>& items, u32 id) {
     b->gen = l.gen;
     b->id = id;
     QueryPerformanceCounter(&b->start);
-    bool unc = l.path[0] == '\\' && l.path[1] == '\\';
-    wchar_t* root = Join(unc ? L"" : L"\\\\?", l.path, wcslen(l.path));
+    wchar_t root[kMaxPath + 8];
+    LongPath(l.path, root, ARRAYSIZE(root));
     u64 hash = HashRoot(l);
     Arr<SizeDir*> dirs;
     for (int i = items.n - 1; i >= 0; i--) {        // the stack pops from the end, so the first folder goes last
@@ -587,7 +597,6 @@ SizeBatch* StartSizes(const Listing& l, const Arr<int>& items, u32 id) {
         d->index = items[i];
         dirs.Push(d);
     }
-    free(root);
     PushDirs(dirs);
     dirs.Free();
     return b;

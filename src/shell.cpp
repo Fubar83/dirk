@@ -51,13 +51,39 @@ static HRESULT TypeItem(const wchar_t* name, bool dir, IShellItemImageFactory** 
     return hr;
 }
 
+// Windows' picture for a kind of thing. Nothing is asked about the thing itself, which may be on a server that doesn't answer.
+static HBITMAP StockIcon(wchar_t kind, int px) {
+    SHSTOCKICONID id = kind == 'p' ? SIID_DESKTOPPC : kind == 's' ? SIID_SERVERSHARE : kind == 'd' ? SIID_DRIVENET : kind == 'x' ? SIID_DRIVENETDISABLED : SIID_MYNETWORK;
+    SHSTOCKICONINFO s{sizeof s};
+    HICON h = nullptr;
+    ICONINFO i{};
+    if (FAILED(SHGetStockIconInfo(id, SHGSI_ICONLOCATION, &s)) || PrivateExtractIconsW(s.szPath, s.iIcon, px, px, &h, nullptr, 1, 0) != 1 || !h) return nullptr;
+    if (GetIconInfo(h, &i) && i.hbmMask) DeleteObject(i.hbmMask);
+    DestroyIcon(h);
+    return i.hbmColor;
+}
+
+// Whether a folder was given an icon of its own that is no longer there, as OneDrive's after it moved to another place. The shell
+// would show an empty page.
+static bool LostIcon(const wchar_t* folder) {
+    wchar_t ini[kMaxPath + 16], v[MAX_PATH], file[MAX_PATH];
+    swprintf_s(ini, L"%s\\desktop.ini", folder);
+    if (GetFileAttributesW(ini) & kAway) return false;       // not there, or only online
+    if (!GetPrivateProfileStringW(L".ShellClassInfo", L"IconResource", L"", v, ARRAYSIZE(v), ini) && !GetPrivateProfileStringW(L".ShellClassInfo", L"IconFile", L"", v, ARRAYSIZE(v), ini)) return false;
+    if (wchar_t* comma = wcsrchr(v, L','); comma && !wcschr(comma, L'\\')) *comma = 0;      // the number of the icon in the file
+    DWORD n = ExpandEnvironmentStringsW(v, file, ARRAYSIZE(file));
+    return n && n <= ARRAYSIZE(file) && file[0] && file[1] == ':' && FileAttr(file) == INVALID_FILE_ATTRIBUTES;
+}
+
 static void Extract(const Job& j, ImageMsg* m) {
     IShellItemImageFactory* f = nullptr;
     HBITMAP bmp = nullptr;
     wchar_t file[kMaxPath], locked[kMaxPath];
     const wchar_t* path = IsBin(j.path) ? L"shell:RecycleBinFolder" : j.path;
-    HRESULT hr;
-    if (path[0] == '?') hr = TypeItem(path[1] ? path + 1 : L"folder", !path[1], &f);
+    HRESULT hr = S_OK;
+    bool stock = path[0] == '?' && path[1] == '!';
+    if (stock) bmp = StockIcon(path[2], j.px);
+    else if (bool plain = path[0] != '?' && !j.thumb && LostIcon(path); path[0] == '?' || plain) hr = TypeItem(path[1] && !plain ? path + 1 : L"folder", !path[1] || plain, &f);
     else if (InArchive(path)) {
         const wchar_t* leaf = wcsrchr(path, L'\\') + 1;
         if (!j.thumb) hr = TypeItem(leaf, !IsArchive(leaf), &f);        // where a tab is
@@ -66,8 +92,8 @@ static void Extract(const Job& j, ImageMsg* m) {
     } else hr = SHCreateItemFromParsingName(path, nullptr, IID_PPV_ARGS(&f));
     if (FAILED(hr)) return;
     // The shell answers E_PENDING while it is still working an icon out.
-    for (int tries = 0; tries < 60 && f->GetImage({j.px, j.px}, j.thumb ? SIIGBF_RESIZETOFIT : SIIGBF_ICONONLY, &bmp) == E_PENDING; tries++) Sleep(20);
-    f->Release();
+    if (f) for (int tries = 0; tries < 60 && f->GetImage({j.px, j.px}, j.thumb ? SIIGBF_RESIZETOFIT : SIIGBF_ICONONLY, &bmp) == E_PENDING; tries++) Sleep(20);
+    if (f) f->Release();
     if (!bmp) return;
     BITMAP b{};
     GetObjectW(bmp, sizeof b, &b);
@@ -81,6 +107,10 @@ static void Extract(const Job& j, ImageMsg* m) {
         u32 any = 0;
         for (int i = 0; i < w * h; i++) any |= m->px[i];
         if (!(any >> 24)) for (int i = 0; i < w * h; i++) m->px[i] |= 0xFF000000;   // no alpha channel: opaque
+        else if (stock) for (int i = 0; i < w * h; i++) {      // as the shell gives them: the colours times the alpha
+            u32 c = m->px[i], a = c >> 24;
+            m->px[i] = a << 24 | ((c >> 16 & 255) * a / 255) << 16 | ((c >> 8 & 255) * a / 255) << 8 | (c & 255) * a / 255;
+        }
         m->w = w;
         m->h = h;
     }
@@ -450,7 +480,8 @@ static Snag SnagOf(const CopyTask& t) {
         wchar_t *from = Long(t.from), *open = FindOpen(from, left, GetTickCount64() + 700);
         free(from);
         free(open);
-        return open ? Snag::Busy : Snag::Rights;
+        if (open) return Snag::Busy;
+        return OnNetwork(t.from) || (t.to && OnNetwork(t.to)) ? Snag::Other : Snag::Rights;       // being an administrator of this PC says nothing to a server
     }
     }
     return Snag::Other;
@@ -488,8 +519,13 @@ Str Reason(long err, wchar_t (&buf)[200]) {
     case ERROR_INVALID_NAME: return L"That drive doesn't allow such a name";
     case ERROR_FILE_TOO_LARGE: return L"The file is too large for that drive";
     case ERROR_CRC: case ERROR_READ_FAULT: case ERROR_SECTOR_NOT_FOUND: return L"The drive can't read it";
+    case ERROR_CLOUD_FILE_PROVIDER_NOT_RUNNING: case ERROR_CLOUD_FILE_PROVIDER_TERMINATED: return L"It is stored online, and the app that brings it here isn't running";
+    case ERROR_CLOUD_FILE_NETWORK_UNAVAILABLE: case ERROR_CLOUD_FILE_REQUEST_TIMEOUT: case ERROR_CLOUD_FILE_UNSUCCESSFUL: case ERROR_CLOUD_FILE_REQUEST_ABORTED: return L"It is stored online, and can't be downloaded now";
+    case ERROR_CLOUD_FILE_ACCESS_DENIED: return L"The app that keeps it in step with the cloud doesn't allow it";
+    case ERROR_CLOUD_FILE_NOT_IN_SYNC: return L"It is stored online, and has not been downloaded completely";
     case ERROR_NOT_READY: case ERROR_DEV_NOT_EXIST: case ERROR_BAD_NETPATH: case ERROR_NETNAME_DELETED: case ERROR_DEVICE_NOT_CONNECTED: return L"The drive isn't connected any more";
     }
+    if (NetWhy why = WhyNet(code); why == NetWhy::NoAnswer || why == NetWhy::NoNetwork) return L"The server doesn't answer";
     DWORD n = FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, (DWORD)err, 0, buf, ARRAYSIZE(buf), nullptr);
     while (n && (buf[n - 1] <= ' ' || buf[n - 1] == '.')) n--;
     for (DWORD i = 0; i < n; i++) if (buf[i] < ' ') buf[i] = ' ';
@@ -1019,9 +1055,10 @@ static HRESULT Reverse(OpJob* j, int& missing) {
             if (!Exists(s.from)) { missing++; break; }
             if (Icmp(s.from, s.to) && Exists(s.to)) { taken = true; break; }
             wchar_t *from = Long(s.from), *to = Long(s.to);
-            bool ok = Slide(slide, from, to);
+            bool ok = (bin || !Leaves(c, from, to)) && Slide(slide, from, to);
             DWORD err = GetLastError();
             if (!ok && err == ERROR_PATH_NOT_FOUND && MakeParent(s.to)) { ok = MoveFileExW(from, to, 0); err = GetLastError(); }
+            if (ok && !bin) Adopt(c, from, to);
             free(from);
             free(to);
             if (ok && bin) {
@@ -1098,6 +1135,7 @@ static DWORD WINAPI OpThread(void* ctx) {
         j->undo = nullptr;
         m->token = j->token;
         m->kept = c.kept;
+        m->stale = c.stale;
         m->gone = c.gone;
         m->lost = c.lost;
         m->inside = c.inside;
@@ -1184,7 +1222,7 @@ void AnswerSnag(OpJob* j, Fix how) {
 OpState GetOp(OpJob* j) {
     const Copier& c = j->copy;
     bool own = j->own;
-    return {own, c.scanning > 0, !j->undo && !c.swapping, c.stop != 0, j->op, j->turn, (u64)c.bytes, (u64)c.total, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
+    return {own, c.scanning > 0, !j->undo && !c.swapping, c.stop != 0, j->op, j->turn, (u64)c.bytes, (u64)c.total, c.away > 0 ? (u64)c.away : 0, (int)c.files, (int)c.of, float(j->spent + (own ? GetTickCount64() - j->since : 0)) / 1000};
 }
 void StopOp(OpJob* j) { j->copy.stop = 1; WakeAllConditionVariable((CONDITION_VARIABLE*)&j->copy.more); }
 void RetryOp(OpJob* j) {

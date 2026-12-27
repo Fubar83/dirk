@@ -3,8 +3,10 @@
 #include "haft.h"
 
 constexpr int kMaxPath = 1024;
+constexpr unsigned long kAway = 0x1000 | 0x40000 | 0x400000;       // attributes that say that only the name is here, and reading fetches the rest: OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
+constexpr int kClouds = 12;
 
-enum class MsgKind : haft::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git, Packed };
+enum class MsgKind : haft::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git, Packed, DriveSpace, Signed };
 struct Msg { MsgKind kind; };
 
 struct Entry {
@@ -25,6 +27,7 @@ struct Entry {
     haft::u32 group;      // copies of the same file, in a list of duplicates
 };
 
+enum class NetList : haft::u8 { No, Computers, Shares };
 struct Listing : Msg {
     haft::u32 tab, gen;
     wchar_t path[kMaxPath];
@@ -43,8 +46,11 @@ struct Listing : Msg {
     bool dupes;         // files with the same content; then flat is set as well
     bool archive;       // the path leads into an archive, or to one
     bool direct;        // there: any file can be had without unpacking others before it
+    int at;             // there: how much of path is the archive. 0 if it doesn't lead into one
     haft::u8 arc;         // there: why it failed, as an ArcError
     haft::Arr<wchar_t> locked;      // there: which archive needs a password
+    NetList net;        // what a server shares, or the computers on the network. All of them are folders
+    bool more;          // there: still looking, and another list follows
     void* watch;        // change notification handle, owned by the receiver
     haft::Str Name(const Entry& e) const { return {names.data + e.name, e.len}; }
     haft::Str Ext(const Entry& e) const { return Name(e).substr(e.ext); }
@@ -69,8 +75,11 @@ struct SearchMsg : Msg {
     float ms;
 };
 struct PackedMsg : Msg { haft::u8 arc; wchar_t path[kMaxPath], file[kMaxPath], locked[kMaxPath]; };      // file: a copy of what is in an archive at path
-struct DriveInfo { wchar_t letter; bool loose; wchar_t label[34]; haft::u64 total, free; float used; };    // loose: can be ejected
-struct DrivesMsg : Msg { int n; DriveInfo drives[26]; };
+// loose: can be ejected. locked: by BitLocker. net: really a share. off: that Windows remembers, but isn't connected to now
+struct DriveInfo { wchar_t letter; bool loose, locked, net, off; wchar_t label[34]; haft::u64 total, free; float used; wchar_t share[260]; };
+struct DrivesMsg : Msg { int n, clouds; DriveInfo drives[26]; wchar_t cloud[kClouds][260]; };
+struct DriveSpaceMsg : Msg { wchar_t letter; haft::u64 total, free; float used; };       // for one of a network, which may take long to answer
+struct SignedMsg : Msg { wchar_t path[kMaxPath]; unsigned long error; bool forgot; };       // forgot: signed in, but Windows won't remember it
 struct EjectMsg : Msg { wchar_t letter; bool ok, busy; };
 enum class Op : haft::u8 { Copy, Move, Delete, Rename, NewFolder, Restore, Erase, RenameAll, Sync, Pack, Paste };
 // How to reverse one finished operation. Reversing it gives another set, which is how redo works.
@@ -98,6 +107,7 @@ struct DoneMsg : Msg {
     wchar_t what[90], who[80];      // one of them, and the program that has it open, if known
     int skipped, forever;   // left out after such a question; deleted for good
     int blocked;            // could not be undone. why is 0 if something else has the name now
+    int stale;              // moved, but with the permissions of the old folder
     int kept, gone, lost;   // originals that stayed; sources that disappeared; links that could not be made
     bool inside, here;      // a folder into itself; already in that folder
     long hr;
@@ -132,6 +142,9 @@ int NaturalCompare(haft::Str a, haft::Str b);                           // case-
 wchar_t SortLetter(wchar_t c);                                      // the plain letter that c is sorted with, or itself in lower case
 // Names, as Windows compares them: whatever the case, and not only for the letters of English.
 int Icmp(const wchar_t* a, const wchar_t* b);
+// With \\?\ in front, or \\?\UNC\ on the network, so that it can be of any length. slash: ends in a backslash. False if it doesn't fit.
+bool LongPath(const wchar_t* path, wchar_t* out, size_t cap, bool slash = false);
+size_t TopLength(const wchar_t* p, size_t n);      // how much of such a path, or one without that prefix, is the drive or the share, with the backslash after it
 int Nicmp(const wchar_t* a, const wchar_t* b, size_t n);
 haft::u32 FileAttr(const wchar_t* path);                            // GetFileAttributesW for a path of any length
 // Times as a clock here showed them then. Summer time in the other half of the year counts.
@@ -262,9 +275,25 @@ haft::u64 GitKey(haft::u64 h, haft::Str path);        // of a path relative to t
 GitState GitLookup(const GitMsg& m, haft::u64 key);
 void GitShow(const wchar_t* const* folders, int n, bool again);      // the folders on screen. again: something may have changed
 
+// Folders that OneDrive, Dropbox and the like keep in step with what they store.
+int CloudFolders(wchar_t (&out)[kClouds][260]);
+long long CloudRoot(const wchar_t* path);           // the number of the one that path is in, or 0
+void* CloudCall(const char* name);                  // a function of Windows' own cldapi.dll, or null
 // Drives. A loose one is never watched for changes, since that would keep it from being ejected, by us or anyone.
 int FixedDrives(DriveInfo (&out)[26]);
-void ReadDrives(bool changed);                  // posts a DrivesMsg
+void ReadDrives(bool changed);
+// The network. \\server is what it shares, and \\ alone are all computers.
+inline constexpr wchar_t kNet[] = L"\\\\";
+enum class NetWhy : haft::u8 { None, SignIn, Conflict, NoShare, NoNetwork, NoAnswer };
+bool IsNet(const wchar_t* path);                                    // one of those two
+bool OnNetwork(const wchar_t* path);                                // on a server, also through a drive with a letter
+void ForgetNetwork();                                               // which drives those are
+NetWhy WhyNet(unsigned long error);                                 // what a Windows error means for a path on a server
+bool NetDrive(wchar_t letter, bool there, DriveInfo& d);
+unsigned long Reconnect(const wchar_t* path);                       // a drive that Windows remembers. The error, or 0 also if there is nothing to do
+void ListNet(Listing* l, void (*post)(Listing*));
+void KnowServer(const wchar_t* path);                               // for the list of computers
+void SignIn(const wchar_t* path, const wchar_t* user, const wchar_t* word, bool keep);        // to the server that path is on. Answers with a SignedMsg                  // posts a DrivesMsg
 bool IsLoose(const wchar_t* path);
 void EjectDrive(wchar_t letter);                // posts an EjectMsg
 
@@ -300,7 +329,7 @@ void AnswerClash(OpJob* j, Clash how);          // goes on with it; another Done
 void AnswerSnag(OpJob* j, Fix how);             // the same
 haft::Str Reason(long err, wchar_t (&buf)[200]);      // a Windows error in words
 bool IsAdmin();
-struct OpState { bool own, scanning, can_stop, stopping; Op op; Turn turn; haft::u64 bytes, total; int files, of; float seconds; };    // own: under way, and not waiting for an answer
+struct OpState { bool own, scanning, can_stop, stopping; Op op; Turn turn; haft::u64 bytes, total, away; int files, of; float seconds; };    // own: under way, and not waiting for an answer. away: what is still to be fetched from the cloud
 OpState GetOp(OpJob* j);
 void StopOp(OpJob* j);
 void EndOp(OpJob* j);

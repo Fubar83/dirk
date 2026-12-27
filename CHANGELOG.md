@@ -4,6 +4,23 @@ The text under a version becomes the text of its release on GitHub.
 
 ## Next
 
+- The network: "Network" in the sidebar lists computers, and a computer lists what it shares. `\\server` can also be typed with Ctrl+L
+- Signing in to a server happens in Dirk's own window, and Windows can remember the name and password for you
+- Network drives are listed with the others, also those that are not connected at the moment, and never keep the rest waiting
+- A server that doesn't answer, a share that doesn't exist, no access and a drive locked with BitLocker each say so, and what to do about it
+- The folders of OneDrive, Dropbox and the like are in the sidebar by themselves, and Google Drive is called by its name among the drives
+- A small cloud marks files that are only online
+- Copying and moving such files says how much is still to be downloaded, and can be stopped at any time
+- Fixed: a folder moved out of a cloud folder could end up with files that nothing can read any more, if they were only online. Now all of
+  it is downloaded first, and nothing moves until it has arrived
+- Fixed: a folder whose own icon is gone, as OneDrive's often is, showed an empty page. Now it looks like any other folder
+- Fixed: looking into a cloud folder could download files that git uses, and programs, for their icons
+- Fixed: after a click that came while the window was being minimized, closing it could leave Dirk running unseen
+- Fixed: keys that reached a minimized window, such as Del, were acted on when it came back
+- Fixed: moved files and folders kept the permissions of the old folder. Now they take those of the new one, as in Explorer
+- Fixed: long paths on network drives could not be opened on PCs where Windows allows only 260 letters
+- Fixed: moving and replacing files failed between two shares of one server
+- Tab goes through the fields and buttons of a question
 - Dirk opens the way it was left: the size and place of the window, the width of the columns, and which parts of the side bar are open
 - Fixed: a question, such as what to do with files that are already there, went away by itself after a switch to another program. The rest of
   the copying was then left out without a word

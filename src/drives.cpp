@@ -56,8 +56,14 @@ static bool ReadDrive(wchar_t letter, DriveInfo& d) {
     UINT type = GetDriveTypeW(root);
     if (type != DRIVE_FIXED && type != DRIVE_REMOVABLE && type != DRIVE_CDROM) return false;
     ULARGE_INTEGER avail, total, free_all;
-    if (!GetDiskFreeSpaceExW(root, &avail, &total, &free_all) || !total.QuadPart) return false;     // an empty card reader, for one
-    d = {letter, IsLoose(root), {}, total.QuadPart, avail.QuadPart, 1 - (float)((double)free_all.QuadPart / total.QuadPart)};
+    d = {};
+    d.letter = letter;
+    d.loose = IsLoose(root);
+    if (!GetDiskFreeSpaceExW(root, &avail, &total, &free_all)) return d.locked = GetLastError() == (DWORD)FVE_E_LOCKED_VOLUME;
+    if (!total.QuadPart) return false;     // an empty card reader, for one
+    d.total = total.QuadPart;
+    d.free = avail.QuadPart;
+    d.used = 1 - (float)((double)free_all.QuadPart / total.QuadPart);
     GetVolumeInformationW(root, d.label, ARRAYSIZE(d.label), nullptr, nullptr, nullptr, nullptr, 0);
     return true;
 }
@@ -72,7 +78,32 @@ int FixedDrives(DriveInfo (&out)[26]) {
     return n;
 }
 
-static volatile LONG s_reading;
+// A server that is off keeps whoever asks waiting for half a minute, so each gets a thread of its own, and nobody waits for that.
+static volatile LONG s_asking_net[26];
+static ULONGLONG s_asked_net[26];
+static void AskSpace(wchar_t letter, bool now) {
+    int i = letter - 'A';
+    if ((!now && s_asked_net[i] && GetTickCount64() - s_asked_net[i] < 30000) || InterlockedExchange(&s_asking_net[i], 1)) return;
+    s_asked_net[i] = GetTickCount64();
+    if (!TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE inst, void* ctx) {
+        CallbackMayRunLong(inst);
+        int i = (int)(INT_PTR)ctx;
+        wchar_t root[] = {wchar_t('A' + i), ':', '\\', 0};
+        ULARGE_INTEGER avail, total, all;
+        bool ok = GetDiskFreeSpaceExW(root, &avail, &total, &all) && total.QuadPart;
+        InterlockedExchange(&s_asking_net[i], 0);
+        DriveSpaceMsg* m = ok ? (DriveSpaceMsg*)calloc(1, sizeof(DriveSpaceMsg)) : nullptr;
+        if (!m) return;
+        m->kind = MsgKind::DriveSpace;
+        m->letter = root[0];
+        m->total = total.QuadPart;
+        m->free = avail.QuadPart;
+        m->used = 1 - (float)((double)all.QuadPart / total.QuadPart);
+        PostMsg(m);
+    }, (void*)(INT_PTR)i, nullptr)) s_asking_net[i] = 0;
+}
+
+static volatile LONG s_reading, s_changed;
 static void CALLBACK DrivesWork(PTP_CALLBACK_INSTANCE inst, void*) {
     CallbackMayRunLong(inst);       // a disk may have to spin up first
     DWORD was;
@@ -83,14 +114,26 @@ static void CALLBACK DrivesWork(PTP_CALLBACK_INSTANCE inst, void*) {
         DrivesMsg* m = (DrivesMsg*)calloc(1, sizeof(DrivesMsg));
         if (!m) abort();
         m->kind = MsgKind::Drives;
-        DWORD mask = GetLogicalDrives();
-        for (int i = 0; i < 26; i++) if (mask >> i & 1 && ReadDrive(wchar_t('A' + i), m->drives[m->n])) m->n++;
+        DWORD mask = GetLogicalDrives(), ask = 0;
+        bool changed = InterlockedExchange(&s_changed, 0);
+        for (int i = 0; i < 26; i++) {
+            DriveInfo& d = m->drives[m->n];
+            bool there = mask >> i & 1;
+            if (NetDrive(wchar_t('A' + i), there, d)) { m->n++; if (!d.off) ask |= 1u << i; }
+            else if (there && ReadDrive(wchar_t('A' + i), d)) m->n++;
+        }
+        m->clouds = CloudFolders(m->cloud);
         PostMsg(m);
+        for (int i = 0; i < 26; i++) if (ask >> i & 1) AskSpace(wchar_t('A' + i), changed);
     } while (InterlockedCompareExchange(&s_reading, 0, round) != round);     // asked again meanwhile
     SetThreadErrorMode(was, nullptr);
 }
 void ReadDrives(bool changed) {
-    if (changed) for (volatile char& c : s_loose) c = 0;
+    if (changed) {
+        for (volatile char& c : s_loose) c = 0;
+        ForgetNetwork();
+        s_changed = 1;
+    }
     if (InterlockedIncrement(&s_reading) == 1 && !TrySubmitThreadpoolCallback(DrivesWork, nullptr, nullptr)) s_reading = 0;
 }
 
@@ -211,18 +254,93 @@ void AskBin(wchar_t drive) {
         if (SUCCEEDED(SHQueryRecycleBinW(root, &q))) InterlockedExchange64(&s_used[i], q.i64Size + 1);
     }, (void*)(INT_PTR)i, nullptr);
 }
-// Whether a folder belongs to OneDrive or the like, which wants to hear about it when folders go.
-static bool InCloud(const wchar_t* path) {
+void* CloudCall(const char* name) {
+    static HMODULE dll;
+    if (!dll) dll = LoadLibraryExW(L"cldapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+    return dll ? (void*)GetProcAddress(dll, name) : nullptr;
+}
+long long CloudRoot(const wchar_t* path) {
     using Ask = HRESULT(WINAPI*)(LPCWSTR, int, void*, DWORD, DWORD*);
     static Ask ask;
-    static bool looked;
-    if (!looked) {
-        if (HMODULE m = LoadLibraryExW(L"cldapi.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32)) ask = (Ask)GetProcAddress(m, "CfGetSyncRootInfoByPath");
-        looked = true;
-    }
-    LONG64 id;
+    if (!ask) ask = (Ask)CloudCall("CfGetSyncRootInfoByPath");
+    LONG64 id = 0;
     DWORD got;
-    return ask && SUCCEEDED(ask(path, 0, &id, sizeof id, &got));
+    return ask && SUCCEEDED(ask(path, 0, &id, sizeof id, &got)) ? id : 0;
+}
+// Windows has a list of them, but not every PC lets everyone read it, and some apps are not in it. So what these apps say
+// themselves counts as well, and the marks on what is in the user's own folder, which is where most of them are.
+int CloudFolders(wchar_t (&out)[kClouds][260]) {
+    int n = 0;
+    auto add = [&](const wchar_t* p) {
+        size_t len = wcslen(p);
+        while (len > 3 && p[len - 1] == '\\') len--;
+        if (n >= kClouds || len < 4 || len >= 260 || p[1] != ':') return;
+        for (int i = 0; i < n; i++) if (size_t k = wcslen(out[i]); len >= k && !Nicmp(out[i], p, k) && (len == k || p[k] == '\\')) return;       // this one, or within it
+        wcsncpy_s(out[n], p, len);
+        DWORD a = GetFileAttributesW(out[n]);
+        if (a != INVALID_FILE_ATTRIBUTES && a & FILE_ATTRIBUTE_DIRECTORY) n++;
+    };
+    auto keys = [&](HKEY at, const wchar_t* path, const wchar_t* sub, const wchar_t* value) {
+        HKEY k;
+        if (RegOpenKeyExW(at, path, 0, KEY_READ | KEY_WOW64_64KEY, &k)) return;
+        wchar_t name[256], p[320], folder[MAX_PATH];
+        for (DWORD i = 0, c; c = ARRAYSIZE(name), !RegEnumKeyExW(k, i, name, &c, nullptr, nullptr, nullptr, nullptr); i++) {
+            DWORD size = sizeof folder;
+            swprintf_s(p, L"%s%s", name, sub);
+            if (!RegGetValueW(k, p, value, RRF_RT_REG_SZ, nullptr, folder, &size)) add(folder);
+        }
+        RegCloseKey(k);
+    };
+    wchar_t home[MAX_PATH], p[MAX_PATH + 260];
+    HKEY google = nullptr;
+    RegOpenKeyExW(HKEY_CURRENT_USER, L"Software\\Google\\DriveFS", 0, KEY_READ, &google);
+    DWORD hn = GetEnvironmentVariableW(L"USERPROFILE", home, ARRAYSIZE(home));
+    if (hn && hn < ARRAYSIZE(home)) {
+        WIN32_FIND_DATAW d;
+        swprintf_s(p, L"%s\\*", home);
+        HANDLE h = FindFirstFileExW(p, FindExInfoBasic, &d, FindExSearchLimitToDirectories, nullptr, FIND_FIRST_EX_LARGE_FETCH);
+        if (h != INVALID_HANDLE_VALUE) {
+            do {
+                bool synced = d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && (d.dwReserved0 & ~IO_REPARSE_TAG_CLOUD_MASK) == IO_REPARSE_TAG_CLOUD;
+                if (!synced && !(google && !wcsncmp(d.cFileName, L"My Drive", 8) && (!d.cFileName[8] || d.cFileName[8] == ' '))) continue;      // Google keeps a full copy in there, or has a drive of its own
+                swprintf_s(p, L"%s\\%s", home, d.cFileName);
+                add(p);
+            } while (FindNextFileW(h, &d));
+            FindClose(h);
+        }
+    }
+    if (google) RegCloseKey(google);
+    keys(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\SyncRootManager", L"\\UserSyncRoots", UserSid());
+    // Dropbox writes down where its folders are: {"personal": {"path": "C:\\Users\\...", ...}, "business": {...}}
+    for (const wchar_t* var : {L"LOCALAPPDATA", L"APPDATA"}) {
+        DWORD k = GetEnvironmentVariableW(var, p, MAX_PATH), got = 0;
+        if (!k || k >= MAX_PATH) continue;
+        wcscat_s(p, L"\\Dropbox\\info.json");
+        HANDLE h = CreateFileW(p, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, 0, nullptr);
+        if (h == INVALID_HANDLE_VALUE) continue;
+        char text[4096];
+        if (!ReadFile(h, text, sizeof text - 1, &got, nullptr)) got = 0;
+        CloseHandle(h);
+        text[got] = 0;
+        for (const char* s = text; (s = strstr(s, "\"path\"")) != nullptr;) {
+            s += 6;
+            while (*s == ' ' || *s == ':') s++;
+            if (*s != '"') continue;
+            s++;
+            char folder[1024];
+            int len = 0;
+            for (; *s && *s != '"' && len < 1000; s++) {
+                if (*s != '\\') { folder[len++] = *s; continue; }
+                if (*++s != 'u') { folder[len++] = *s; if (!*s) break; continue; }
+                wchar_t c = 0;
+                for (int i = 0; i < 4 && s[1]; i++) { int x = *++s; c = wchar_t(c << 4 | (x <= '9' ? x - '0' : (x | 32) - 'a' + 10)); }
+                len += WideCharToMultiByte(CP_UTF8, 0, &c, 1, folder + len, 4, nullptr, nullptr);
+            }
+            folder[len] = 0;
+            if (MultiByteToWideChar(CP_UTF8, 0, folder, -1, p, MAX_PATH)) add(p);
+        }
+    }
+    return n;
 }
 // Drives that are not this PC's own have no Recycle Bin, and there Windows would delete for good. The exception is a folder of
 // the user's that was moved to a server: it gets a bin inside.
@@ -261,7 +379,7 @@ BinEnd BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run) {
             if (run.root != root[0]) { run.root = root[0]; run.most = 0; }
             wchar_t dir[kMaxPath];
             swprintf_s(dir, up == 2 ? L"%s\\" : L"%s", run.folder);
-            run.cloud = InCloud(dir);
+            run.cloud = CloudRoot(dir);
         }
     } else if (run.root) swprintf_s(root, L"%c:\\", run.root);
     if (!run.root) return run.none ? BinEnd::Never : BinEnd::Windows;
@@ -270,7 +388,7 @@ BinEnd BinFile(const wchar_t* path, wchar_t (&bin)[kMaxPath], BinRun& run) {
     if (f == INVALID_HANDLE_VALUE) return BinEnd::Failed;
     FindClose(f);
     bool folder = a.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, link = a.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && IsReparseTagNameSurrogate(a.dwReserved0);
-    if (a.dwFileAttributes & (FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_OPEN | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS) || (a.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && !link) || (folder && run.cloud)) return BinEnd::Windows;
+    if (a.dwFileAttributes & kAway || (a.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && !link) || (folder && run.cloud)) return BinEnd::Windows;
     if (folder && link) {       // another drive, shown as a folder
         wchar_t at[kMaxPath + 8];
         swprintf_s(at, L"%s\\", path);

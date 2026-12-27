@@ -162,7 +162,6 @@ static const Rules* AddFile(IgnoreSet* set, const Rules* up, u32 base, const wch
     return r;
 }
 
-static bool Exists(const wchar_t* p) { return GetFileAttributesW(p) != INVALID_FILE_ATTRIBUTES; }
 
 // Paths inside git's own files may hold "..", which only works without the \\?\ prefix.
 static void Resolve(const wchar_t* dir, Str rel, wchar_t (&out)[kMaxPath]) {
@@ -203,7 +202,9 @@ bool GitFolders(const wchar_t* top, wchar_t (&git)[kMaxPath], wchar_t (&common)[
         if (!ReadLine(p, "gitdir:", top, git)) return false;
     }
     swprintf_s(p, L"%s\\HEAD", git);
-    if (!Exists(p)) return false;
+    if (GetFileAttributesW(p) & kAway) return false;        // not there, or online only: git would download all it needs
+    swprintf_s(p, L"%s\\index", git);
+    if (a = GetFileAttributesW(p); a != INVALID_FILE_ATTRIBUTES && a & kAway) return false;
     swprintf_s(p, L"%s\\commondir", git);
     if (!ReadLine(p, "", git, common)) wcscpy_s(common, git);
     return true;
@@ -213,8 +214,9 @@ bool GitFolders(const wchar_t* top, wchar_t (&git)[kMaxPath], wchar_t (&common)[
 static const Rules* OpenRepo(IgnoreSet* set, Str root) {
     if (root.size() + 8 >= kMaxPath) return nullptr;
     wchar_t top[kMaxPath], git[kMaxPath], common[kMaxPath], p[kMaxPath + 32], v[kMaxPath];
-    Str plain = root.size() > 6 && !wcsncmp(root.data(), L"\\\\?\\", 4) ? root.substr(4) : root;
-    swprintf_s(top, L"%.*s", (int)plain.size() - 1, plain.data());
+    bool deep = root.size() > 6 && !wcsncmp(root.data(), L"\\\\?\\", 4), net = deep && !Nicmp(root.data() + 4, L"UNC\\", 4);
+    Str plain = root.substr(net ? 7 : deep ? 4 : 0);
+    swprintf_s(top, L"%s%.*s", net ? L"\\" : L"", (int)plain.size() - 1, plain.data());
     if (!GitFolders(top, git, common)) return nullptr;
 
     Repo* repo = (Repo*)calloc(1, sizeof(Repo));
@@ -426,11 +428,7 @@ const Rules* EnterIgnored(IgnoreSet* set, const Rules* up) {
 
 const Rules* RulesAbove(IgnoreSet* set, Str dir) {
     // Stop above the drive letter or the network share.
-    size_t least = dir.size() > 6 && !wcsncmp(dir.data(), L"\\\\?\\", 4) ? 7 : 0;
-    if (!least) {
-        int slashes = 0;
-        while (least < dir.size() && slashes < 4) if (dir[least++] == '\\') slashes++;
-    }
+    size_t least = TopLength(dir.data(), dir.size());
     const Rules* r = nullptr;
     size_t at = dir.size() - 1;
     while (at > least) {

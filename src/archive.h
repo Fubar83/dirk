@@ -14,7 +14,7 @@ enum class ArcError : haft::u8 {
 };
 
 bool IsArchive(haft::Str name, bool any = false);     // by its extension. any: also files that are archives underneath, such as docx and jar
-int ArchiveAt(const wchar_t* path);             // how much of path names an archive on disk, or 0
+int ArchiveAt(const wchar_t* path, bool look = true);             // how much of path names an archive on disk, or 0
 inline bool InArchive(const wchar_t* path) { int n = ArchiveAt(path); return n && path[n] == '\\' && path[n + 1]; }      // something in one, not the archive itself
 void ListArchive(Listing* l);
 void SetPassword(const wchar_t* archive, const wchar_t* word);      // kept until the program ends; null forgets it. archive: as in locked, below

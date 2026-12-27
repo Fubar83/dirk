@@ -653,9 +653,7 @@ static SearchJob* Start(u32 tab, u32 gen, const wchar_t* path, const Query& q, b
     s->refs = 1;
     s->pending = 1;
     s->dirs.Push({first, nullptr});
-    size_t n = wcslen(path);
-    bool unc = path[0] == '\\' && path[1] == '\\';
-    swprintf_s(s->root, L"%s%s%s", unc ? L"" : L"\\\\?\\", path, n && path[n - 1] == '\\' ? L"" : L"\\");
+    LongPath(path, s->root, ARRAYSIZE(s->root), true);
     QueryPerformanceCounter(&s->start);
     SYSTEM_INFO si;
     GetSystemInfo(&si);

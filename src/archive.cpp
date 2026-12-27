@@ -61,14 +61,14 @@ static bool FileAt(const wchar_t* p) {
     free(l);
     return a != INVALID_FILE_ATTRIBUTES && !(a & FILE_ATTRIBUTE_DIRECTORY);
 }
-int ArchiveAt(const wchar_t* path) {
+int ArchiveAt(const wchar_t* path, bool look) {
     for (int s = 0, i = 0;; i++) {
         if (path[i] && path[i] != '\\') continue;
         if (i > s && i < kMaxPath && IsArchive({path + s, size_t(i - s)}, true)) {
             wchar_t p[kMaxPath];
             memcpy(p, path, i * sizeof(wchar_t));
             p[i] = 0;
-            if (FileAt(p)) return i;
+            if (!look || FileAt(p)) return i;
         }
         if (!path[i]) return 0;
         s = i + 1;
@@ -1185,7 +1185,9 @@ static ArcError ToTemp(const Archive& a, u32 item, wchar_t (&out)[kMaxPath], vol
     ArcError err = ArcError::None;
     u64 size, time;
     if (!Stat(out, size, time) || (!x.vague && size != x.size)) {
-        swprintf_s(part, L"\\\\?\\%s\\~%lu", dir, GetCurrentThreadId());      // seen under its name only once it is whole
+        LongPath(dir, part, ARRAYSIZE(part), true);
+        size_t at = wcslen(part);
+        swprintf_s(part + at, ARRAYSIZE(part) - at, L"~%lu", GetCurrentThreadId());      // seen under its name only once it is whole
         Out o;
         Zone z;
         o.stop = stop;

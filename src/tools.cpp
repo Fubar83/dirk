@@ -198,8 +198,7 @@ static DWORD WINAPI SyncThread(void* ctx) {
                     bool close = (row.time[0] > row.time[1] ? row.time[0] - row.time[1] : row.time[1] - row.time[0]) <= 20000000;
                     if (row.size[0] == row.size[1]) {
                         if (close) { same++; continue; }
-                        constexpr DWORD away = 0x400000 /*RECALL_ON_DATA_ACCESS*/ | FILE_ATTRIBUTE_OFFLINE;
-                        if (!((l->dwFileAttributes | r->dwFileAttributes) & away)) {
+                        if (!((l->dwFileAttributes | r->dwFileAttributes) & kAway)) {
                             wchar_t p[2][kMaxPath * 2 + 300];
                             swprintf_s(p[0], L"%s%s", dir[0], l->cFileName);
                             swprintf_s(p[1], L"%s%s", dir[1], r->cFileName);
@@ -256,11 +255,7 @@ SyncJob* StartSync(u32 id, const wchar_t* left, const wchar_t* right) {
     s->pending = 1;
     s->dirs.Push(_wcsdup(L""));
     const wchar_t* path[] = {left, right};
-    for (int i = 0; i < 2; i++) {
-        size_t n = wcslen(path[i]);
-        bool unc = path[i][0] == '\\' && path[i][1] == '\\';
-        swprintf_s(s->root[i], L"%s%s%s", unc ? L"" : L"\\\\?\\", path[i], n && path[i][n - 1] == '\\' ? L"" : L"\\");
-    }
+    for (int i = 0; i < 2; i++) LongPath(path[i], s->root[i], ARRAYSIZE(s->root[i]), true);
     AddThread(s);
     return s;
 }

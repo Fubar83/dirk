@@ -18,6 +18,8 @@ struct Tab {
     u32 id, gen;
     Kind kind;
     int arc;                        // how much of path names an archive that this is in, or 0
+    bool net;                       // path is a server, or the network: the list has its shares, or computers
+    bool went;                      // the user has just come here, and is waiting for the list
     wchar_t path[kMaxPath];
     wchar_t title[128];
     Listing* list;
@@ -67,7 +69,7 @@ static FolderView g_normal{nullptr, 0, SortName, true, false, false};           
 static bool g_views_known;          // the settings come from a version that remembers them
 
 struct Pane { u32 id; Arr<Tab*> tabs; int active; Rect rect; };
-struct Place { wchar_t name[64]; wchar_t path[MAX_PATH]; wchar_t icon; float used; u64 free_bytes, total; bool drive, loose; };
+struct Place { wchar_t name[64]; wchar_t path[MAX_PATH]; wchar_t icon; float used; u64 free_bytes, total; bool drive, loose, locked, net, off, cloud; wchar_t share[MAX_PATH]; };      // the flags as in DriveInfo. cloud: a folder of OneDrive or the like
 
 static Arr<Pane*> g_panes;          // one, or two side by side
 static Pane* g_focus;               // the active one
@@ -125,7 +127,7 @@ static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
              kDropMenu = 0xD409E1, kApps = 0xD1A106FD, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF, kPack = 0xD1A106F1, kPackWord = 0xD1A106F3,
-             kNewFile = 0xD1A106F5;
+             kNewFile = 0xD1A106F5, kSignIn = 0xD1A106F7;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
 static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
@@ -148,9 +150,10 @@ enum Cmd : u8 {
     cBin, cRestore, cEmptyBin, cEject,
     cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
     cOpenWith, cChooseApp, cUnpack, cPack,
+    cNetwork, cSignIn,
     cMillion, cGallery, cCount
 };
-enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16, InArc = 32 };     // InBin: a FilesOnly command that also works in the Recycle Bin. InArc: in an archive
+enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16, InArc = 32, InNet = 64 };     // InBin: a FilesOnly command that also works in the Recycle Bin. InArc: in an archive. InNet: in a list of computers or shares
 struct CmdInfo { Cmd id; wchar_t icon; const wchar_t* name; const wchar_t* keys; int vk; u32 mods; u8 when; int vk2 = 0; };
 static const CmdInfo kCmds[] = {
     {cPalette, icon::Bolt, L"Show all commands", L"F1|Ctrl+Shift+P", VK_F1, 0, Always},
@@ -168,15 +171,15 @@ static const CmdInfo kCmds[] = {
     {cDelete, icon::Delete, L"Delete to Recycle Bin", L"Del", VK_DELETE, 0, NotTyping | FilesOnly | InBin},
     {cUndo, icon::Undo, L"Undo", L"Ctrl+Z", 'Z', ModCtrl, NotTyping},
     {cRedo, icon::Refresh, L"Redo", L"Ctrl+Y|Ctrl+Shift+Z", 'Y', ModCtrl, NotTyping},
-    {cContext, icon::More, L"Item menu", L"F10", VK_F10, 0, FilesOnly | InArc | InBin, VK_APPS},
+    {cContext, icon::More, L"Item menu", L"F10", VK_F10, 0, FilesOnly | InArc | InBin | InNet, VK_APPS},
     {cWinMenu, icon::More, L"Windows menu", L"Shift+F10", VK_F10, ModShift, FilesOnly, VK_APPS},
     {cQuit, icon::Close, L"Quit", L"Ctrl+Q", 'Q', ModCtrl, Always},
     {cOtherPane, icon::SplitRight, L"Switch pane", L"Tab|F6", VK_TAB, 0, Always},
     {cSplit, icon::SplitRight, L"Open a second pane", L"Ctrl+\\", VK_OEM_5, ModCtrl, Always, VK_OEM_102},
     {cClosePane, icon::Close, L"Close pane", L"Ctrl+Shift+W", 'W', ModCtrl | ModShift, Always},
     {cSwap, icon::Refresh, L"Swap panes", L"Ctrl+U", 'U', ModCtrl, Always},
-    {cMirror, icon::Copy, L"Show this folder in other pane", L"Ctrl+Shift+E", 'E', ModCtrl | ModShift, FilesOnly | InArc},
-    {cOpenOther, icon::OpenNew, L"Open folder in other pane", L"Ctrl+Enter", VK_RETURN, ModCtrl, FilesOnly | InArc},
+    {cMirror, icon::Copy, L"Show this folder in other pane", L"Ctrl+Shift+E", 'E', ModCtrl | ModShift, FilesOnly | InArc | InNet},
+    {cOpenOther, icon::OpenNew, L"Open folder in other pane", L"Ctrl+Enter", VK_RETURN, ModCtrl, FilesOnly | InArc | InNet},
     {cCompare, icon::Check, L"Compare panes: mark new and changed files", L"Ctrl+M", 'M', ModCtrl, FilesOnly | InArc},
     {cNewTab, icon::Add, L"New tab", L"Ctrl+T", 'T', ModCtrl, Always},
     {cCloseTab, icon::Close, L"Close tab", L"Ctrl+W", 'W', ModCtrl, Always},
@@ -187,24 +190,24 @@ static const CmdInfo kCmds[] = {
     {cGoMarks, icon::Star, L"Go to the bookmarks", L"Alt+1", '1', ModAlt, Always},
     {cGoDrives, icon::Drive, L"Go to the drives", L"Alt+2", '2', ModAlt, Always},
     {cGoPlaces, icon::Home, L"Go to the places", L"Alt+3", '3', ModAlt, Always},
-    {cPath, icon::Rename, L"Edit path", L"Ctrl+L|F4", 'L', ModCtrl, FilesOnly | InArc | InBin},
-    {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly | InArc | InBin},
-    {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly | InArc | InBin},
-    {cUp, icon::Up, L"Up one folder", L"Left|Backspace", VK_UP, ModAlt, FilesOnly | InArc},
-    {cRefresh, icon::Refresh, L"Refresh", L"F5|Ctrl+R", VK_F5, 0, FilesOnly | InArc | InBin},
-    {cBookmark, icon::Star, L"Bookmark this folder", L"Ctrl+D", 'D', ModCtrl, FilesOnly | InArc | InBin},
-    {cFilter, icon::Filter, L"Filter; press again to include subfolders", L"Ctrl+F|F3", 'F', ModCtrl, FilesOnly | InArc | InBin},
+    {cPath, icon::Rename, L"Edit path", L"Ctrl+L|F4", 'L', ModCtrl, FilesOnly | InArc | InBin | InNet},
+    {cBack, icon::Back, L"Back", L"Alt+Left", VK_LEFT, ModAlt, FilesOnly | InArc | InBin | InNet},
+    {cForward, icon::Forward, L"Forward", L"Alt+Right", VK_RIGHT, ModAlt, FilesOnly | InArc | InBin | InNet},
+    {cUp, icon::Up, L"Up one folder", L"Left|Backspace", VK_UP, ModAlt, FilesOnly | InArc | InNet},
+    {cRefresh, icon::Refresh, L"Refresh", L"F5|Ctrl+R", VK_F5, 0, FilesOnly | InArc | InBin | InNet},
+    {cBookmark, icon::Star, L"Bookmark this folder", L"Ctrl+D", 'D', ModCtrl, FilesOnly | InArc | InBin | InNet},
+    {cFilter, icon::Filter, L"Filter; press again to include subfolders", L"Ctrl+F|F3", 'F', ModCtrl, FilesOnly | InArc | InBin | InNet},
     {cSearch, icon::Search, L"Search subfolders", L"Ctrl+Shift+F", 'F', ModCtrl | ModShift, FilesOnly | InArc},
-    {cMark, icon::Check, L"Mark and move down", L"Ins|Space", VK_INSERT, 0, FilesOnly | InArc | InBin},
-    {cMarkAll, icon::Check, L"Mark all", L"Ctrl+A", 'A', ModCtrl, NotTyping | FilesOnly | InArc | InBin},
-    {cInvert, icon::Check, L"Invert marks", L"Ctrl+Shift+A", 'A', ModCtrl | ModShift, NotTyping | FilesOnly | InArc | InBin, 0},
-    {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly | InArc | InBin},
+    {cMark, icon::Check, L"Mark and move down", L"Ins|Space", VK_INSERT, 0, FilesOnly | InArc | InBin | InNet},
+    {cMarkAll, icon::Check, L"Mark all", L"Ctrl+A", 'A', ModCtrl, NotTyping | FilesOnly | InArc | InBin | InNet},
+    {cInvert, icon::Check, L"Invert marks", L"Ctrl+Shift+A", 'A', ModCtrl | ModShift, NotTyping | FilesOnly | InArc | InBin | InNet, 0},
+    {cSameType, icon::Check, L"Mark by pattern", L"Num +", VK_ADD, 0, NotTyping | FilesOnly | InArc | InBin | InNet},
     {cCopy, icon::Copy, L"Copy", L"Ctrl+C", 'C', ModCtrl, NotTyping | FilesOnly | InArc},
     {cCut, icon::Cut, L"Cut", L"Ctrl+X", 'X', ModCtrl, NotTyping | FilesOnly},
     {cPaste, icon::Paste, L"Paste", L"Ctrl+V", 'V', ModCtrl, NotTyping | FilesOnly},
-    {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly | InArc | InBin},
-    {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly | InArc},
-    {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly | InArc},
+    {cCopyPath, icon::Copy, L"Copy path", L"Ctrl+Shift+C", 'C', ModCtrl | ModShift, FilesOnly | InArc | InBin | InNet},
+    {cOpen, icon::Folder, L"Open", L"Enter", 0, 0, FilesOnly | InArc | InNet},
+    {cOpenTab, icon::OpenNew, L"Open folder in new tab", L"Ctrl+O", 'O', ModCtrl, FilesOnly | InArc | InNet},
     {cChooseApp, icon::App, L"Open with another app\u2026", nullptr, 0, 0, FilesOnly},
     {cOpenWith, icon::App, L"Open with its app, also what Dirk can show itself", L"Shift+Enter", VK_RETURN, ModShift, NotTyping | FilesOnly | InArc},
     {cUnpack, icon::Zip, L"Unpack into a folder next to it", L"Alt+E", 'E', ModAlt, FilesOnly | InArc},
@@ -216,20 +219,20 @@ static const CmdInfo kCmds[] = {
     {cSizes, icon::Speed, L"Calculate folder sizes", L"Ctrl+Shift+S", 'S', ModCtrl | ModShift, FilesOnly},
     {cHidden, icon::Eye, L"Show hidden files", L"Ctrl+H", 'H', ModCtrl, Always},
     {cIgnored, icon::Eye, L"Show files ignored by git", L"Ctrl+I", 'I', ModCtrl, NeedsGit},
-    {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly | InArc | InBin},
-    {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly | InArc | InBin},
-    {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly | InArc | InBin},
-    {cGroup, icon::Layers, L"Toggle groups, by what the list is sorted by", L"Ctrl+Shift+G", 'G', ModCtrl | ModShift, FilesOnly | InArc | InBin},
-    {cGroupDate, icon::Layers, L"Group by date", nullptr, 0, 0, FilesOnly | InArc | InBin},
-    {cGroupType, icon::Layers, L"Group by type", nullptr, 0, 0, FilesOnly | InArc | InBin},
-    {cGroupSize, icon::Layers, L"Group by size", nullptr, 0, 0, FilesOnly | InArc | InBin},
-    {cSortName, icon::List, L"Sort by name", nullptr, 0, 0, FilesOnly | InArc | InBin},
-    {cSortDate, icon::List, L"Sort by date", nullptr, 0, 0, FilesOnly | InArc | InBin},
-    {cSortType, icon::List, L"Sort by type", nullptr, 0, 0, FilesOnly | InArc | InBin},
-    {cSortSize, icon::List, L"Sort by size", nullptr, 0, 0, FilesOnly | InArc | InBin},
+    {cGrid, icon::Grid, L"Toggle thumbnails", L"Alt+G", 'G', ModAlt, FilesOnly | InArc | InBin | InNet},
+    {cBigger, icon::ZoomIn, L"Larger items", L"Ctrl+Up", VK_UP, ModCtrl, FilesOnly | InArc | InBin | InNet},
+    {cSmaller, icon::ZoomOut, L"Smaller items", L"Ctrl+Down", VK_DOWN, ModCtrl, FilesOnly | InArc | InBin | InNet},
+    {cGroup, icon::Layers, L"Toggle groups, by what the list is sorted by", L"Ctrl+Shift+G", 'G', ModCtrl | ModShift, FilesOnly | InArc | InBin | InNet},
+    {cGroupDate, icon::Layers, L"Group by date", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
+    {cGroupType, icon::Layers, L"Group by type", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
+    {cGroupSize, icon::Layers, L"Group by size", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
+    {cSortName, icon::List, L"Sort by name", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
+    {cSortDate, icon::List, L"Sort by date", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
+    {cSortType, icon::List, L"Sort by type", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
+    {cSortSize, icon::List, L"Sort by size", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
     {cViewBelow, icon::Folder, L"Use this view in subfolders too", nullptr, 0, 0, FilesOnly},
     {cViewNormal, icon::Folder, L"Use this view for all other folders", nullptr, 0, 0, FilesOnly},
-    {cViewForget, icon::Undo, L"Back to the normal view", nullptr, 0, 0, FilesOnly | InArc | InBin},
+    {cViewForget, icon::Undo, L"Back to the normal view", nullptr, 0, 0, FilesOnly | InArc | InBin | InNet},
     {cSidebar, icon::Sidebar, L"Toggle sidebar", L"Ctrl+B", 'B', ModCtrl, Always},
     {cFBar, icon::List, L"Toggle shortcut bar", nullptr, 0, 0, Always},
     {cPerf, icon::Speed, L"Toggle performance readout", L"Ctrl+Shift+I", 'I', ModCtrl | ModShift, Always},
@@ -258,6 +261,8 @@ static const CmdInfo kCmds[] = {
     {cRestore, icon::Undo, L"Restore from the Recycle Bin", L"Enter", 0, 0, BinOnly},
     {cEmptyBin, icon::Delete, L"Empty the Recycle Bin", nullptr, 0, 0, BinOnly},
     {cEject, icon::Eject, L"Eject this drive", nullptr, 0, 0, FilesOnly | InArc},
+    {cNetwork, icon::Network, L"Open the network: computers and what they share", nullptr, 0, 0, Always},
+    {cSignIn, icon::Lock, L"Sign in to this server\u2026", nullptr, 0, 0, FilesOnly | InNet},
     {cMillion, icon::Speed, L"Open million-row table", nullptr, 0, 0, Always},
     {cGallery, icon::Palette, L"Open component gallery", nullptr, 0, 0, Always},
 };
@@ -272,15 +277,17 @@ static void Exec(Ui& ui, Cmd c);
 static Tab& Cur(Pane* p = nullptr) { if (!p) p = g_focus; return *p->tabs[p->active]; }
 static bool InBinTab(const Tab& t) { return t.kind == Kind::Files && IsBin(t.path); }
 static bool IsList(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::Files && !InBinTab(Cur(p)); }
-static bool IsFiles(Pane* p) { return IsList(p) && !Cur(p).arc; }      // a real folder, which things can be put in
-static bool NotInArc(const CmdInfo& c, const Tab& t) { return t.arc && t.kind == Kind::Files && c.when & FilesOnly && !(c.when & InArc); }
+static bool IsFiles(Pane* p) { return IsList(p) && !Cur(p).arc && !Cur(p).net; }      // a real folder, which things can be put in
+static bool NotHere(const CmdInfo& c, const Tab& t) { return t.kind == Kind::Files && c.when & FilesOnly && ((t.arc && !(c.when & InArc)) || (t.net && !(c.when & InNet))); }
+static bool ServerOf(const wchar_t* path, wchar_t (&out)[80]);
 static Standard g_standard;             // as last read
 static bool Allowed(const CmdInfo& c, const Tab& t) {
     if (c.id == cStandard) return g_standard != Standard::Yes;
     if (c.id == cNotStandard) return g_standard != Standard::No;
     bool bin = InBinTab(t);
     if (c.when & BinOnly) return bin;
-    if (NotInArc(c, t)) return false;
+    if (NotHere(c, t)) return false;
+    if (wchar_t server[80]; c.id == cSignIn && !(t.kind == Kind::Files && ServerOf(t.path, server))) return false;
     if (c.when & NeedsGit && !HasGit()) return false;
     if (c.id == cMarkExtras && !t.dupes) return false;
     if (c.id == cEject && !IsLoose(t.path)) return false;
@@ -305,11 +312,15 @@ static void SetFocus(Ui& ui, Pane* p) {
     ui.Focus(0);
 }
 
+// What a path is called where there is no room for all of it.
+static const wchar_t* LeafOf(const wchar_t* path) {
+    const wchar_t* s = wcsrchr(path, L'\\');
+    return s && s[1] ? s + 1 : wcscmp(path, kNet) ? path : L"Network";
+}
 static void SetTitle(Tab& t) {
     if (t.kind == Kind::Million) { wcscpy_s(t.title, L"1,000,000 rows"); return; }
     if (t.kind == Kind::Gallery) { wcscpy_s(t.title, L"Components"); return; }
-    const wchar_t* s = wcsrchr(t.path, L'\\');
-    wcsncpy_s(t.title, s && s[1] ? s + 1 : t.path, _TRUNCATE);
+    wcsncpy_s(t.title, LeafOf(t.path), _TRUNCATE);
 }
 
 static void Unwatch(Tab& t) {
@@ -644,6 +655,10 @@ static void RememberView(Tab& t) {
 }
 
 static void CloseTool();
+static void KnowServers() {
+    for (wchar_t* b : g_bookmarks) KnowServer(b);
+    for (Place& p : g_places) KnowServer(p.share);
+}
 static void Go(Ui& ui, Tab& t, const wchar_t* path) {
     wchar_t p[kMaxPath];
     wcsncpy_s(p, path, _TRUNCATE);      // path may point into t
@@ -651,7 +666,10 @@ static void Go(Ui& ui, Tab& t, const wchar_t* path) {
     ClearMarksOf(t);
     wcscpy_s(t.path, p);
     UseView(t);
-    t.arc = IsBin(p) ? 0 : ArchiveAt(p);
+    t.net = IsNet(p);
+    t.arc = IsBin(p) || t.net ? 0 : ArchiveAt(p, !OnNetwork(p));        // a server may not answer. If the name says so it is taken for one until the list is there
+    t.went = true;
+    if (t.net && !p[2]) KnowServers();
     t.kind = Kind::Files;
     t.scroll = {};
     t.cursor = t.anchor = -1;
@@ -678,15 +696,17 @@ static void History(Ui& ui, Tab& t, Arr<wchar_t*>& from, Arr<wchar_t*>& to) {
     wchar_t* p = from[--from.n];
     to.Push(_wcsdup(t.path));
     Go(ui, t, p);
+    t.went = false;
     free(p);
 }
 static bool ParentOf(const wchar_t* path, wchar_t (&out)[kMaxPath]) {
+    if (IsNet(path)) { wcscpy_s(out, kNet); return path[2]; }        // all computers are above each server
     wcscpy_s(out, path);
     size_t n = wcslen(out);
     if (n <= 3) return false;
     if (out[n - 1] == '\\') out[--n] = 0;
     wchar_t* s = wcsrchr(out, L'\\');
-    if (!s || s == out || (out[0] == '\\' && s - out < 3)) return false;
+    if (!s || s == out) return false;
     s[s == out + 2 ? 1 : 0] = 0;        // keep the slash in "C:\"
     return true;
 }
@@ -881,7 +901,7 @@ static void WatchFolders(bool again = false) {
     int n = 0, an = 0;
     u64 now = 1, now_all = 1;
     for (Pane* p : g_panes) for (Tab* t : p->tabs) {
-        if (t->kind != Kind::Files || t->arc || IsBin(t->path)) continue;
+        if (t->kind != Kind::Files || t->arc || t->net || IsBin(t->path)) continue;
         if (an < 64) { all[an++] = t->path; now_all = now_all * 31 + HashName(t->path); }
         if (t == &Cur(p) && n < 2) { shown[n++] = t->path; now = now * 31 + HashName(t->path); }
     }
@@ -993,6 +1013,72 @@ static void OnPacked(Ui& ui, PackedMsg* m) {
     if (Launch(ui, m->file, nullptr)) ui.Toast(L"Opened a copy. Changes to it don't go back into the archive", icon::Info);
 }
 
+// The server that a path leads to, also through a drive with a letter. False if it isn't on the network.
+static const Place* DriveOf(const wchar_t* path) {
+    if (path[0] && path[1] == ':') for (Place& p : g_places) if (p.drive && FoldCase(p.path[0]) == FoldCase(path[0])) return &p;
+    return nullptr;
+}
+static bool ServerOf(const wchar_t* path, wchar_t (&out)[80]) {
+    if (const Place* p = DriveOf(path)) path = p->share;
+    if (path[0] != '\\' || path[1] != '\\' || !path[2]) return false;
+    Fmt(out, L"%.*s", (int)Min(wcscspn(path + 2, L"\\"), (size_t)79), path + 2);
+    return true;
+}
+static bool SameServer(const wchar_t* a, const wchar_t* b) {
+    wchar_t x[80], y[80];
+    return ServerOf(a, x) && ServerOf(b, y) && !Icmp(x, y);
+}
+// Whether it is a server, one of its shares or a whole drive. There, not being let in means that a name is missing. Further
+// down it is more likely that this folder is not for this user.
+static bool AtTop(const wchar_t* path) { size_t n = wcslen(path); return IsNet(path) || TopLength(path, n) == n; }
+
+// Signing in. The password is only ever tried once: servers lock accounts after a few wrong ones.
+static struct { bool wanted, open, tried, busy; unsigned long why; wchar_t path[kMaxPath]; } g_sign;      // busy: waiting for the answer about path
+static wchar_t g_user_text[256];
+static TextBuf g_user{g_user_text, 256};
+static bool g_sign_keep;
+static void AskSign(Ui& ui, const wchar_t* path, unsigned long why, bool tried) {
+    if (g_sign.busy || g_sign.open) return;
+    g_sign.wanted = true;
+    g_sign.tried = tried;
+    g_sign.why = why;
+    wcscpy_s(g_sign.path, path);
+    ui.Redraw();
+}
+static void OnSigned(Ui& ui, SignedMsg* m) {
+    wchar_t s[80], b[200], why[200];
+    g_sign.busy = false;
+    ServerOf(m->path, s);
+    NetWhy w = WhyNet(m->error);
+    if (!m->error) {
+        ui.Toast(m->forgot ? L"Signed in, but Windows is not allowed to remember it here" : Fmt(b, L"Signed in to %s", s), m->forgot ? icon::Info : icon::Check);
+        ReadDrives(true);
+    }
+    else if ((w == NetWhy::SignIn || w == NetWhy::Conflict) && SameServer(m->path, Cur().path)) AskSign(ui, m->path, m->error, true);
+    else {
+        Str r = Reason((long)m->error, why);
+        ui.Toast(Fmt(b, L"Could not sign in to %s. %.*s", s, Min((int)r.size(), 100), r.data()), icon::Info);
+    }
+    for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && SameServer(m->path, t->path)) Load(ui, *t);
+}
+static Str SignText(const wchar_t* server, wchar_t (&b)[200]) {
+    switch (g_sign.why) {
+    case 0: return L"With a name that this server knows.";
+    case ERROR_ACCESS_DENIED: case ERROR_NETWORK_ACCESS_DENIED: return g_sign.tried ? L"It knows that name, but gives it no access here. Another one may have it." : L"The name you use now has no access here. Type one that has.";
+    case ERROR_SMB_GUEST_LOGON_BLOCKED: return L"It lets anyone in, which Windows doesn't allow any more. Type a name it knows.";
+    case ERROR_LOGON_FAILURE: case ERROR_INVALID_PASSWORD: case ERROR_BAD_USERNAME: case ERROR_NO_SUCH_USER:
+        return g_sign.tried ? Fmt(b, L"Wrong name or password. For an account of the server itself, type %.30s\\name.", server) : Str{L"It doesn't know your name or password. Type one that it does."};
+    case ERROR_ACCOUNT_RESTRICTION: return L"Accounts without a password can't be used over a network.";
+    case ERROR_PASSWORD_EXPIRED: case ERROR_PASSWORD_MUST_CHANGE: return L"The password of that account has expired. It has to be changed first.";
+    case ERROR_ACCOUNT_DISABLED: case ERROR_ACCOUNT_EXPIRED: return L"That account is turned off.";
+    case ERROR_ACCOUNT_LOCKED_OUT: return L"That account is locked for a while, after too many wrong passwords.";
+    case ERROR_NO_LOGON_SERVERS: return L"Nobody could check that name. Is this PC on the network of your company?";
+    case ERROR_SESSION_CREDENTIAL_CONFLICT: return L"Windows uses another name there now. Close what is open from it, then try again.";
+    }
+    Str r = Reason((long)g_sign.why, b);
+    return r;
+}
+
 static void OnListing(Ui& ui, Listing* l) {
     if (!l->tab) {
         Listing*& slot = l->gen & 0x80000000 ? g_peek : g_go_list;
@@ -1016,6 +1102,12 @@ static void OnListing(Ui& ui, Listing* l) {
     u64 at = 0;
     int row = t->cursor;
     bool same = t->list && !wcscmp(t->list->path, l->path) && t->list->flat == l->flat;
+    if (same && l->more && t->list->items.n) {      // those found the last time stay until the new list is complete
+        t->list->more = true;
+        t->loading = false;
+        FreeMsg(l);
+        return;
+    }
     if (same) {
         for (Entry& e : t->list->items) if (e.marked) marks.Push(HashItem(*t->list, e));
         if (Entry* e = At(*t, t->cursor)) at = HashItem(*t->list, *e);
@@ -1024,7 +1116,14 @@ static void OnListing(Ui& ui, Listing* l) {
     if (marks.n) for (Entry& e : l->items) e.marked = HasHash(marks, HashItem(*l, e)) && (g_ignored || !e.ignored);
     marks.Free();
     if (!l->flat) FillSizes(*l, t->batch != nullptr);
-    if (!l->bin && !l->archive) MarkGit(*l);
+    if (!l->bin && !l->archive && l->net == NetList::No) MarkGit(*l);
+    t->arc = l->at;
+    if (!l->error) {
+        KnowServer(l->path);
+        if (const Place* p = DriveOf(l->path); p && p->off) ReadDrives(true);     // Windows has connected it for us
+    }
+    else if (t == &Cur() && t->went && WhyNet(l->error) == NetWhy::SignIn && AtTop(l->path)) AskSign(ui, l->path, l->error, false);
+    t->went = false;
     if (l->archive && t->search) { l->search = true; t->scanned = l->items.n; }
     if (t == &Cur() && ((ArcError)l->arc == ArcError::Wrong || ((ArcError)l->arc == ArcError::Password && !same))) AskWord(ui, l->locked.data, (ArcError)l->arc == ArcError::Wrong, After::List);
     if (same) WatchFolders(true);
@@ -1105,7 +1204,8 @@ static void OnSearch(Ui& ui, SearchMsg* m) {
 }
 
 static void SetDrives(const DriveInfo* d, int n);
-static u32 DriveMask() { u32 m = 0; for (Place& p : g_places) if (p.drive) m |= 1u << (FoldCase(p.path[0]) - 'a'); return m; }
+static void SetClouds(const wchar_t (*paths)[260], int n);
+static u32 DriveMask() { u32 m = 0; for (Place& p : g_places) if (p.drive && !p.off) m |= 1u << (FoldCase(p.path[0]) - 'a'); return m; }
 
 static void OnSync(Ui& ui, SyncMsg* m);
 static void OnSpace(Ui& ui, SpaceMsg* m);
@@ -1150,12 +1250,19 @@ static void OnPost(Ui& ui, void* msg) {
     case MsgKind::Drives: {
         u32 was = DriveMask();
         SetDrives(((DrivesMsg*)m)->drives, ((DrivesMsg*)m)->n);
+        SetClouds(((DrivesMsg*)m)->cloud, ((DrivesMsg*)m)->clouds);
         // Tabs on a drive that came or went look again.
         u32 changed = was ^ DriveMask();
         for (Pane* p : g_panes) for (Tab* t : p->tabs)
             if (t->kind == Kind::Files && t->path[1] == ':' && changed >> ((FoldCase(t->path[0]) - 'a') & 31) & 1) { EndBatch(*t); t->changed_at = ui.time - 1; }
         break;
     }
+    case MsgKind::DriveSpace: {
+        DriveSpaceMsg* s = (DriveSpaceMsg*)m;
+        for (Place& p : g_places) if (p.net && !p.off && p.path[0] == s->letter) { p.total = s->total; p.free_bytes = s->free; p.used = s->used; }
+        break;
+    }
+    case MsgKind::Signed: OnSigned(ui, (SignedMsg*)m); break;
     case MsgKind::Eject: {
         EjectMsg* x = (EjectMsg*)m;
         wchar_t b[120];
@@ -1211,6 +1318,7 @@ static void OnPost(Ui& ui, void* msg) {
         else if (d->odd) ui.Toast(Fmt(b, L"%d %s packed in a way that can't be read here. The rest was copied", d->odd, d->odd == 1 ? L"file is" : L"files are"), icon::Info);
         else if (d->lost) ui.Toast(Fmt(b, L"%s %d %s, but %d %s inside could not be kept", d->turn == Turn::First ? done[(int)d->op] : L"Finished", d->count, noun, d->lost, d->lost == 1 ? L"link" : L"links"), icon::Info);
         else if (d->kept) ui.Toast(Fmt(b, L"%d %s could not be %s", d->kept, d->kept == 1 ? L"item" : L"items", d->op == Op::Move ? L"moved completely, so the originals are still there" : d->op == Op::Erase || d->op == Op::Delete ? L"deleted" : d->op == Op::Restore ? L"restored" : d->op == Op::RenameAll ? L"renamed" : L"replaced"), icon::Info);
+        else if (d->stale) ui.Toast(Fmt(b, L"%s %d %s, but some kept the permissions of the old folder", d->turn == Turn::First ? done[(int)d->op] : L"Put back", d->count, noun), icon::Info);
         else if (d->turn == Turn::First && d->gone) ui.Toast(Fmt(b, L"%d %s no longer there", d->gone, d->gone == 1 ? L"item was" : L"items were"), icon::Info);
         else if (d->here && !steps) ui.Toast(L"Already in that folder", icon::Info);
         else if (d->turn == Turn::First && !steps && !d->hr && (d->op == Op::Copy || d->op == Op::Move || d->op == Op::Sync) && !replaced) ui.Toast(L"Nothing was changed", icon::Info);
@@ -1265,20 +1373,49 @@ static void AddPlace(const wchar_t* name, const KNOWNFOLDERID& id, wchar_t icon)
 
 static void SetDrives(const DriveInfo* d, int n) {
     int keep = 0;
-    for (Place& p : g_places) if (!p.drive) g_places[keep++] = p;
+    Arr<Place> was;
+    for (Place& p : g_places) if (!p.drive) g_places[keep++] = p; else if (p.net) was.Push(p);
     g_places.n = keep;
     for (int i = 0; i < n; i++) {
         Place p{};
-        if (d[i].loose && d[i].label[0]) Fmt(p.name, L"%c: %s", d[i].letter, d[i].label);       // the letter first: long names are cut off
+        const wchar_t* share = wcsrchr(d[i].share, L'\\');
+        bool google = wcsstr(d[i].label, L"Google Drive");       // a drive of its own, unless told to keep a copy of everything
+        if (d[i].net && share && share[1]) Fmt(p.name, L"%c: %.40s", d[i].letter, share + 1);
+        else if (google) wcscpy_s(p.name, d[i].label);
+        else if (d[i].loose && d[i].label[0]) Fmt(p.name, L"%c: %s", d[i].letter, d[i].label);       // the letter first: long names are cut off
         else Fmt(p.name, L"Drive %c:", d[i].letter);
         Fmt(p.path, L"%c:\\", d[i].letter);
-        p.icon = icon::Drive;
+        p.icon = google ? icon::Cloud : icon::Drive;
         p.used = d[i].used;
         p.free_bytes = d[i].free;
         p.total = d[i].total;
         p.drive = true;
         p.loose = d[i].loose;
+        p.locked = d[i].locked;
+        p.net = d[i].net;
+        p.off = d[i].off;
+        wcscpy_s(p.share, d[i].share);
+        // How full it is follows once the server has said so. Until then it is as it was.
+        for (Place& w : was) if (p.net && !p.off && w.path[0] == p.path[0] && !Icmp(w.share, p.share)) { p.total = w.total; p.free_bytes = w.free_bytes; p.used = w.used; }
         g_places.Push(p);
+    }
+    was.Free();
+}
+
+static void SetClouds(const wchar_t (*paths)[260], int n) {
+    int had = 0, at = 0;
+    bool same = true;
+    for (Place& p : g_places) if (p.cloud) { same = same && had < n && !wcscmp(p.path, paths[had]); had++; }
+    if (same && had == n) return;
+    for (int i = g_places.n; i--;) if (g_places[i].cloud) g_places.Remove(i);
+    while (at < g_places.n && wcscmp(g_places[at].path, kBin)) at++;
+    for (int i = 0; i < n; i++) {
+        Place p{};
+        wcsncpy_s(p.name, wcsrchr(paths[i], L'\\') + 1, _TRUNCATE);
+        wcscpy_s(p.path, paths[i]);
+        p.icon = icon::Cloud;
+        p.cloud = true;
+        g_places.Insert(at + i, p);
     }
 }
 
@@ -1295,6 +1432,13 @@ static void FindPlaces() {
     wcscpy_s(bin.path, kBin);
     bin.icon = icon::Delete;
     g_places.Push(bin);
+    Place net{};
+    wcscpy_s(net.name, L"Network");
+    wcscpy_s(net.path, kNet);
+    net.icon = icon::Network;
+    g_places.Push(net);
+    wchar_t clouds[kClouds][260];
+    SetClouds(clouds, CloudFolders(clouds));
     DriveInfo d[26];
     SetDrives(d, FixedDrives(d));       // the others follow from another thread: they may take a while to answer
 }
@@ -1302,6 +1446,7 @@ static void FindPlaces() {
 // --------------------------------------------------------------------- icons
 struct Look { wchar_t icon; u32 color; };
 static Look LookFor(const Listing& l, const Entry& e) {
+    if (l.net == NetList::Computers) return {icon::Pc, 0x7F9BB8};
     if (e.dir) return {icon::Folder, 0xE5B454};
     static const struct { const wchar_t* exts; Look look; } table[] = {
         {L" png jpg jpeg gif bmp webp svg ico tif tiff heic psd ", {icon::Photo, 0x4FB6A8}},
@@ -1327,6 +1472,7 @@ static Look LookFor(const Listing& l, const Entry& e) {
 }
 
 static Str TypeName(const Listing& l, const Entry& e, wchar_t (&buf)[32]) {
+    if (l.net != NetList::No) return l.net == NetList::Shares ? L"Share" : L"Computer";
     if (e.dir) return L"Folder";
     Str x = l.Ext(e);
     if (x.empty() || x.size() > 10) return L"File";
@@ -1348,14 +1494,17 @@ static void FileIcon(Ui& ui, Rect r, const Listing& l, const Entry& e, int size,
     u64 key;
     wchar_t low[4] = {};
     if (x.size() == 3) for (int i = 0; i < 3; i++) low[i] = FoldCase(x[i]);
-    bool own = !l.archive && (e.special || (!e.dir && low[0] && wcsstr(L"exe lnk ico url msi", low)));
-    if (own) key = HashName(l.path) * 31 + HashName(l.Name(e)) + e.time;
+    const wchar_t* kind = l.net == NetList::Computers ? L"?!p" : l.net == NetList::Shares ? L"?!s" : nullptr;
+    bool own = !l.archive && !e.cloud && (e.special || (!e.dir && low[0] && wcsstr(L"exe lnk ico url msi", low)));
+    if (kind) key = HashName(kind);
+    else if (own) key = HashName(l.path) * 31 + HashName(l.Name(e)) + e.time;
     else key = e.dir ? 0xD12 : HashName(x) + 0xF11E;
     key = key * 1024 + px;
     Img s = ui.Image(r, key, 0, alpha);
     if (s == Img::Missing) {
         wchar_t p[kMaxPath];
-        if (!l.archive) RealPath(l, e, p);
+        if (kind) wcscpy_s(p, kind);
+        else if (!l.archive && !e.cloud) RealPath(l, e, p);         // for an icon, Windows would download it
         else if (e.dir) wcscpy_s(p, L"?");
         else Fmt(p, x.empty() ? L"?file%.*s" : L"?file.%.*s", (int)x.size(), x.data());
         RequestImage(key, p, px, false);
@@ -1386,10 +1535,20 @@ static bool Thumb(Ui& ui, Rect r, const Listing& l, const Entry& e, int size, fl
     return s == Img::Ready;
 }
 
+// For a folder on a server it is the usual one for its kind. Finding out its own would hold up all others if the server doesn't answer.
+static const wchar_t* IconOf(const wchar_t* path) {
+    if (const Place* p = DriveOf(path); p && p->off) return L"?!x";
+    if (!OnNetwork(path)) return path;
+    if (IsNet(path)) return path[2] ? L"?!p" : L"?!n";
+    size_t n = wcslen(path);
+    if (TopLength(path, n) == n) return path[1] == ':' ? L"?!d" : L"?!s";
+    return ArchiveAt(path, false) == (int)n ? L"?file.zip" : L"?";
+}
 static u64 PathIcon(Ui& ui, const wchar_t* path) {    // key only; the caller draws it
     return (HashName(path) + 0x9A7) * 1024 + (int)(16 * ui.scale + 0.5f);
 }
 static bool DrawPathIcon(Ui& ui, Rect r, const wchar_t* path) {
+    path = IconOf(path);
     u64 key = PathIcon(ui, path);
     Img s = ui.Image(r, key);
     if (s == Img::Missing) RequestImage(key, path, (int)(16 * ui.scale + 0.5f), false);
@@ -1401,6 +1560,7 @@ static bool Enterable(const Listing& l, const Entry& e, bool any = false) { retu
 static void Open(Ui& ui, Tab& t, int row, bool app = false) {     // app: the one for its type, and not here
     Entry* e = At(t, row);
     if (t.list && !e && ((ArcError)t.list->arc == ArcError::Password || (ArcError)t.list->arc == ArcError::Wrong)) AskWord(ui, t.list->locked.data, false, After::List);
+    if (wchar_t server[80]; t.list && !e && !Stale(t) && WhyNet(t.list->error) == NetWhy::SignIn && ServerOf(t.path, server)) AskSign(ui, t.path, t.list->error, false);
     if (!e || Stale(t)) return;
     if (t.list->bin) { Exec(ui, cRestore); return; }
     wchar_t p[kMaxPath];
@@ -1697,11 +1857,16 @@ static Str TidyPath(Str s, const wchar_t* from, wchar_t (&out)[kMaxPath]) {
     const wchar_t* at = p;
     if (!Nicmp(p, L"\\\\?\\UNC\\", 8)) { at = p + 6; p[6] = '\\'; }
     else if (!wcsncmp(p, L"\\\\?\\", 4)) at = p + 4;
-    if (!from || from[1] != ':') from = g_places[0].path;
+    if (!from || (from[1] != ':' && from[0] != '\\')) from = g_places[0].path;
     if (at[1] == ':' || (at[0] == '\\' && at[1] == '\\')) wcscpy_s(out, at);
-    else if (at[0] == '\\') _snwprintf_s(out, _TRUNCATE, L"%.2s%s", from, at);
+    else if (at[0] == '\\') {        // at the top of the drive or the share
+        size_t top = TopLength(from, wcslen(from));
+        if (from[top - 1] == '\\') top--;
+        _snwprintf_s(out, _TRUNCATE, L"%.*s%s", (int)top, from, at);
+    }
     else JoinPath(from, at, out);
     if (out[1] == ':' && !out[2]) wcscat_s(out, L"\\");
+    if (size_t many = wcsspn(out, L"\\"); many > 2) memmove(out + 2, out + many, (wcslen(out + many) + 1) * sizeof(wchar_t));       // \\server typed after the \\ of the network
     return out;
 }
 // The same, all of it: without ".." and without a slash at the end.
@@ -1712,6 +1877,7 @@ static bool TypedPath(Str s, const wchar_t* from, wchar_t (&out)[kMaxPath]) {
     if (!n || n >= kMaxPath || !wcsncmp(out, L"\\\\.\\", 4)) wcscpy_s(out, p);
     size_t len = wcslen(out);
     while (len > 3 && out[len - 1] == '\\') out[--len] = 0;
+    if (len > 1 && wcsspn(out, L"\\") == len) wcscpy_s(out, kNet);
     return true;
 }
 
@@ -2047,6 +2213,8 @@ static void Exec(Ui& ui, Cmd c) {
     case cMoveTo: AskOp(ui, t, Op::Move); break;
     case cDelete: if (bin) AskErase(ui, t, false); else AskOp(ui, t, Op::Delete); break;
     case cBin: if (t.kind == Kind::Files) { if (!bin) Navigate(ui, t, kBin); } else NewTab(ui, g_focus, Kind::Files, kBin); break;
+    case cNetwork: OpenPlace(ui, kNet); break;
+    case cSignIn: AskSign(ui, t.path, 0, false); break;
     case cRestore:
         g_op_paths.Clear();
         if ((g_op_count = BinTargets(t, g_op_paths, false)) != 0) { GiveOp(ui, Op::Restore, nullptr); ClearMarks(t); }
@@ -2057,7 +2225,7 @@ static void Exec(Ui& ui, Cmd c) {
     case cNewFile: FreshName(t, L"New file", L".txt"); g_txt = true; ui.OpenDialog(kNewFile, &g_edit, g_edit.len - 4); break;      // leave the extension alone
     case cContext: {
         ui.OpenMenu(kContext, CursorPlace(t));
-        if (!bin && !t.arc) WarmShellMenu(t.path, g_skip);
+        if (!bin && !t.arc && !t.net) WarmShellMenu(t.path, g_skip);
         break;
     }
     case cWinMenu: WindowsMenu(ui, !e, CursorPlace(t)); break;
@@ -2153,7 +2321,7 @@ static void Exec(Ui& ui, Cmd c) {
         break;
     case cNextTab: g_focus->active = (g_focus->active + 1) % g_focus->tabs.n; ui.Focus(0); break;
     case cPrevTab: g_focus->active = (g_focus->active + g_focus->tabs.n - 1) % g_focus->tabs.n; ui.Focus(0); break;
-    case cPath: g_edit.Set(t.path); t.editing_path = true; ui.Focus(PathId(t)); break;
+    case cPath: g_edit.Set(t.path); t.editing_path = true; ui.Focus(PathId(t), t.net && !t.path[2] ? g_edit.len : 0, -1); break;       // in the network a name is typed after it
     case cBack: History(ui, t, t.back, t.fwd); break;
     case cForward: History(ui, t, t.fwd, t.back); break;
     case cUp: GoUp(ui, t); break;
@@ -2169,7 +2337,7 @@ static void Exec(Ui& ui, Cmd c) {
         }
         break;
     case cFilter:
-        if (!ui.IsFocused(FilterId(t)) || bin) { ui.Focus(FilterId(t)); break; }
+        if (!ui.IsFocused(FilterId(t)) || bin || t.net) { ui.Focus(FilterId(t)); break; }
         [[fallthrough]];
     case cSearch:
         t.search = !t.search || (c == cSearch && !ui.IsFocused(FilterId(t)));
@@ -2367,7 +2535,7 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     r.CutRight(4);
 
     // The branch, how far it is from the one it follows, and how much has changed.
-    const GitMsg* git = InBinTab(t) || t.arc || t.editing_path ? nullptr : GitOf(t.path);
+    const GitMsg* git = InBinTab(t) || t.arc || t.net || t.editing_path ? nullptr : GitOf(t.path);
     if (git && git->branch[0] && r.W() > 220) {
         wchar_t b[160], ahead[24] = {}, behind[24] = {}, tip[200];
         if (git->ahead) Fmt(ahead, L" \u2191%d", git->ahead);
@@ -2411,6 +2579,8 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     struct Part { int start, end; };
     Part parts[64];
     int n = 0, len = (int)wcslen(t.path);
+    if (t.path[0] == '\\' && t.path[1] == '\\') parts[n++] = {0, 2};
+    auto text = [&](const Part& p) { return p.end == 2 && !p.start && n && t.path[0] == '\\' ? Str{L"Network"} : Str{t.path + p.start, size_t(p.end - p.start)}; };
     for (int i = 0; i < len && n < 64;) {
         while (i < len && t.path[i] == '\\') i++;
         int s = i;
@@ -2421,7 +2591,7 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     float need = 0;
     int first = n;
     while (first > 0) {     // drop leading parts until the rest fits
-        float w = ui.TextWidth({t.path + parts[first - 1].start, size_t(parts[first - 1].end - parts[first - 1].start)}, ts) + 25;
+        float w = ui.TextWidth(text(parts[first - 1]), ts) + 25;
         if (need + w > r.W() && first < n) break;
         need += w;
         first--;
@@ -2429,7 +2599,7 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     ui.PushId(0xB4EA);
     int go = -1;
     for (int i = first; i < n; i++) {
-        Str s{t.path + parts[i].start, size_t(parts[i].end - parts[i].start)};
+        Str s = text(parts[i]);
         Rect b = r.CutLeft(Min(ui.TextWidth(s, ts) + 13, r.W()));
         Signal sig = ui.Interact(ui.MakeId((u64)i), b);
         if (sig.hot) ui.Fill(b, sig.held ? th.press : th.hover, 3);
@@ -2464,7 +2634,8 @@ static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_
     if (cursor) ui.Box(row, Fade(th.accent, th.dark ? 0.42f : 0.28f), th.accent, 0);     // like the cursor in a list
     else if (here) ui.Fill(row, th.selection);
     else if (s.hot) ui.Fill(row, s.held ? th.press : th.hover);
-    if (g_dropping && row.Contains(ui.mouse)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
+    if (g_dropping && row.Contains(ui.mouse) && !IsNet(path)) { wcscpy_s(g_drag.target, path); g_drag.hl = row; }
+    if (drive && drive->net) ui.Tooltip(s, ui.MakeId(id), drive->share);
     if (loose) {
         bool over = button.Contains(ui.mouse);
         wchar_t tip[40];
@@ -2486,12 +2657,13 @@ static void PlaceRow(Ui& ui, Rect row, u64 id, const wchar_t* name, const wchar_
         wchar_t sz[32], txt[48];
         bool full = loose && !drive->free_bytes;        // a disc: nothing is ever free, so that says little
         Str f = FormatSize(full ? drive->total : drive->free_bytes, sz);
-        Rect top{in.x0, row.y0 + 2, in.x1, row.y1 - 8};
-        Str space = Fmt(txt, full ? L"%.*s" : L"%.*s free", (int)f.size(), f.data());
+        bool known = drive->total && !drive->off;
+        Rect top{in.x0, row.y0 + (known ? 2 : 0), in.x1, row.y1 - (known ? 8 : 0)};
+        Str space = drive->off ? L"not connected" : drive->locked ? L"locked" : !known ? Str{} : Fmt(txt, full ? L"%.*s" : L"%.*s free", (int)f.size(), f.data());
         ui.Text(top, space, {Font::Text, 11}, th.faint, Align::Right);
         top.CutRight(ui.TextWidth(space, {Font::Text, 11}) + 6);
-        ui.Text(top, name, {Font::Text, 12}, th.text);
-        ui.Progress({in.x0, row.y1 - 8, in.x1, row.y1 - 5}, drive->used, full ? th.faint : drive->used > 0.9f ? th.danger : th.accent);
+        ui.Text(top, name, {Font::Text, 12}, drive->off ? th.muted : th.text);
+        if (known) ui.Progress({in.x0, row.y1 - 8, in.x1, row.y1 - 5}, drive->used, full ? th.faint : drive->used > 0.9f ? th.danger : th.accent);
     } else ui.Text(in, name, {Font::Text, 12}, here || s.hot ? th.text : Mix(th.muted, th.text, 0.5f));
     if (s.clicked) OpenPlace(ui, path);
     if (s.middle_clicked) NewTab(ui, g_focus, Kind::Files, path);
@@ -2551,8 +2723,8 @@ static void SidebarView(Ui& ui, Rect r) {
     if (g_open_marks) {
         if (!g_bookmarks.n) ui.Text(in.CutTop(24).Inset(30, 0), L"Ctrl+D adds this folder", {Font::Text, 11.5f}, th.faint);
         for (int i = 0; i < g_bookmarks.n; i++) {
-            const wchar_t *p = g_bookmarks[i], *s = wcsrchr(p, L'\\');
-            PlaceRow(ui, in.CutTop(24), 5000 + i, s && s[1] ? s + 1 : p, p, icon::Folder, nullptr, row++ == at);
+            const wchar_t* p = g_bookmarks[i];
+            PlaceRow(ui, in.CutTop(24), 5000 + i, LeafOf(p), p, IsNet(p) ? icon::Network : icon::Folder, nullptr, row++ == at);
         }
     }
     ui.Section(in.CutTop(26), L"Drives", icon::Drive, g_open_drives);
@@ -2586,7 +2758,7 @@ static void ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
         }
         if (s.double_clicked && !mods) { ClearMarks(t); g_open = {&t, i, false}; t.press = kOpened; }
     }
-    if (s.held && t.press != kOpened && !t.list->bin && !g_drag.from && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
+    if (s.held && t.press != kOpened && !t.list->bin && !t.net && !g_drag.from && fabsf(ui.mouse.x - ui.DragStart().x) + fabsf(ui.mouse.y - ui.DragStart().y) > 8) {
         Arr<wchar_t> paths;
         if (Targets(t, paths)) { g_drag.from = &t; if (t.arc) ui.DragFiles(paths, Fetch); else ui.DragFiles(paths); }
         else paths.Free();
@@ -2596,12 +2768,12 @@ static void ItemInput(Ui& ui, Tab& t, int i, const Signal& s, Rect r) {
     if (s.right_clicked) {
         if (!e.marked) ClearMarks(t);
         t.cursor = t.anchor = i;
-        if (mods & ModShift && !t.arc) WindowsMenu(ui, false, ui.mouse);
-        else { ui.OpenMenu(kContext, ui.mouse); if (!t.list->bin && !t.arc) WarmShellMenu(t.path, g_skip); }
+        if (mods & ModShift && !t.arc && !t.net) WindowsMenu(ui, false, ui.mouse);
+        else { ui.OpenMenu(kContext, ui.mouse); if (!t.list->bin && !t.arc && !t.net) WarmShellMenu(t.path, g_skip); }
     }
     if (t.list->bin) return;
     if (s.middle_clicked && Enterable(*t.list, e)) g_open = {&t, i, true};
-    if (g_dropping && !t.arc && !(g_drag.from == &t && (e.marked || t.cursor == i)) && r.Contains(ui.mouse)) {
+    if (g_dropping && !t.arc && t.list->net != NetList::Computers && !(g_drag.from == &t && (e.marked || t.cursor == i)) && r.Contains(ui.mouse)) {
         wchar_t p[kMaxPath];
         JoinPath(t.path, t.list->Name(e), p);
         if (e.dir || TakesFiles(p)) {
@@ -2697,6 +2869,7 @@ static void TwoLines(Ui& ui, Str n, float w, TextStyle st, Str& a, Str& b) {
     while (b.size() > 1 && b[0] == ' ') b = b.substr(1);
 }
 
+static bool NetMessage(Ui& ui, Rect r, Tab& t);
 static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
     const Theme& th = ui.theme;
     Id id = ui.MakeId(L"files");
@@ -2781,6 +2954,7 @@ static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
             Str mark;
             Color mark_color;
             if (GitMark((GitState)e.git, th, mark, mark_color)) ui.Text(name.CutRight(16), mark, {Font::Semibold, 11.5f}, mark_color, Align::Center);
+            if (e.cloud && !e.dir) ui.Icon(name.CutRight(18), icon::Cloud, 11.5f, i == t.cursor && focused ? th.text : th.muted);
             float dim = e.hidden || e.ignored ? 0.5f : 1.0f;
             FileIcon(ui, ic, *t.list, e, icon_size, dim);
             Color fg = e.marked ? Mix(th.accent, th.text, 0.45f) : th.text;
@@ -2844,6 +3018,7 @@ static void FilesView(Ui& ui, Rect r, Tab& t, bool focused) {
             Str mark;
             Color mark_color;
             if (GitMark((GitState)e.git, th, mark, mark_color)) ui.Text({cell.x1 - 20, cell.y0 + 4, cell.x1 - 4, cell.y0 + 20}, mark, {Font::Semibold, 12}, mark_color, Align::Center);
+            if (e.cloud && !e.dir) ui.Icon({cell.x0 + 4, cell.y0 + 4, cell.x0 + 20, cell.y0 + 20}, icon::Cloud, 13, th.muted);
             Rect pic = in.Center(Min(in.W(), tile), Min(in.H(), tile));
             if (!HasThumb(*t.list, e) || !Thumb(ui, pic, *t.list, e, (int)tile, dim)) FileIcon(ui, pic, *t.list, e, tile < 90 ? 48 : 64, dim);
             wchar_t buf[32];
@@ -2886,6 +3061,12 @@ message:
         ui.Empty(r, word || arc == ArcError::NoCrypt ? icon::Lock : icon::Zip, word ? L"This archive has a password" : ArcText(arc),
                    word ? L"Press Enter to type it." : arc == ArcError::NotOne || arc == ArcError::Odd || arc == ArcError::NoCrypt ? L"Go up, and Shift+Enter opens it with its own app." : L"What is in it can't be listed.");
     } else if (t.list->error) {
+        if (NetMessage(ui, r, t)) return;
+        if (t.list->error == (DWORD)FVE_E_LOCKED_VOLUME) {
+            wchar_t b[64];
+            ui.Empty(r, icon::Lock, Fmt(b, L"Drive %c: is locked with BitLocker", t.path[0]), L"Unlock it in File Explorer, then press F5 here.");
+            return;
+        }
         if (t.path[1] == ':' && !(DriveMask() >> ((FoldCase(t.path[0]) - 'a') & 31) & 1)) {
             wchar_t b[64];
             ui.Empty(r, icon::Drive, Fmt(b, L"Drive %c: is not connected", t.path[0]), L"This folder comes back when the drive does.");
@@ -2896,6 +3077,10 @@ message:
                    denied ? L"Run as an administrator, or pick another folder." : L"It may have been moved, renamed or deleted.");
     } else if (t.list->bin && !t.filter.len) ui.Empty(r, icon::Delete, L"The Recycle Bin is empty", L"What you delete can be restored from here.");
     else if (t.list->bin) ui.Empty(r, icon::Search, L"No matches", L"Press Esc to show everything in the Recycle Bin.");
+    else if (t.net && t.filter.len) ui.Empty(r, icon::Search, L"No matches", L"Press Esc to show everything.");
+    else if (t.net && t.list->more) ui.Empty(r, icon::Network, L"Looking for computers\u2026", L"Ctrl+L and a name goes straight to one.");
+    else if (t.net && !t.path[2]) ui.Empty(r, icon::Network, L"No computers show themselves here", L"Most can still be opened: Ctrl+L, and the name after \\\\.");
+    else if (t.net) ui.Empty(r, icon::Folder, L"Nothing is shared here for everyone to see", L"Hidden shares can be opened by name: Ctrl+L and the path.");
     else if (t.dupes && (t.job || t.unsorted)) ui.Empty(r, icon::Copy, L"Looking for duplicates\u2026", t.path);
     else if (t.dupes && !t.filter.len) ui.Empty(r, icon::Check, L"No duplicates", t.list->skipped ? L"Files ignored by git were left out. Ctrl+I includes them." : L"No two files here or below have the same content.");
     else if (t.job || t.unsorted) ui.Empty(r, icon::Search, L"Searching\u2026", t.path);
@@ -2908,6 +3093,29 @@ message:
     else if (t.filter.len) ui.Empty(r, icon::Search, L"No matches in this folder", L"Press Ctrl+F to search subfolders too.");
     else if (t.list->ignored) ui.Empty(r, icon::Folder, L"Git ignores everything in this folder", L"Press Ctrl+I to show it.");
     else ui.Empty(r, icon::Folder, L"This folder is empty", L"Press Ctrl+Shift+N to create a folder in it.");
+}
+
+// Why a folder on a server can't be shown, and what to do about it. False if that is no matter of the network.
+static bool NetMessage(Ui& ui, Rect r, Tab& t) {
+    wchar_t s[80], a[200], b[200];
+    if (!ServerOf(t.path, s)) return false;
+    if (g_sign.busy && SameServer(g_sign.path, t.path)) { ui.Empty(r, icon::Lock, Fmt(a, L"Signing in to %s\u2026", s), {}); return true; }
+    const Place* p = DriveOf(t.path);
+    switch (WhyNet(t.list->error)) {
+    case NetWhy::SignIn:
+        if (t.net) ui.Empty(r, icon::Lock, Fmt(a, L"%s doesn't let you in", s), L"Press Enter to sign in with another name.");
+        else ui.Empty(r, icon::Lock, p && !t.path[3] ? L"You don't have access to this drive" : AtTop(t.path) ? L"You don't have access to this share" : L"You don't have access to this folder", Fmt(b, L"Press Enter to sign in to %s with another name.", s));
+        return true;
+    case NetWhy::Conflict: ui.Empty(r, icon::Lock, Fmt(a, L"Windows uses another name on %s", s), L"Close what is open from there, then press F5."); return true;
+    case NetWhy::NoShare: ui.Empty(r, icon::Folder, Fmt(a, L"%s has no such share", s), p ? Str{p->share} : Str{L"Backspace shows those that it has."}); return true;
+    case NetWhy::NoNetwork: ui.Empty(r, icon::Network, L"This PC has no network connection", L"Press F5 to try again."); return true;
+    case NetWhy::NoAnswer: ui.Empty(r, icon::Network, Fmt(a, L"%s doesn't answer", s), p ? L"It may be off, or on another network. Press F5 to try again." : L"Is the name right, and is it on? Press F5 to try again."); return true;
+    default: break;
+    }
+    if (!t.net) return false;
+    Str why = Reason((long)t.list->error, b);
+    ui.Empty(r, icon::Network, Fmt(a, L"%s can't be opened", s), why);
+    return true;
 }
 
 static constexpr float kRow = 24;
@@ -3101,7 +3309,7 @@ static void Shortcuts(Ui& ui) {
     bool numpad = false;
     for (const CmdInfo& c : kCmds) {
         if (!c.vk || (typing && c.when & NotTyping)) continue;
-        if (NotInArc(c, Cur()) && !side && (ui.Key(c.vk, c.mods) || (c.vk2 && ui.Key(c.vk2, c.mods)))) { ui.Toast(L"That doesn't work inside an archive. Copy the files out first", icon::Info); continue; }
+        if (NotHere(c, Cur()) && !side && (ui.Key(c.vk, c.mods) || (c.vk2 && ui.Key(c.vk2, c.mods)))) { ui.Toast(Cur().net ? L"That only works inside a share. Open one first" : L"That doesn't work inside an archive. Copy the files out first", icon::Info); continue; }
         if (!Allowed(c, Cur()) || (side && !FromSidebar(c))) continue;
         if (!ui.Key(c.vk, c.mods) && !(c.vk2 && ui.Key(c.vk2, c.mods))) continue;
         numpad |= c.vk == VK_ADD;
@@ -3135,6 +3343,13 @@ static void Popups(Ui& ui) {
         MenuItem items[] = {{icon::Undo, L"Restore", L"Enter", false, !e}, {icon::Delete, L"Delete permanently", L"Del", false, !e}, {icon::Copy, L"Copy original path", L"Ctrl+Shift+C", false, !e},
                             {0, {}, {}, true}, {icon::Delete, L"Empty the Recycle Bin", {}, false, !t.list || !t.list->items.n}};
         static const Cmd cmds[] = {cRestore, cDelete, cCopyPath, cNone, cEmptyBin};
+        int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
+        if (pick >= 0) { Exec(ui, cmds[pick]); return; }
+    } else if (ui.IsOpen(kContext) && t.net) {
+        bool e = At(t, t.cursor), top = !t.path[2];
+        MenuItem items[] = {{icon::Folder, L"Open", L"Enter", false, !e}, {icon::OpenNew, L"Open in new tab", L"Ctrl+O", false, !e}, {icon::OpenNew, L"Open in other pane", L"Ctrl+Enter", false, !e}, {0, {}, {}, true},
+                            {icon::Copy, L"Copy path", L"Ctrl+Shift+C"}, {icon::Star, L"Bookmark this page", L"Ctrl+D"}, {icon::Refresh, L"Refresh", L"F5"}, {icon::Lock, L"Sign in to this server\u2026", {}, false, top}};
+        static const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cNone, cCopyPath, cBookmark, cRefresh, cSignIn};
         int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
         if (pick >= 0) { Exec(ui, cmds[pick]); return; }
     } else if (ui.IsOpen(kContext) && t.arc) {
@@ -3247,21 +3462,21 @@ static void Popups(Ui& ui) {
         };
         if (typed_path) {       // complete a path one folder at a time
             wchar_t dir[kMaxPath];
-            size_t n = Min(slash == 2 ? slash + 1 : slash, (size_t)kMaxPath - 1);
+            size_t n = Min(slash == 2 || (slash == 1 && q[0] == '\\') ? slash + 1 : slash, (size_t)kMaxPath - 1);        // C:\ and \\ keep it
             memcpy(dir, q.data(), n * sizeof(wchar_t));
             dir[n] = 0;
-            if (n && wcscmp(dir, g_go_dir)) { wcscpy_s(g_go_dir, dir); g_go_gen = (g_go_gen + 1) & 0x7FFFFFFF; g_go_since = ui.time; LoadListing(0, g_go_gen, dir); }
+            if (n && wcscmp(dir, g_go_dir)) { wcscpy_s(g_go_dir, dir); g_go_gen = (g_go_gen + 1) & 0x7FFFFFFF; g_go_since = ui.time; if (!wcscmp(dir, kNet)) KnowServers(); LoadListing(0, g_go_gen, dir); }
             Str rest = q.substr(slash + 1);
             wait = held.n && !(g_go_list && !wcscmp(g_go_list->path, dir)) && ui.time - g_go_since < 0.3;
             if (g_go_list && !wcscmp(g_go_list->path, dir))
                 for (int i : g_go_view) {
                     Entry& e = g_go_list->items[i];
-                    if (e.dir) add(g_go_list->Name(e), {}, icon::Folder, 0, rest);
+                    if (e.dir) add(g_go_list->Name(e), {}, g_go_list->net == NetList::Computers ? icon::Pc : icon::Folder, 0, rest);
                 }
         } else {
-            for (wchar_t* b : g_bookmarks) { const wchar_t* s = wcsrchr(b, L'\\'); add(s && s[1] ? s + 1 : b, b, icon::StarFill, 12, q); }
+            for (wchar_t* b : g_bookmarks) add(LeafOf(b), b, icon::StarFill, 12, q);
             for (Place& p : g_places) add(p.name, p.path, p.icon, 8, q);
-            for (wchar_t* r : g_recent) { const wchar_t* s = wcsrchr(r, L'\\'); add(s && s[1] ? s + 1 : r, r, icon::History, 4, q); }
+            for (wchar_t* r : g_recent) add(LeafOf(r), r, icon::History, 4, q);
             if (t.list && t.kind == Kind::Files && !q.empty() && !t.flat) for (int i : t.view) if (t.list->items[i].dir) add(t.list->Name(t.list->items[i]), {}, icon::Folder, 0, q);
         }
         Sort(hits.data, hits.n, [](const Hit& a, const Hit& b) { return a.score != b.score ? a.score > b.score : a.order < b.order; });
@@ -3411,6 +3626,33 @@ static void Popups(Ui& ui) {
         }
     }
 
+    if (g_sign.wanted && !SameServer(g_sign.path, t.path)) g_sign = {};       // no longer there
+    if (g_sign.wanted && !g_word.wanted && !ui.AnyOpen() && !ui.Typing()) {
+        g_word_buf.Set({});
+        ui.OpenSignIn(kSignIn, g_user, g_word_buf, true);
+        g_sign.wanted = false;
+        g_sign.open = true;
+    }
+    if (g_sign.open) {
+        wchar_t s[80] = L"", title[120], detail[200];
+        ServerOf(g_sign.path, s);
+        int a = ui.IsOpen(kSignIn) ? ui.SignIn(kSignIn, Fmt(title, L"Sign in to %s", s), SignText(s, detail), g_user, g_word_buf, g_sign_keep) : 0;
+        if (a >= 0) {
+            g_sign.open = false;
+            Str name = Trim(g_user.View());
+            if (a == 1 && name.empty()) AskSign(ui, g_sign.path, g_sign.why, g_sign.tried);
+            else if (a == 1) {
+                g_user.Set(name);
+                // What we watch there ourselves would keep the present name in use.
+                for (Pane* p : g_panes) for (Tab* x : p->tabs) if (x->kind == Kind::Files && SameServer(g_sign.path, x->path)) Unwatch(*x);
+                g_sign.busy = true;
+                SignIn(g_sign.path, g_user.data, g_word_buf.data, g_sign_keep);
+            }
+            SecureZeroMemory(g_word_text, sizeof g_word_text);
+            g_word_buf.Set({});
+        }
+    }
+
     // Whoever types another extension means that one: "notes.md" shouldn't become notes.md.txt.
     auto typed_ext = [] {
         int n = g_edit.len - 4;
@@ -3502,7 +3744,7 @@ static void Footer(Ui& ui, Rect r, Tab& t) {
         Rebuild(t, false, true);
         SyncSearch(ui, t);
     }
-    if (active && r.W() > 100 && !InBinTab(t)) {
+    if (active && r.W() > 100 && !InBinTab(t) && !t.net) {
         Rect c = r.CutLeft(84).Center(76, 17);
         Signal s = ui.Interact(FilterId(t) + 7, c);
         if (t.search || s.hot) ui.Fill(c, t.search ? th.selection : th.hover, 3);
@@ -3563,6 +3805,9 @@ static void Footer(Ui& ui, Rect r, Tab& t) {
     } else if (r.W() < 130) ui.Text(r, Fmt(b, L"%.*s %s", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items"), ts, th.faint, Align::Right);
     else if (t.loading && ui.time - t.load_started > 0.15) ui.Text(r, L"Reading\u2026", ts, th.muted, Align::Right);
     else if (t.batch) ui.Text(r, L"Adding up folders\u2026", ts, th.muted, Align::Right);
+    else if (g_sign.busy && SameServer(g_sign.path, t.path)) ui.Text(r, L"Signing in\u2026", ts, th.muted, Align::Right);
+    else if (t.list->more) ui.Text(r, L"Looking for more\u2026", ts, th.muted, Align::Right);
+    else if (t.net) ui.Text(r, Fmt(b, L"%.*s %s", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items"), ts, th.faint, Align::Right);
     else if (t.sizes_ms && !Icmp(t.size_root, t.path)) ui.Text(r, Fmt(b, L"%.*s %s, sizes in %.0f ms", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items", t.sizes_ms), ts, th.faint, Align::Right);
     else if (t.list->ignored && !t.list->flat) ui.Text(r, Fmt(b, L"%.*s %s, %d ignored by git", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items", t.list->ignored), ts, th.faint, Align::Right);
     else ui.Text(r, Fmt(b, L"%s%.*s %s in %.1f ms", t.list->truncated ? L"First " : L"", (int)n.size(), n.data(), t.view.n == 1 ? L"item" : L"items", t.list->ms), ts, th.faint, Align::Right);
@@ -3595,8 +3840,9 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     for (Tab* t : p->tabs) {
         u64 img = 0;
         if (t->kind == Kind::Files) {
-            img = PathIcon(ui, t->path);
-            if (ui.Image({}, img) == Img::Missing) RequestImage(img, t->path, (int)(16 * ui.scale + 0.5f), false);
+            const wchar_t* of = IconOf(t->path);
+            img = PathIcon(ui, of);
+            if (ui.Image({}, img) == Img::Missing) RequestImage(img, of, (int)(16 * ui.scale + 0.5f), false);
         }
         items.Push({t->id, t->title, t->kind == Kind::Files ? icon::Folder : t->kind == Kind::Million ? icon::Speed : icon::Palette, img});
     }
@@ -3868,7 +4114,8 @@ static void Inspector(Ui& ui, Rect r) {
         FreeMsg(g_peek); g_peek = nullptr;
         wchar_t p[kMaxPath];
         RealPath(*t.list, *e, p);
-        if (e->dir || arc) LoadListing(0, g_preview_gen | 0x80000000, p);
+        if (t.net) {}       // no contact with a server just because the cursor goes by
+        else if (e->dir || arc) LoadListing(0, g_preview_gen | 0x80000000, p);
         else if (!pic && !e->cloud) LoadPreview(g_preview_gen, p);
     }
     Rect info = r.CutBottom(82).Inset(12, 8);
@@ -3877,7 +4124,7 @@ static void Inspector(Ui& ui, Rect r) {
     Str sz = FormatSize(e->size, a);
     ui.Text(info.CutTop(20), name, {Font::Semibold, 12.5f}, th.text);
     if (arc && g_peek && !g_peek->arc) ui.Text(info.CutTop(18), Fmt(b, L"%.*s, %d %s", (int)sz.size(), sz.data(), g_peek_view.n, g_peek_view.n == 1 ? L"item" : L"items"), {Font::Text, 12}, th.muted);
-    else ui.Text(info.CutTop(18), e->dir ? (g_peek ? Fmt(b, L"Folder, %d %s", g_peek_view.n, g_peek_view.n == 1 ? L"item" : L"items") : Str{L"Folder"})
+    else ui.Text(info.CutTop(18), t.net ? TypeName(*t.list, *e, a) : e->dir ? (g_peek ? Fmt(b, L"Folder, %d %s", g_peek_view.n, g_peek_view.n == 1 ? L"item" : L"items") : Str{L"Folder"})
                                     : Fmt(b, L"%.*s", (int)sz.size(), sz.data()), {Font::Text, 12}, th.muted);
     ui.Text(info.CutTop(18), FormatTime(e->time, a), {Font::Text, 12}, th.muted);
 
@@ -3980,9 +4227,18 @@ static void OpBars(Ui& ui, Rect& all) {
             int sec = (int)(s.seconds * (1 - t) / t) + 1;
             if (sec < 60) Fmt(left, L"   %d s left", sec); else Fmt(left, L"   %d min left", (sec + 59) / 60);
         }
-        Str head = s.stopping ? Str{L"Stopping"} : s.op == Op::Pack && !s.of ? Str{L"Packing"} : !s.of ? Str{s.op == Op::Delete || s.op == Op::Erase ? L"Deleting" : L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.turn != Turn::First ? s.turn == Turn::Undo ? L"Undoing" : L"Redoing" : s.op == Op::Move ? L"Moving" : s.op == Op::Restore ? L"Restoring" : s.op == Op::Erase || s.op == Op::Delete ? L"Deleting" : s.op == Op::Pack ? L"Packing" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
+        Str head = s.stopping ? Str{L"Stopping"} : s.op == Op::Pack && !s.of ? Str{L"Packing"} : !s.of ? Str{s.op == Op::Delete || s.op == Op::Erase ? L"Deleting" : s.op == Op::Move ? L"Finishing" : L"Checking links"} : Fmt(b, L"%s %s of %s%s", s.turn != Turn::First ? s.turn == Turn::Undo ? L"Undoing" : L"Redoing" : s.op == Op::Move ? L"Moving" : s.op == Op::Restore ? L"Restoring" : s.op == Op::Erase || s.op == Op::Delete ? L"Deleting" : s.op == Op::Pack ? L"Packing" : L"Copying", FormatCount(s.files, a1).data(), FormatCount(s.of, a2).data(), s.scanning ? L"+" : L"");
         in.CutRight(8);
-        ui.Text(in.CutLeft(Min(230.0f, in.W() * 0.4f)), head, {}, th.text);
+        if (s.away && !s.stopping) {        // from the cloud: that is what it waits for
+            wchar_t z[32], d[64];
+            Str more = Fmt(d, L"%s to download", FormatSize(s.away, z).data());
+            float w = Min(ui.TextWidth(head) + 14, in.W() * 0.4f);
+            ui.Text(in.CutLeft(w), head, {}, th.text);
+            Rect c = in.CutLeft(Min(ui.TextWidth(more) + 36, in.W()));
+            ui.Icon(c.CutLeft(16), icon::Cloud, 12, th.accent);
+            c.CutLeft(6);
+            ui.Text(c, more, {}, th.muted);
+        } else ui.Text(in.CutLeft(Min(230.0f, in.W() * 0.4f)), head, {}, th.text);
         if (!s.total) ui.Progress(in.Center(in.W(), 4), t, th.accent);
         else if (s.of) {
             wchar_t c[200];
@@ -4137,6 +4393,7 @@ static void MakePanes(Ui& ui, wchar_t* at) {
         }
     }
     finish();
+    for (Pane* x : g_panes) for (Tab* t : x->tabs) t->went = false;      // nobody asked for them just now
 }
 
 static bool SettingsChanged();

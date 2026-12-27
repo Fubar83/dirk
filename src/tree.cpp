@@ -450,10 +450,9 @@ static DWORD WINAPI SpaceThread(void* ctx) {
         while (!s->cancel && NextItem(r, d)) {
             size_t n = wcslen(d.cFileName);
             bool link = d.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT && IsReparseTagNameSurrogate(d.dwReserved0);
-            constexpr DWORD away = 0x400000 /*RECALL_ON_DATA_ACCESS*/ | FILE_ATTRIBUTE_OFFLINE;
             SpaceNode x{};
             x.dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
-            if (link || (!x.dir && d.dwFileAttributes & away)) continue;    // takes no space here
+            if (link || (!x.dir && d.dwFileAttributes & kAway)) continue;    // takes no space here
             if (pn + n + 2 >= kMaxPath) { unread = true; continue; }
             x.up = dir.node;
             x.name = (u32)names.n;
@@ -529,9 +528,7 @@ SpaceJob* StartSpace(u32 id, const wchar_t* path) {
     s->refs = 1;
     s->pending = 1;
     s->dirs.Push({_wcsdup(L""), 0});
-    size_t n = wcslen(path);
-    bool unc = path[0] == '\\' && path[1] == '\\';
-    swprintf_s(s->root, L"%s%s%s", unc ? L"" : L"\\\\?\\", path, n && path[n - 1] == '\\' ? L"" : L"\\");
+    LongPath(path, s->root, ARRAYSIZE(s->root), true);
     AddThread(s);
     return s;
 }

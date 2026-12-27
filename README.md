@@ -1,6 +1,6 @@
 # Dirk
 
-A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 530 KB that needs nothing installed.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 570 KB that needs nothing installed.
 
 It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
 
@@ -154,6 +154,23 @@ Drives come and go in the sidebar by themselves. Those that can be taken out hav
 this app has open there first. They are not watched for changes, since that would keep other programs from ejecting them; they
 are read again when you come back to the window, or with F5. A mounted disc image is detached.
 
+**The network** is a place too. It lists the computers that Windows finds, and those you have been to or have a bookmark or drive for. Windows only
+finds others where network discovery is on, which it rarely is at work, but any computer can be opened by name: Ctrl+L and `\\server`, or
+`\\server\share`. A computer lists what it shares; hidden shares have to be typed. If a server doesn't let you in, Dirk asks for a name and
+password. It tries each password only once, since servers lock accounts after a few wrong ones. "Remember it on this PC" hands them to Windows, which
+keeps them with its other passwords (Credential Manager), so Explorer and other programs get in as well. Dirk keeps nothing itself.
+
+Drives of the network are among the other drives. One that Windows remembers but has not connected yet says so, and is connected when you open it.
+How much space is left shows up once the server has answered. Dirk doesn't give shares a drive letter; that is for Windows.
+
+**Cloud folders** of OneDrive, Dropbox and other apps that keep a folder in step with what they store are among the places by themselves, also
+several of one app. Google Drive is among the drives, or among the places if it is set to keep a copy of everything here. A small cloud marks
+files that are only online. Looking at a folder never downloads them: their pictures and previews are left out until they are here.
+
+Copying such files, or moving them out of the cloud folder, takes downloading them. The bar then says how much is still to come, and can stop
+it at any time. What is moved stays where it is until all of it has arrived, so nothing is lost if the connection is, or if the cloud app isn't
+running. Moves within the cloud folder download nothing.
+
 The Recycle Bin is a place like any other: it lists what was deleted, latest first, with the folder it came from, and can be
 filtered, sorted and marked. Enter restores, Del deletes for good after asking, and the button at the top right empties it. Only bins
 on fixed drives are shown.
@@ -185,7 +202,8 @@ and most USB sticks, or when a file is too big for it, they are gone for good, a
 Copies and moves are done by the app itself: several files at a time on an SSD or a network, one at a time on a hard disk. Counting
 goes on while the copying has already begun. Anything that takes longer than half a second shows a bar with a stop button. Names
 that are already taken do not hold up the rest; there is one question about all of them at the end. A move to another drive
-deletes the originals only once everything has arrived, and stopping it leaves them as they were. Closing the window does
+deletes the originals only once everything has arrived, and stopping it leaves them as they were. What is moved takes the
+permissions of its new folder, as in Explorer; those set on the file itself stay. Closing the window does
 not break off a copy: the program stays in the background until it is done, and skips names that are taken.
 
 Deleting, renaming and undo are done by the app itself too, without Windows' own progress and error windows. If a file is in use, it
@@ -259,7 +277,8 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `src/archive.cpp`, `src/seven.cpp` | Archives: reading them, 7z passwords and filters |
 | `src/inflate.cpp`, `src/ppmd.cpp` | Unpacking Deflate and PPMd |
 | `src/pack.inl`, `src/deflate.cpp` | Making zip files, packing with Deflate |
-| `src/drives.cpp` | Drives, eject, Recycle Bin |
+| `src/drives.cpp` | Drives, eject, cloud folders, Recycle Bin |
+| `src/net.cpp` | Computers, shares, network drives, signing in |
 | `src/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
 | `src/main.cpp` | Panes, tabs, commands |
 | `haft` | The UI library |

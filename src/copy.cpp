@@ -270,6 +270,13 @@ static bool RepairLink(const Copier& c, const wchar_t* p, bool folder) {
 // ------------------------------------------------------------------- workers
 static void Lock(Copier& c) { AcquireSRWLockExclusive((SRWLOCK*)&c.lock); }
 static void Unlock(Copier& c) { ReleaseSRWLockExclusive((SRWLOCK*)&c.lock); }
+// For the progress: this will take copying, or no longer if n is -1.
+static void Expect(Copier& c, const CopyTask& t, int n = 1) {
+    if (t.kind != CopyTask::File && t.kind != CopyTask::Fetch) return;
+    InterlockedAdd64(&c.total, n * (LONG64)t.size);
+    InterlockedAdd64(&c.of, n);
+    if (t.away) InterlockedAdd64(&c.away, n * (LONG64)t.size);
+}
 void FreeTask(CopyTask& t) { free(t.from); free(t.to); }
 static void Step(Copier& c, UndoStep::Kind kind, const wchar_t* from, const wchar_t* to) {
     wchar_t *a = Plain(from), *b = to ? Plain(to) : nullptr;
@@ -291,7 +298,7 @@ static void Made(Copier& c, CopyTask& t) {
     if (!c.move) { Step(c, UndoStep::Recycle, t.to, nullptr); return; }
     Lock(c);
     t.unit = c.units.n;
-    c.units.Push({_wcsdup(t.from), _wcsdup(t.to), 0});
+    c.units.Push({_wcsdup(t.from), _wcsdup(t.to)});
     Unlock(c);
 }
 
@@ -302,8 +309,8 @@ static void Fail(Copier& c, CopyTask& t, DWORD err) {
     t.snag = Snag::None;
     Lock(c);
     bool keep = false;
-    if (t.unit >= 0) c.units[t.unit].failed++;
-    if (c.stop) {}
+    if (t.unit >= 0) { c.units[t.unit].failed++; c.units[t.unit].t.err = (long)err; }
+    if (c.stop || t.kind == CopyTask::Fetch) {}
     else if (t.kind == CopyTask::Link) c.lost++;
     else if (err == ERROR_FILE_NOT_FOUND || err == ERROR_PATH_NOT_FOUND) c.gone++;
     else if (c.move && (t.unit >= 0 || t.kind == CopyTask::Folder)) { if (t.unit < 0) c.kept++; }
@@ -316,12 +323,48 @@ static void Clashes(Copier& c, CopyTask& t) { Lock(c); c.clash.Push(t); Unlock(c
 struct Watch { Copier* c; LONG64 seen; };
 static DWORD CALLBACK OnBytes(LARGE_INTEGER, LARGE_INTEGER done, LARGE_INTEGER, LARGE_INTEGER, DWORD, DWORD, HANDLE, HANDLE, LPVOID ctx) {
     Watch* w = (Watch*)ctx;
-    InterlockedAdd64(&w->c->bytes, done.QuadPart - w->seen);
-    w->seen = done.QuadPart;
+    if (done.QuadPart > w->seen) { InterlockedAdd64(&w->c->bytes, done.QuadPart - w->seen); w->seen = done.QuadPart; }
     return w->c->stop ? PROGRESS_CANCEL : PROGRESS_CONTINUE;
 }
+// Has a file that is only kept online brought here. Reading would do that as well, but it says nothing until all of the file has
+// arrived, and can't be stopped. Something that isn't kept online after all is left alone.
+static bool Fetch(Copier& c, const CopyTask& t) {
+    using Ask = HRESULT(WINAPI*)(HANDLE, LARGE_INTEGER, LARGE_INTEGER, int, OVERLAPPED*);
+    static Ask ask;
+    if (!ask) ask = (Ask)CloudCall("CfHydratePlaceholder");
+    LONG64 seen = 0;
+    auto count = [&](LONG64 now) { if (now > seen) { InterlockedAdd64(&c.bytes, now - seen); InterlockedAdd64(&c.away, seen - now); seen = now; } };
+    HRESULT hr = S_OK;
+    // Opened for reading, it would come at once, for the virus scanner.
+    HANDLE h = ask ? OpenAt(t.from, WRITE_DAC | SYNCHRONIZE, FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT) : INVALID_HANDLE_VALUE;
+    if (ask && h == INVALID_HANDLE_VALUE) h = OpenAt(t.from, FILE_READ_DATA | SYNCHRONIZE, FILE_FLAG_OVERLAPPED | FILE_FLAG_OPEN_REPARSE_POINT);
+    if (h != INVALID_HANDLE_VALUE) {
+        LARGE_INTEGER start{}, all;
+        all.QuadPart = -1;
+        OVERLAPPED o{};
+        o.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        hr = ask(h, start, all, 0, &o);
+        if (hr == HRESULT_FROM_WIN32(ERROR_IO_PENDING)) {
+            while (WaitForSingleObject(o.hEvent, 60) == WAIT_TIMEOUT) {
+                if (c.stop) CancelIoEx(h, &o);
+                DWORD high, low = GetCompressedFileSizeW(t.from, &high);
+                if (low != INVALID_FILE_SIZE) count(Min((LONG64)t.size, (LONG64)high << 32 | low));
+            }
+            DWORD n;
+            hr = GetOverlappedResult(h, &o, &n, TRUE) ? S_OK : HRESULT_FROM_WIN32(GetLastError());
+        }
+        if (o.hEvent) CloseHandle(o.hEvent);
+        CloseHandle(h);
+    }
+    count((LONG64)t.size);
+    if (SUCCEEDED(hr) || hr == HRESULT_FROM_WIN32(ERROR_NOT_A_CLOUD_FILE)) return true;
+    SetLastError(c.stop ? ERROR_REQUEST_ABORTED : HRESULT_CODE(hr));
+    return false;
+}
+
 static bool CopyData(Copier& c, const CopyTask& t, const wchar_t* to) {
-    Watch w{&c, 0};
+    if (t.away && !Fetch(c, t)) { InterlockedIncrement64(&c.files); return false; }
+    Watch w{&c, t.away ? (LONG64)t.size : 0};       // that took the time, and has been counted
     bool ok = CopyFileExW(t.from, to, t.size > 1 << 20 ? OnBytes : nullptr, &w, nullptr, COPY_FILE_FAIL_IF_EXISTS);
     DWORD err = GetLastError();
     InterlockedAdd64(&c.bytes, (LONG64)t.size - w.seen);
@@ -350,23 +393,168 @@ bool Slide(Slider& s, const wchar_t* from, const wchar_t* to, DWORD flags) {
     }
     return MoveFileExW(from, to, flags);
 }
+// Whether a change of name can take something from a to where b is. The serial number alone doesn't say: two shares on one disk
+// of a server have the same, and so does a disk that was cloned. So the device has to be the same as well, or the share.
 static bool SameDrive(const wchar_t* a, const wchar_t* b) {
     DWORD serial[2];
+    size_t len[2];
+    wchar_t at[2][kMaxPath * 2];
     for (int i = 0; i < 2; i++) {
         BY_HANDLE_FILE_INFORMATION f;
-        HANDLE h = CreateFileW(i ? b : a, 0, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+        HANDLE h = OpenAt(i ? b : a, 0, FILE_FLAG_OPEN_REPARSE_POINT);
         if (h == INVALID_HANDLE_VALUE) return false;
-        bool ok = GetFileInformationByHandle(h, &f);
+        DWORD n = GetFinalPathNameByHandleW(h, at[i], ARRAYSIZE(at[i]), VOLUME_NAME_NT);
+        bool ok = GetFileInformationByHandle(h, &f) && n && n < ARRAYSIZE(at[i]);
         CloseHandle(h);
         if (!ok) return false;
         serial[i] = f.dwVolumeSerialNumber;
+        // \Device\HarddiskVolume3\..., or \Device\Mup\server\share\...
+        int parts = !Nicmp(at[i], L"\\Device\\Mup\\", 12) ? 5 : 3;
+        for (len[i] = 0; at[i][len[i]]; len[i]++) if (at[i][len[i]] == '\\' && !--parts) break;
     }
-    return serial[0] == serial[1];
+    return serial[0] == serial[1] && len[0] == len[1] && !Nicmp(at[0], at[1], len[0]);
+}
+
+// --------------------------------------------------------------- permissions
+// Moving something within a drive only changes its name, and Windows leaves what it says about who may open it the way the old
+// folder had it: a file from a private folder stays locked in a shared one, and one from a shared folder stays open to all in a
+// private one. So here, as in Explorer, what came from the old folder goes, and what the new one gives takes its place. What was
+// set on the item itself stays, and one that was told to take nothing from above is left alone.
+static PSECURITY_DESCRIPTOR ReadRights(HANDLE h) {
+    constexpr SECURITY_INFORMATION all = OWNER_SECURITY_INFORMATION | GROUP_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION;
+    DWORD n = 1024;
+    for (int i = 0; i < 2; i++) {
+        PSECURITY_DESCRIPTOR s = malloc(n);
+        if (!s) abort();
+        if (GetKernelObjectSecurity(h, all, s, n, &n)) return s;
+        free(s);
+        if (GetLastError() != ERROR_INSUFFICIENT_BUFFER) break;
+    }
+    return nullptr;
+}
+static PSECURITY_DESCRIPTOR RightsOf(const wchar_t* p) {
+    HANDLE h = OpenAt(p, READ_CONTROL, 0);
+    PSECURITY_DESCRIPTOR s = h == INVALID_HANDLE_VALUE ? nullptr : ReadRights(h);
+    if (h != INVALID_HANDLE_VALUE) CloseHandle(h);
+    return s;
+}
+static ACL* ListOf(PSECURITY_DESCRIPTOR s) {        // null if everyone may do everything, as on drives without permissions
+    BOOL there, usual;
+    ACL* a = nullptr;
+    return s && GetSecurityDescriptorDacl(s, &there, &a, &usual) && there ? a : nullptr;
+}
+// Whether two folders give the same to what is put into them.
+static bool GiveSame(PSECURITY_DESCRIPTOR x, PSECURITY_DESCRIPTOR y) {
+    ACL* l[] = {ListOf(x), ListOf(y)};
+    if (!l[0] || !l[1]) return l[0] == l[1];
+    for (DWORD at[2] = {};;) {
+        ACE_HEADER* e[2] = {};
+        for (int i = 0; i < 2; i++) while (!e[i] && at[i] < l[i]->AceCount) {
+            if (!GetAce(l[i], at[i]++, (void**)&e[i])) return false;
+            if (!(e[i]->AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE))) e[i] = nullptr;
+        }
+        if (!e[0] || !e[1]) return e[0] == e[1];
+        constexpr BYTE own = INHERITED_ACE | INHERIT_ONLY_ACE;      // that is about the folder itself
+        if (e[0]->AceSize != e[1]->AceSize || e[0]->AceType != e[1]->AceType || (e[0]->AceFlags | own) != (e[1]->AceFlags | own) || memcmp(e[0] + 1, e[1] + 1, e[0]->AceSize - sizeof(ACE_HEADER))) return false;
+    }
+}
+static bool GivesAny(PSECURITY_DESCRIPTOR x) {
+    ACL* l = ListOf(x);
+    ACE_HEADER* e;
+    for (DWORD i = 0; l && GetAce(l, i, (void**)&e); i++) if (e->AceFlags & (OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)) return true;
+    return false;
+}
+// Works them out for one item, from those of the folder it is in. now: receives them, for what is inside. Returns 1, or 0 if it
+// takes nothing from above, or -1 if they can't be changed.
+static int TakeRights(const wchar_t* p, bool folder, const void* give, void** now) {
+    HANDLE h = OpenAt(p, READ_CONTROL | WRITE_DAC, FILE_FLAG_OPEN_REPARSE_POINT);
+    if (h == INVALID_HANDLE_VALUE) return -1;
+    int done = -1;
+    PSECURITY_DESCRIPTOR was = ReadRights(h), fresh = nullptr, whole = nullptr;
+    SECURITY_DESCRIPTOR_CONTROL bits = 0;
+    DWORD revision;
+    ACL *old = ListOf(was), *own = old ? (ACL*)malloc(old->AclSize) : nullptr;
+    if (was && GetSecurityDescriptorControl(was, &bits, &revision) && (bits & SE_DACL_PROTECTED || !old)) done = 0;
+    else if (own && InitializeAcl(own, old->AclSize, old->AclRevision)) {
+        bool ok = true;
+        void* ace;
+        for (DWORD i = 0; ok && GetAce(old, i, &ace); i++) if (!(((ACE_HEADER*)ace)->AceFlags & INHERITED_ACE)) ok = AddAce(own, old->AclRevision, MAXDWORD, ace, ((ACE_HEADER*)ace)->AceSize);
+        SECURITY_DESCRIPTOR mine;
+        PSID owner = nullptr, group = nullptr;
+        BOOL usual;
+        GetSecurityDescriptorOwner(was, &owner, &usual);
+        GetSecurityDescriptorGroup(was, &group, &usual);
+        InitializeSecurityDescriptor(&mine, SECURITY_DESCRIPTOR_REVISION);
+        SetSecurityDescriptorOwner(&mine, owner, FALSE);
+        SetSecurityDescriptorGroup(&mine, group, FALSE);
+        SetSecurityDescriptorDacl(&mine, TRUE, own, FALSE);
+        GENERIC_MAPPING map{FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_GENERIC_EXECUTE, FILE_ALL_ACCESS};
+        ok = ok && CreatePrivateObjectSecurityEx((PSECURITY_DESCRIPTOR)give, &mine, &fresh, nullptr, folder, SEF_DACL_AUTO_INHERIT | SEF_AVOID_OWNER_CHECK | SEF_AVOID_PRIVILEGE_CHECK, nullptr, &map);
+        ACL* next = ok ? ListOf(fresh) : nullptr;
+        if (next && next->AclSize == old->AclSize && !memcmp(next, old, old->AclSize)) done = 1;        // as it should be already
+        else if (next) {
+            constexpr SECURITY_DESCRIPTOR_CONTROL kept = SE_DACL_AUTO_INHERITED | SE_DACL_AUTO_INHERIT_REQ;
+            SetSecurityDescriptorDacl(&mine, TRUE, next, FALSE);
+            SetSecurityDescriptorControl(&mine, kept, kept);
+            if (SetKernelObjectSecurity(h, DACL_SECURITY_INFORMATION, &mine)) done = 1;
+        }
+        if (done == 1 && now) *now = whole = ReadRights(h);
+        if (done == 1 && now && !whole) done = -1;
+    }
+    if (fresh) DestroyPrivateObjectSecurity(&fresh);
+    free(own);
+    free(was);
+    CloseHandle(h);
+    return done;
+}
+static void EndHeir(Heir& h) {
+    free(h.from);
+    free(h.to);
+    free(h.give);
+    h = {};
+}
+static bool SameLetter(const wchar_t* a, const wchar_t* b) {
+    if (!wcsncmp(a, L"\\\\?\\", 4)) a += 4;
+    if (!wcsncmp(b, L"\\\\?\\", 4)) b += 4;
+    return FoldCase(a[0]) == FoldCase(b[0]);
+}
+// The folders that a move is between, or null if it only gives another name.
+static const Heir* Between(Copier& c, const wchar_t* from, const wchar_t* to) {
+    Heir& h = c.heir;
+    const wchar_t *a = wcsrchr(from, '\\'), *b = wcsrchr(to, '\\');
+    size_t x = a ? a - from + 1 : 0, y = b ? b - to + 1 : 0;
+    if (!x || !y || (x == y && !Nicmp(from, to, x))) return nullptr;
+    if (!h.from || Nicmp(h.from, from, x) || h.from[x] || Nicmp(h.to, to, y) || h.to[y]) {
+        EndHeir(h);
+        h.from = _wcsdup(from);
+        h.to = _wcsdup(to);
+        if (!h.from || !h.to) abort();
+        h.from[x] = h.to[y] = 0;
+        PSECURITY_DESCRIPTOR was = RightsOf(h.from);
+        h.give = RightsOf(h.to);
+        // A folder that gives nothing would leave nobody who may open it.
+        if (!GivesAny(h.give) || (was && GiveSame(was, h.give))) { free(h.give); h.give = nullptr; }
+        free(was);
+        long long root = CloudRoot(h.from);
+        h.out = root && root != CloudRoot(h.to) && (SameLetter(from, to) || SameDrive(h.from, h.to));      // to another drive, it is copied anyway
+        if (!Taken(h.to)) h.from[0] = 0;        // it is still to be made, so look again next time
+    }
+    return &h;
+}
+// Most moves are between folders that give the same, and then nothing has to be done, however much there is inside.
+void Adopt(Copier& c, const wchar_t* from, const wchar_t* to) {
+    const Heir* h = Between(c, from, to);
+    if (h && h->give && !WalkTree(to, {false, &c.stop, nullptr, nullptr, h->give})) InterlockedIncrement((LONG*)&c.stale);
+}
+// Windows lets an ordinary folder go without fetching what is in it, and then nothing can read those files any more.
+bool Leaves(Copier& c, const wchar_t* from, const wchar_t* to) {
+    const Heir* h = Between(c, from, to);
+    return h && h->out;
 }
 
 // The new one is complete before the old one goes. A link has no contents to lose, so it is replaced at once.
 static void DoReplace(Copier& c, CopyTask& t) {
-    bool link = t.kind == CopyTask::Link, slid = c.move && !link && SameDrive(t.from, t.to), ok = slid;
+    bool link = t.kind == CopyTask::Link, slid = c.move && !link && !(t.away && CloudRoot(t.from) != CloudRoot(t.to)) && SameDrive(t.from, t.to), ok = slid;
     wchar_t* fresh = slid ? _wcsdup(t.from) : Glue(t.to, L".dirk-new");
     if (slid) { InterlockedAdd64(&c.bytes, (LONG64)t.size); InterlockedIncrement64(&c.files); }
     else ok = link ? CopyLink(c, t.from, fresh, t.folder) : CopyData(c, t, fresh);
@@ -437,6 +625,7 @@ static void SwapAll(Copier& c) {
             free(old[i].bin);
             if (!done[i]) continue;
             if (done[i] == 1) InterlockedIncrement((LONG*)&c.set->replaced);
+            if (s.slid) Adopt(c, s.t.from, s.t.to);
             if (c.move && (s.slid || Erase(s.t.from, false))) Step(c, UndoStep::Move, s.t.to, s.t.from);
             else {
                 if (c.move) c.kept++;
@@ -459,6 +648,15 @@ static void DoFile(Copier& c, CopyTask& t) {
     if (err == ERROR_REQUEST_ABORTED) { FreeTask(t); return; }
     if (!t.fresh && Taken(t.to)) { Clashes(c, t); return; }
     Fail(c, t, err);
+}
+
+static void DoFetch(Copier& c, CopyTask& t) {
+    bool ok = Fetch(c, t);
+    DWORD err = GetLastError();
+    InterlockedIncrement64(&c.files);
+    if (ok && Attr(t.from) & kAway) { ok = false; err = ERROR_CLOUD_FILE_NOT_IN_SYNC; }      // or it is gone
+    if (ok) FreeTask(t);
+    else Fail(c, t, err);
 }
 
 static void DoLink(Copier& c, CopyTask& t) {
@@ -488,7 +686,6 @@ static void DoFolder(Copier& c, CopyTask& t) {
         }
     }
     Arr<CopyTask> folders, work;
-    LONG64 bytes = 0;
     bool ok = Each(t.from, [&](const WIN32_FIND_DATAW& d) {
         bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, link = Surrogate(d.dwFileAttributes, d.dwReserved0);
         if (repair && !link && !dir) return;
@@ -497,15 +694,17 @@ static void DoFolder(Copier& c, CopyTask& t) {
         else {
             k.to = Under(t.to, d.cFileName);
             k.size = link || dir ? 0 : (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow;
-            bytes += (LONG64)k.size;
+            k.away = k.kind == CopyTask::File && d.dwFileAttributes & kAway;
         }
         (k.kind == CopyTask::Folder || k.kind == CopyTask::Relink ? folders : work).Push(k);
     });
     DWORD err = GetLastError();
-    int files = 0;
-    for (CopyTask& k : work) files += k.kind == CopyTask::File;
-    InterlockedAdd64(&c.total, bytes);
+    CopyTask sum{CopyTask::File};
+    LONG64 files = 0, away = 0;
+    for (CopyTask& k : work) if (k.kind == CopyTask::File) { files++; sum.size += k.size; if (k.away) away += (LONG64)k.size; }
+    InterlockedAdd64(&c.total, (LONG64)sum.size);
     InterlockedAdd64(&c.of, files);
+    InterlockedAdd64(&c.away, away);
     Lock(c);
     if (folders.n) memcpy(c.folders.Grow(folders.n), folders.data, folders.n * sizeof(CopyTask));
     if (work.n) memcpy(c.work.Grow(work.n), work.data, work.n * sizeof(CopyTask));
@@ -532,6 +731,7 @@ static DWORD WINAPI CopyThread(void* ctx) {
             if (list) DoFolder(c, t);
             else if (t.replace) DoReplace(c, t);
             else if (t.kind == CopyTask::Link) DoLink(c, t);
+            else if (t.kind == CopyTask::Fetch) DoFetch(c, t);
             else DoFile(c, t);
             Lock(c);
             c.active--;
@@ -587,7 +787,7 @@ static void Work(Copier& c) {
 
 // --------------------------------------------------------------- whole trees
 // Several folders at a time. A folder can go once everything in it has gone, and whoever finishes the last of that sees to it.
-struct TreeDir { TreeDir* up; volatile LONG left; wchar_t* path; };
+struct TreeDir { TreeDir* up; volatile LONG left; wchar_t* path; void* give; };      // give: its permissions, if those of what is inside are to follow
 struct TreeRun {
     const TreeWork& w;
     const wchar_t* root;
@@ -614,20 +814,27 @@ static DWORD WINAPI TreeThread(void* ctx) {
         ReleaseSRWLockExclusive(&r.lock);
         Arr<TreeDir*> kids;
         LONG64 files = 0, bytes = 0;
-        bool ok = stopped() || Each(d->path, [&](const WIN32_FIND_DATAW& k) {
+        int take = w.give && !stopped() ? TakeRights(d->path, true, d->up ? d->up->give : w.give, &d->give) : 1;
+        if (take < 0) r.failed = true;
+        bool ok = stopped() || take <= 0 || Each(d->path, [&](const WIN32_FIND_DATAW& k) {
             if (stopped()) return;
             bool dir = k.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
             if (dir && !Surrogate(k.dwFileAttributes, k.dwReserved0)) {
                 TreeDir* sub = (TreeDir*)malloc(sizeof(TreeDir));
                 if (!sub) abort();
-                *sub = {d, 1, Under(d->path, k.cFileName)};
+                *sub = {d, 1, Under(d->path, k.cFileName), nullptr};
                 kids.Push(sub);
                 return;
             }
             files++;
             bytes += (LONG64)k.nFileSizeHigh << 32 | k.nFileSizeLow;
-            if (!w.erase) return;
+            if (!w.erase && !w.give) return;
             wchar_t* p = Under(d->path, k.cFileName);
+            if (w.give) {
+                if (TakeRights(p, dir, d->give, nullptr) < 0) r.failed = true;
+                free(p);
+                return;
+            }
             if (k.dwFileAttributes & FILE_ATTRIBUTE_READONLY) SetFileAttributesW(p, k.dwFileAttributes & ~FILE_ATTRIBUTE_READONLY);
             if (!(dir ? RemoveDirectoryW(p) : DeleteFileW(p))) r.failed = true;
             free(p);
@@ -648,6 +855,7 @@ static DWORD WINAPI TreeThread(void* ctx) {
             TreeDir* next = up->up;
             if (w.erase && !stopped() && !Erase(up->path, true)) r.failed = true;
             free(up->path);
+            free(up->give);
             free(up);
             up = next;
         }
@@ -671,12 +879,12 @@ bool WalkTree(const wchar_t* p, const TreeWork& w) {
     if (!dir || Surrogate(d.dwFileAttributes, d.dwReserved0)) {
         if (w.files) InterlockedIncrement64(w.files);
         if (w.bytes) InterlockedAdd64(w.bytes, (LONG64)d.nFileSizeHigh << 32 | d.nFileSizeLow);
-        return !w.erase || Erase(p, dir);
+        return w.give ? TakeRights(p, dir, w.give, nullptr) >= 0 : !w.erase || Erase(p, dir);
     }
     TreeRun r{w, p, SRWLOCK_INIT, CONDITION_VARIABLE_INIT};
     TreeDir* top = (TreeDir*)malloc(sizeof(TreeDir));
     if (!top) abort();
-    *top = {nullptr, 1, _wcsdup(p)};
+    *top = {nullptr, 1, _wcsdup(p), nullptr};
     r.todo.Push(top);
     TreeThread(&r);
     for (int i = 0; i < r.helpers; i++) { WaitForSingleObject(r.t[i], INFINITE); CloseHandle(r.t[i]); }
@@ -686,23 +894,40 @@ bool WalkTree(const wchar_t* p, const TreeWork& w) {
 bool EraseTree(const wchar_t* p) { return WalkTree(p, {true, nullptr, nullptr, nullptr}); }
 
 // -------------------------------------------------------------------- moving
-static bool SameLetter(const wchar_t* a, const wchar_t* b) {
-    if (!wcsncmp(a, L"\\\\?\\", 4)) a += 4;
-    if (!wcsncmp(b, L"\\\\?\\", 4)) b += 4;
-    return FoldCase(a[0]) == FoldCase(b[0]);
+// Files that are only kept online, at or below t.
+static void FindAway(Copier& c, CopyTask& t, Arr<CopyTask>& out) {
+    if (t.away) { DWORD a = Attr(t.from); t.away = a != INVALID_FILE_ATTRIBUTES && a & kAway; }        // it may have arrived since
+    if (t.away) { CopyTask k = t; k.kind = CopyTask::Fetch; k.from = _wcsdup(t.from); k.to = nullptr; out.Push(k); }
+    if (t.kind != CopyTask::Folder || c.stop) return;
+    Each(t.from, [&](const WIN32_FIND_DATAW& d) {
+        bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, away = !dir && d.dwFileAttributes & kAway;
+        if ((!dir && !away) || Surrogate(d.dwFileAttributes, d.dwReserved0)) return;
+        CopyTask k{dir ? CopyTask::Folder : CopyTask::File, dir, false, false, -1, (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow, 0, Under(t.from, d.cFileName)};
+        k.away = away;
+        FindAway(c, k, out);
+        free(k.from);
+    });
 }
-
 // Within a drive a move is only a change of name. Takes over the paths.
 static void MoveTree(Copier& c, CopyTask t) {
     if (!Taken(t.to) || !Icmp(t.from, t.to)) {      // the same one, if only upper and lower case change
-        if (Slide(c.slide, t.from, t.to)) { Step(c, UndoStep::Move, t.to, t.from); FreeTask(t); return; }
+        if (t.kind != CopyTask::Link && Leaves(c, t.from, t.to)) {
+            Arr<CopyTask> away;
+            FindAway(c, t, away);
+            if (c.stop) { for (CopyTask& k : away) FreeTask(k); away.Free(); FreeTask(t); return; }
+            for (CopyTask& k : away) { k.unit = c.units.n; Expect(c, k); c.work.Push(k); }
+            int n = away.n;
+            away.Free();
+            if (n) { c.units.Push({t.from, t.to, 0, true, t}); return; }        // nothing moves before all of it is here
+        }
+        if (Slide(c.slide, t.from, t.to)) { Adopt(c, t.from, t.to); Step(c, UndoStep::Move, t.to, t.from); FreeTask(t); return; }
         DWORD err = GetLastError();
         // A write-protected disc says that before it says that it is another drive. What is on it can still be copied.
         bool guarded = (err == ERROR_WRITE_PROTECT || err == ERROR_ACCESS_DENIED) && !SameLetter(t.from, t.to);
         if (err != ERROR_NOT_SAME_DEVICE && !guarded) { t.snag = Snag::None; t.err = (long)err; Lock(c); c.failed.Push(t); Unlock(c); return; }     // in use, or not allowed
         c.crossed = true;
         if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
-        else { c.work.Push(t); if (t.kind == CopyTask::File) { c.total += t.size; c.of++; } }
+        else { c.work.Push(t); Expect(c, t); }
         return;
     }
     DWORD there = Attr(t.to);
@@ -712,6 +937,7 @@ static void MoveTree(Copier& c, CopyTask t) {
         bool dir = d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY, link = Surrogate(d.dwFileAttributes, d.dwReserved0);
         kids.Push({link ? CopyTask::Link : dir ? CopyTask::Folder : CopyTask::File, dir, false, false, -1, (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow,
                    Stamp(d.ftLastWriteTime), Under(t.from, d.cFileName), Under(t.to, d.cFileName)});
+        kids[kids.n - 1].away = !dir && !link && d.dwFileAttributes & kAway;
     });
     for (CopyTask& k : kids) MoveTree(c, k);
     kids.Free();
@@ -719,9 +945,17 @@ static void MoveTree(Copier& c, CopyTask t) {
     FreeTask(t);
 }
 
-// After the copying of a move: the originals of everything that arrived can go.
+// After the copying of a move: the originals of everything that arrived can go, and what waited for the cloud can move.
 static void Settle(Copier& c) {
-    for (CopyUnit& u : c.units) {
+    Arr<CopyUnit> units = c.units;
+    c.units = {};
+    for (CopyUnit& u : units) {
+        if (u.later) {
+            if (c.stop) FreeTask(u.t);
+            else if (u.failed) c.failed.Push(u.t);
+            else MoveTree(c, u.t);          // which looks again: there may be something new in it by now
+            continue;
+        }
         if (c.stop) EraseTree(u.to);                // stopped: all originals are still there, so take the copies back
         else if (u.failed) { c.kept++; Step(c, UndoStep::Recycle, u.to, nullptr); }
         else if (EraseTree(u.from)) Step(c, UndoStep::Move, u.to, u.from);
@@ -729,7 +963,7 @@ static void Settle(Copier& c) {
         free(u.from);
         free(u.to);
     }
-    c.units.Clear();
+    units.Free();
     // Merged folders that are empty by now. Deeper ones have longer paths.
     if (c.stop) return;
     Sort(c.emptied.data, c.emptied.n, [](auto a, auto b) { return wcslen(a) > wcslen(b); });
@@ -751,7 +985,7 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to) {
     t.time = Stamp(d.ftLastWriteTime);
     // Copying a chosen link gives what it leads to. Links found further down stay links.
     t.kind = link && c.move ? CopyTask::Link : t.folder ? CopyTask::Folder : CopyTask::File;
-    if (t.kind == CopyTask::File) t.size = (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow;
+    if (t.kind == CopyTask::File) { t.size = (u64)d.nFileSizeHigh << 32 | d.nFileSizeLow; t.away = d.dwFileAttributes & kAway; }
 
     wchar_t *at = RealParent(t.from), *real = t.kind == CopyTask::Folder ? Real(t.from) : _wcsdup(at), *dest = RealParent(t.to);
     bool same = c.move && !Icmp(at, dest) && !wcscmp(wcsrchr(at, '\\'), wcsrchr(dest, '\\'));
@@ -765,13 +999,13 @@ void AddCopy(Copier& c, const wchar_t* from, const wchar_t* to) {
     if (inside) { FreeTask(t); return; }
     if (c.move) MoveTree(c, t);
     else if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
-    else { c.work.Push(t); if (t.kind == CopyTask::File) { c.total += t.size; c.of++; } }
+    else { c.work.Push(t); Expect(c, t); }
 }
 
 void AddAgain(Copier& c, CopyTask t) {
     t.snag = Snag::None;
     if (c.move && t.unit < 0 && !t.replace) { MoveTree(c, t); return; }
-    if (t.kind == CopyTask::File) { c.total += t.size; c.of++; }
+    Expect(c, t);
     if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
     else c.work.Push(t);
 }
@@ -783,23 +1017,26 @@ void Unable(Copier& c, const wchar_t* path, Snag why, long err) {
 }
 
 void RunCopy(Copier& c) {
+    do {
+        EndSlide(c.slide);
+        Work(c);
+        SwapAll(c);
+        if (c.move) Settle(c);
+    } while (!c.stop && (c.work.n || c.folders.n));     // what waited for the cloud may go to another drive, or be replaced
     EndSlide(c.slide);
-    Work(c);
-    SwapAll(c);
-    if (c.move) Settle(c);
 }
 
 void ResolveCopy(Copier& c, Clash how) {
     Arr<CopyTask> tasks = c.clash;
     c.clash = {};
     // How many bytes this will take, for the progress.
-    for (CopyTask& t : tasks) if (t.kind == CopyTask::File) { c.total += t.size; c.of++; }
+    for (CopyTask& t : tasks) Expect(c, t);
     for (CopyTask& t : tasks) {
         WIN32_FIND_DATAW d;
         bool there = Probe(t.to, d), link = there && Surrogate(d.dwFileAttributes, d.dwReserved0);
         bool dir = there && d.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY;
         if (c.stop || how == Clash::Skip || (how == Clash::Newer && there && t.time <= Stamp(d.ftLastWriteTime))) {
-            if (t.kind == CopyTask::File) { c.bytes += t.size; c.files++; }
+            if (t.kind == CopyTask::File) { c.bytes += t.size; c.files++; if (t.away) c.away -= t.size; }
             c.passed += !c.stop;
             FreeTask(t);
             continue;
@@ -811,7 +1048,7 @@ void ResolveCopy(Copier& c, Clash how) {
             if (t.kind == CopyTask::Folder && !there) c.roots.Push({Plain(t.from), Plain(t.from), Plain(t.to)});
         }
         if (!there) {
-            if (t.kind == CopyTask::File && c.move) { c.total -= t.size; c.of--; }      // MoveTree counts it if it takes copying
+            if (c.move) Expect(c, t, -1);           // MoveTree counts it if it takes copying
             if (c.move) MoveTree(c, t);
             else if (t.kind == CopyTask::Folder) { c.folders.Push(t); c.scanning++; }
             else c.work.Push(t);
@@ -886,6 +1123,7 @@ int CountLinks(const wchar_t* folder) {
 
 void FreeCopy(Copier& c) {
     EndSlide(c.slide);
+    EndHeir(c.heir);
     for (Arr<CopyTask>* a : {&c.clash, &c.failed, &c.folders, &c.work}) { for (CopyTask& t : *a) FreeTask(t); a->Free(); }
     for (CopyRoot& r : c.roots) { free(r.from); free(r.real); free(r.to); }
     for (wchar_t* p : c.emptied) free(p);
