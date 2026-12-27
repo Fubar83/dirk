@@ -2,7 +2,7 @@
 
 The text under a version becomes the text of its release on GitHub.
 
-## Next
+## 0.4.0
 
 - The network: "Network" in the sidebar lists computers, and a computer lists what it shares. `\\server` can also be typed with Ctrl+L
 - Signing in to a server happens in Dirk's own window, and Windows can remember the name and password for you
