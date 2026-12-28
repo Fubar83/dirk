@@ -1,6 +1,6 @@
 # Dirk
 
-A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 570 KB that needs nothing installed.
+A small, fast, keyboard-first file manager for Windows, with tabs and two panes. One file of about 600 KB that needs nothing installed.
 
 It is drawn with [Haft](https://github.com/Fubar83/haft), a UI library of its own.
 
@@ -106,6 +106,35 @@ under the cursor if nothing is marked.
 | Ctrl+G, Alt+G | Flatten subfolders, thumbnails |
 | Ctrl+H, Ctrl+I | Show hidden files, show files ignored by git |
 | Ctrl+Up, Ctrl+Down, Ctrl +, Ctrl - | Item size, interface size |
+
+**Other keys**: "Customize hotkeys and commands" in the command list shows every command with its keys, and Enter changes them. A command can
+have three. Each key does one thing, so giving it to one command takes it from another, and the form says which. "Reset all hotkeys" in the same list
+puts everything back. Letters alone, the arrows, Enter, Esc and Space keep what they do in a list. To see what a key does, type its name into the
+command list: `F5`, `Ctrl+G`.
+
+**Commands of your own** start any program, web page or folder. "New command of your own" asks for a name, what to run, and keys if you want some:
+
+| Runs | What it does |
+|---|---|
+| `code {folder}` | Opens the folder in VS Code |
+| `cmd /k` | A command prompt in this folder |
+| `"C:\Tools\convert.exe" {files} --to png` | Hands all marked files to a program |
+| `cmd /c dir /s > "{folder}\list.txt"` | A command of the command prompt, best with "No window" |
+| `cmd /k fc {file} "{other}\{name}"` | Compares a file with the one of the same name in the other pane |
+| `https://github.com` | Opens a web page |
+| `C:\Projects` | Goes to that folder in Dirk |
+
+| | |
+|---|---|
+| `{folder}` | The folder that is shown. Every program starts there anyway |
+| `{file}`, `{name}` | What the cursor is on: with its whole path, or only its name |
+| `{files}` | Everything that is marked, or what the cursor is on if nothing is |
+| `{other}` | The folder in the other pane |
+
+Quotes are put around these by themselves, unless they are in quotes already. While you type, the form shows what would run now.
+Variables such as `%USERPROFILE%` work too. A program without a path has to be in the `PATH` or registered with Windows; one that lies in the folder that is
+shown only runs if you say so with `.\program`. As administrator, some programs start in a folder of their own choice, so give them `{folder}`.
+Commands that need a file or folder don't work inside archives and the Recycle Bin.
 
 Filtering and searching understand the same things. All of them have to hold, in any order:
 
@@ -230,11 +259,16 @@ opens those instead and leaves the saved layout alone.
 
 Drag a tab to the other pane, to another Dirk window, or outside to give it a window of its own; Esc calls it off. The filter, the cursor and
 the way back go along, marks don't. Windows share bookmarks, theme and folder views. The layout that comes back at the next start is that of
-the window that wasn't made from a tab.
+the first window, not of those made from a tab, Alt+N or Win+E.
 
-**The default for folders**: "Make Dirk the default for opening folders" in the list of commands (F1) sends folders, drives and Win+E to Dirk,
-as a tab if it is open already. It only changes your own Windows account, needs no administrator, and "Stop being the default" puts back what
-was there before. Do that before deleting Dirk. Some programs' "Show in folder" and the Control Panel stay with File Explorer.
+**Win+E**: "Open Dirk with Win+E" in the list of commands (F1) makes those keys open Dirk instead of File Explorer: the first time with the tabs and
+panes you had, and with a new window in your home folder if Dirk is open already. Newer versions of Windows 11 leave no setting for that, so a part of
+Dirk without a window waits for the keys: it starts when you sign in, takes about 2 MB, and is listed as Dirk under the startup apps in the Task Manager. It sees every key that is pressed, compares it with E, and keeps
+nothing. While a program that runs as administrator is in front, Win+E still opens File Explorer. "Stop opening Dirk with Win+E" ends all of it; do that
+before replacing or deleting dirk.exe, which is in use as long as it waits.
+
+Versions 0.3 and 0.4 could be made the default for opening folders. This one can't, but where that is still set, "Stop being the default" in the same list
+puts back what was there before.
 
 **Archives** open like folders, also those inside other archives. Files in them can be viewed in the inspector, searched, copied out,
 dragged to other programs, and opened, which makes a temporary copy that goes when the app closes. They are read-only: there is no
@@ -280,6 +314,8 @@ hard links count every time, so `C:\Windows` adds up to more than it occupies.
 | `src/drives.cpp` | Drives, eject, cloud folders, Recycle Bin |
 | `src/net.cpp` | Computers, shares, network drives, signing in |
 | `src/shell.cpp` | Icons, thumbnails, other file operations, undo, clipboard, Windows menu |
+| `src/run.cpp`, `src/custom.inl` | Commands and hotkeys of the user's own |
+| `src/keys.cpp` | Waiting for Win+E |
 | `src/main.cpp` | Panes, tabs, commands |
 | `haft` | The UI library |
 

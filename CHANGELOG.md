@@ -2,6 +2,21 @@
 
 The text under a version becomes the text of its release on GitHub.
 
+## Next
+
+- Commands of your own: give one a name and what it runs, such as `code {folder}`, and it is in the command list, on the keys you want and,
+  if you like, in the item menu. It can be given the folder, the file, all marked files or the folder in the other pane, and run without a
+  window or as administrator
+- Every command can have other keys, up to three: "Customize hotkeys and commands" in the command list (F1). Menus, tooltips and hints show the
+  keys that work now
+- Win+E opens Dirk again, also on newer versions of Windows 11, which ignore the setting that 0.3 and 0.4 used: "Open Dirk with Win+E" in the command
+  list. Each press opens a new window. A small part of Dirk without a window waits for the keys, from when you sign in
+- Dirk can no longer be made the default for opening folders. Where that is set, "Stop being the default" in the command list puts back what was there
+  before, and that happens by itself if the Dirk that was the default is gone
+- Typing a key into the command list, such as F5 or Ctrl+G, finds what it does
+- Fixed: "Open terminal here" would have started a program called `wt.exe` or `powershell.exe` from the folder that was open, if there was one
+  in it. That could have been harmful in a folder from someone else. Programs are now only started from where they are installed
+
 ## 0.4.0
 
 - The network: "Network" in the sidebar lists computers, and a computer lists what it shares. `\\server` can also be typed with Ctrl+L

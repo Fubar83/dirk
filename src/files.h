@@ -6,7 +6,7 @@ constexpr int kMaxPath = 1024;
 constexpr unsigned long kAway = 0x1000 | 0x40000 | 0x400000;       // attributes that say that only the name is here, and reading fetches the rest: OFFLINE, RECALL_ON_OPEN, RECALL_ON_DATA_ACCESS
 constexpr int kClouds = 12;
 
-enum class MsgKind : haft::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git, Packed, DriveSpace, Signed };
+enum class MsgKind : haft::u8 { Listing, Changed, Image, Preview, Done, Size, Search, Drives, Eject, Sync, Space, Git, Packed, DriveSpace, Signed, Run };
 struct Msg { MsgKind kind; };
 
 struct Entry {
@@ -122,13 +122,20 @@ struct DoneMsg : Msg {
     void* token;
 };
 
+// Win+E. A process without a window has to wait for it, and starts at sign-in.
+enum class WinE : haft::u8 { Off, On, Half };  // Half: only one of the two, such as until the next sign-in
+void WinEFor(haft::u32 id, const wchar_t* settings);      // first: which windows this is about, as for HandOver
+int WaitForWinE();                              // is that process, until it is told to stop
+WinE HasWinE();
+WinE SetWinE(bool on);
+void RepairWinE();                              // Dirk was moved: if the file that Windows would start is gone, it is this one from now on
+
 enum SortColumn { SortName, SortDate, SortType, SortSize };
 
-// Whether Windows opens folders with Dirk. Only for this user, in the registry.
-enum class Standard : haft::u8 { No, Yes, Other };     // Other: with a copy of Dirk in another place
-Standard IsStandard();
-bool SetStandard(bool on);                      // off: back to what it was before
-void RepairStandard();                          // Dirk was moved: if the file that Windows would start is gone, it is this one from now on
+// Whether an earlier version of Dirk was made what Windows opens folders with. Only for this user, in the registry.
+bool IsStandard();
+bool DropStandard();                            // back to what it was before
+void RepairStandard();                          // if the file that Windows would start is gone, folders would not open at all: back to what it was before
 bool HasApp(const wchar_t* path);                // whether Windows knows what to open it with
 struct AppName { wchar_t name[80]; };
 void ListApps(const wchar_t* path, haft::Arr<AppName>& out);          // what it could be opened with, and
@@ -356,6 +363,21 @@ enum class MenuDo : haft::u8 { Nothing, Open, Rename, Delete, Copy, Cut, Paste }
 MenuDo ShowShellMenu(HWND__* owner, const wchar_t* folder, const wchar_t* paths, int x, int y, bool dark, const IdList& skip);
 void WarmShellMenu(const wchar_t* folder, const IdList& skip);      // loads extensions in the background, once
 void ListMenuExts(const wchar_t* folder, const wchar_t* item, haft::Arr<MenuExt>& out);
+
+// The user's own commands: a line such as: code {folder}. {file} is the item under the cursor and {name} only its name, {files} all
+// that are marked, {folder} what is shown and {other} what the other pane shows.
+constexpr int kRunName = 60, kRunLine = 800;
+enum class RunHow : haft::u8 { Normal, Hidden, Admin };
+enum class RunError : haft::u8 { None, NoItem, NoOther, Long, NotFound };
+struct RunWith { const wchar_t *folder, *file, *files, *other; };       // files: each ends in a 0, and one more after the last
+struct RunJob { wchar_t line[kRunLine], name[kRunName], folder[kMaxPath], file[kMaxPath], other[kMaxPath]; haft::Arr<wchar_t> files; HWND__* window; RunHow how; int gen; };
+struct RunMsg : Msg { int gen; RunError err; bool folder; unsigned long code; wchar_t name[kRunName], program[kMaxPath], args[kMaxPath]; };  // folder: program is one, to be shown
+bool HasMark(const wchar_t* line, bool items);                      // any of these, or only those for items
+RunError FillRun(const wchar_t* line, const RunWith& w, wchar_t (&program)[kMaxPath], haft::Arr<wchar_t>& args);
+// Looks where programs are installed, never in the folder shown (here) unless the name says so.
+bool FindProgram(const wchar_t* name, const wchar_t* here, wchar_t (&out)[kMaxPath]);
+bool InPath(const wchar_t* name, wchar_t (&out)[kMaxPath], bool network);       // network: also in folders on servers, which may take long
+void StartRun(RunJob* j);                       // in the background, and answers with a RunMsg. Takes over j. With a gen it only says what would run
 
 haft::Str FormatSize(haft::u64 bytes, wchar_t (&buf)[32]);
 haft::Str FormatTime(haft::u64 filetime, wchar_t (&buf)[32]);

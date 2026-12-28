@@ -62,22 +62,10 @@ static void Tidy(GitMsg* m) {       // the most telling state of each path
 }
 
 // ------------------------------------------------------------------ running
-// Not SearchPath or CreateProcess: those would look in the current folder as well.
 static bool FindGit(wchar_t (&out)[MAX_PATH]) {
-    static wchar_t path[32768];
-    DWORD n = GetEnvironmentVariableW(L"PATH", path, ARRAYSIZE(path));
-    if (n >= ARRAYSIZE(path)) n = 0;
-    path[n] = 0;
-    for (wchar_t* p = path; *p;) {
-        wchar_t* e = p;
-        while (*e && *e != ';') e++;
-        int len = int(e - p);
-        while (len && p[len - 1] == '\\') len--;
-        wchar_t drive[] = {*p, ':', '\\', 0};     // a network drive may take seconds to answer
-        if (len > 2 && p[1] == ':' && GetDriveTypeW(drive) != DRIVE_REMOTE && _snwprintf_s(out, _TRUNCATE, L"%.*s\\git.exe", len, p) > 0 && GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES) return true;
-        p = *e ? e + 1 : e;
-    }
-    n = GetEnvironmentVariableW(L"ProgramFiles", path, MAX_PATH);
+    wchar_t path[kMaxPath];
+    if (InPath(L"git.exe", path, false) && wcslen(path) < MAX_PATH) { wcscpy_s(out, path); return true; }
+    DWORD n = GetEnvironmentVariableW(L"ProgramFiles", path, MAX_PATH);
     return n && n < MAX_PATH && _snwprintf_s(out, _TRUNCATE, L"%s\\Git\\cmd\\git.exe", path) > 0 && GetFileAttributesW(out) != INVALID_FILE_ATTRIBUTES;
 }
 

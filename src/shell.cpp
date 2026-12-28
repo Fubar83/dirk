@@ -1760,8 +1760,9 @@ void ListMenuExts(const wchar_t* folder, const wchar_t* item, Arr<MenuExt>& out)
 }
 
 // ------------------------------------------------- opening folders with Dirk
-// Folders and drives get a verb of ours, and it becomes the one for a double click. Win+E has a class of its own, whose
-// command can be replaced. All of it is per user, and what was there before is kept next to it.
+// Versions 0.3 and 0.4 could make Dirk what opens folders, drives and Win+E, which newer versions of Windows 11 only follow in part.
+// This one only gives them back. All of it is per user: folders and drives have a verb of ours that was made the one for a double
+// click, Win+E has a class whose command was replaced, and what was there before is kept next to it.
 static const wchar_t* const kFolderKeys[] = {L"Software\\Classes\\Directory\\shell", L"Software\\Classes\\Drive\\shell"};
 static const wchar_t* const kWinE = L"Software\\Classes\\CLSID\\{52205fd8-5dfb-447d-801a-d0b52f2e83e1}\\shell\\opennewwindow";
 static const wchar_t* const kBefore = L"DirkBefore";
@@ -1799,57 +1800,37 @@ static void DropUserKey(const wchar_t* key) {      // only if nothing is in it
     RegCloseKey(k);
     if (!s && !keys && !values) RegDeleteKeyExW(HKEY_CURRENT_USER, key, kView, 0);
 }
-// The program in the command that opens a folder; false if folders don't go to Dirk.
-static bool StandardExe(wchar_t (&exe)[kMaxPath]) {
-    wchar_t v[64], cmd[kMaxPath + 32], key[128];
-    if (!UserText(kFolderKeys[0], nullptr, v, ARRAYSIZE(v)) || Icmp(v, L"dirk")) return false;
-    swprintf_s(key, L"%s\\dirk\\command", kFolderKeys[0]);
-    if (!UserText(key, nullptr, cmd, ARRAYSIZE(cmd)) || cmd[0] != '"') { exe[0] = 0; return true; }
-    wcsncpy_s(exe, cmd + 1, _TRUNCATE);
+// The program that Windows starts for a folder, or for Win+E; false if that isn't Dirk.
+static bool StandardExe(bool win_e, wchar_t (&exe)[kMaxPath]) {
+    wchar_t v[64], cmd[kMaxPath + 32], key[192];
+    if (!win_e && (!UserText(kFolderKeys[0], nullptr, v, ARRAYSIZE(v)) || Icmp(v, L"dirk"))) return false;
+    swprintf_s(key, win_e ? L"%s\\command" : L"%s\\dirk\\command", win_e ? kWinE : kFolderKeys[0]);
+    bool there = UserText(key, nullptr, cmd, ARRAYSIZE(cmd)) && cmd[0] == '"';
+    if (win_e && !(there && wcsstr(cmd, L"\" --open"))) return false;
+    wcsncpy_s(exe, there ? cmd + 1 : L"", _TRUNCATE);
     if (wchar_t* q = wcschr(exe, '"')) *q = 0;
     return true;
 }
-Standard IsStandard() {
-    wchar_t exe[kMaxPath], own[kMaxPath];
-    if (!StandardExe(exe)) return Standard::No;
-    GetModuleFileNameW(nullptr, own, kMaxPath);
-    return Icmp(exe, own) ? Standard::Other : Standard::Yes;
+bool IsStandard() {
+    wchar_t exe[kMaxPath];
+    return StandardExe(false, exe) || StandardExe(true, exe);
 }
-bool SetStandard(bool on) {
-    wchar_t own[kMaxPath], cmd[kMaxPath + 32], key[192], v[kMaxPath + 32];
-    DWORD n = GetModuleFileNameW(nullptr, own, kMaxPath);
-    if (!n || n >= kMaxPath) return false;
+bool DropStandard() {
+    wchar_t exe[kMaxPath], key[192], v[kMaxPath + 32];
     bool ok = true;
     for (const wchar_t* at : kFolderKeys) {
         swprintf_s(key, L"%s\\dirk", at);
-        bool had = UserText(at, nullptr, v, ARRAYSIZE(v)), ours = had && !Icmp(v, L"dirk");
-        if (on) {
-            wchar_t sub[192];
-            if (!ours) ok &= SetUserText(key, kBefore, had ? v : nullptr);
-            ok &= SetUserText(key, nullptr, L"Open with Dirk");
-            swprintf_s(cmd, L"\"%s\"", own);
-            ok &= SetUserText(key, L"Icon", cmd);
-            swprintf_s(cmd, L"\"%s\" --open \"%%1\"", own);
-            swprintf_s(sub, L"%s\\command", key);
-            ok = ok && SetUserText(sub, nullptr, cmd) && SetUserText(at, nullptr, L"dirk");     // last, when all it needs is there
-        } else {
-            if (ours) ok &= SetUserText(at, nullptr, UserText(key, kBefore, v, ARRAYSIZE(v)) ? v : nullptr);
-            HKEY k;
-            if (ok && !RegOpenKeyExW(HKEY_CURRENT_USER, at, 0, KEY_ALL_ACCESS | kView, &k)) {
-                LSTATUS s = RegDeleteTreeW(k, L"dirk");
-                ok &= !s || s == ERROR_FILE_NOT_FOUND;
-                RegCloseKey(k);
-            }
-            DropUserKey(at);
+        if (UserText(at, nullptr, v, ARRAYSIZE(v)) && !Icmp(v, L"dirk")) ok &= SetUserText(at, nullptr, UserText(key, kBefore, v, ARRAYSIZE(v)) ? v : nullptr);
+        HKEY k;
+        if (ok && !RegOpenKeyExW(HKEY_CURRENT_USER, at, 0, KEY_ALL_ACCESS | kView, &k)) {
+            LSTATUS s = RegDeleteTreeW(k, L"dirk");
+            ok &= !s || s == ERROR_FILE_NOT_FOUND;
+            RegCloseKey(k);
         }
+        DropUserKey(at);
     }
-    swprintf_s(key, L"%s\\command", kWinE);
-    bool had = UserText(key, nullptr, v, ARRAYSIZE(v)), ours = had && wcsstr(v, L"\" --open");
-    if (on) {
-        if (had && !ours) ok &= SetUserText(key, kBefore, v);
-        swprintf_s(cmd, L"\"%s\" --open", own);
-        ok = ok && SetUserText(key, L"DelegateExecute", L"") && SetUserText(key, nullptr, cmd);
-    } else if (ours) {
+    if (StandardExe(true, exe)) {
+        swprintf_s(key, L"%s\\command", kWinE);
         if (UserText(key, kBefore, v, ARRAYSIZE(v))) ok = SetUserText(key, nullptr, v) && SetUserText(key, kBefore, nullptr) && ok;
         else {
             ok = SetUserText(key, nullptr, nullptr) && SetUserText(key, L"DelegateExecute", nullptr) && ok;
@@ -1862,5 +1843,6 @@ bool SetStandard(bool on) {
 }
 void RepairStandard() {
     wchar_t exe[kMaxPath];
-    if (StandardExe(exe) && GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) SetStandard(true);
+    for (bool win_e : {false, true})
+        if (StandardExe(win_e, exe) && GetFileAttributesW(exe) == INVALID_FILE_ATTRIBUTES && (GetLastError() == ERROR_FILE_NOT_FOUND || GetLastError() == ERROR_PATH_NOT_FOUND)) { DropStandard(); return; }
 }

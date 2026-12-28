@@ -127,7 +127,7 @@ static Arr<float> g_samples;
 
 constexpr Id kCmdPalette = 0xC0117A17E1, kGoTo = 0x601070E1, kContext = 0xC047E871, kConfirm = 0xD1A106E1, kNewFolder = 0xD1A106E3,
              kDropMenu = 0xD409E1, kApps = 0xD1A106FD, kSelectMask = 0xD1A106E5, kMenuExts = 0xD1A106E7, kClash = 0xD1A106E9, kPassword = 0xD1A106EF, kPack = 0xD1A106F1, kPackWord = 0xD1A106F3,
-             kNewFile = 0xD1A106F5, kSignIn = 0xD1A106F7;
+             kNewFile = 0xD1A106F5, kSignIn = 0xD1A106F7, kKeyList = 0xC0117A17F1, kKeyForm = 0xD1A107E1, kOwnForm = 0xD1A107E3, kKeysReset = 0xD1A107E5, kOwnDelete = 0xD1A107E7;
 static Id FilterId(const Tab& t) { return 0xF117E40000000ull + t.id * 64; }
 static Id RenameId(const Tab& t) { return 0x4E4A3E0000000ull + t.id * 64; }
 static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
@@ -135,6 +135,12 @@ static Id PathId(const Tab& t) { return 0x9A7400000000ull + t.id * 64; }
 template <int N, class... A> static Str Fmt(wchar_t (&buf)[N], const wchar_t* f, A... args) {
     int n = _snwprintf_s(buf, _TRUNCATE, f, args...);
     return {buf, (size_t)(n < 0 ? N - 1 : n)};
+}
+
+template <class... A> static void Put(Arr<wchar_t>& out, const wchar_t* f, A... args) {
+    wchar_t b[kMaxPath + 64];
+    Str s = Fmt(b, f, args...);
+    memcpy(out.Grow((int)s.size()), s.data(), s.size() * sizeof(wchar_t));
 }
 
 // ------------------------------------------------------------------ commands
@@ -146,11 +152,11 @@ enum Cmd : u8 {
     cMark, cMarkAll, cInvert, cSameType, cCopy, cCut, cPaste, cCopyPath,
     cOpen, cOpenTab, cExplorer, cTerminal, cProperties,
     cFlat, cSizes, cHidden, cIgnored, cGrid, cBigger, cSmaller, cGroup, cGroupDate, cGroupType, cGroupSize, cSortName, cSortDate, cSortType, cSortSize, cViewBelow, cViewNormal, cViewForget, cSidebar, cFBar, cPerf, cAnim,
-    cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts, cNewWindow, cTabWindow, cStandard, cNotStandard,
+    cUiBigger, cUiSmaller, cUiReset, cThemeSystem, cThemeLight, cThemeDark, cThemeMidnight, cThemeEmber, cWinAccent, cMenuExts, cNewWindow, cTabWindow, cWinE, cNotWinE, cNotStandard,
     cBin, cRestore, cEmptyBin, cEject,
     cRenameAll, cSync, cDupes, cMarkExtras, cSpace, cChanged,
     cOpenWith, cChooseApp, cUnpack, cPack,
-    cNetwork, cSignIn,
+    cNetwork, cSignIn, cCustomize, cNewOwn,
     cMillion, cGallery, cCount
 };
 enum : u8 { Always = 0, NotTyping = 1, FilesOnly = 2, InBin = 4, BinOnly = 8, NeedsGit = 16, InArc = 32, InNet = 64 };     // InBin: a FilesOnly command that also works in the Recycle Bin. InArc: in an archive. InNet: in a list of computers or shares
@@ -249,7 +255,8 @@ static const CmdInfo kCmds[] = {
     {cMenuExts, icon::Check, L"Choose what the Windows menu shows", nullptr, 0, 0, FilesOnly},
     {cNewWindow, icon::OpenNew, L"New window", L"Alt+N", 'N', ModAlt, Always},
     {cTabWindow, icon::OpenNew, L"Move this tab to a new window", L"Alt+Shift+N", 'N', ModAlt | ModShift, Always},
-    {cStandard, icon::Folder, L"Make Dirk the default for opening folders", nullptr, 0, 0, Always},
+    {cWinE, icon::Folder, L"Open Dirk with Win+E", nullptr, 0, 0, Always},
+    {cNotWinE, icon::Undo, L"Stop opening Dirk with Win+E", nullptr, 0, 0, Always},
     {cNotStandard, icon::Undo, L"Stop being the default: open folders in File Explorer again", nullptr, 0, 0, Always},
     {cRenameAll, icon::Rename, L"Rename several items", L"Ctrl+Shift+R", 'R', ModCtrl | ModShift, FilesOnly},
     {cSync, icon::Refresh, L"Sync the two panes", L"Ctrl+Shift+M", 'M', ModCtrl | ModShift, FilesOnly},
@@ -263,6 +270,8 @@ static const CmdInfo kCmds[] = {
     {cEject, icon::Eject, L"Eject this drive", nullptr, 0, 0, FilesOnly | InArc},
     {cNetwork, icon::Network, L"Open the network: computers and what they share", nullptr, 0, 0, Always},
     {cSignIn, icon::Lock, L"Sign in to this server\u2026", nullptr, 0, 0, FilesOnly | InNet},
+    {cCustomize, icon::Settings, L"Customize hotkeys and commands\u2026", nullptr, 0, 0, Always},
+    {cNewOwn, icon::Add, L"New command of your own\u2026", nullptr, 0, 0, Always},
     {cMillion, icon::Speed, L"Open million-row table", nullptr, 0, 0, Always},
     {cGallery, icon::Palette, L"Open component gallery", nullptr, 0, 0, Always},
 };
@@ -270,8 +279,131 @@ static const CmdInfo kCmds[] = {
 static const struct { Cmd c; int vk; u32 mods; } kMoreKeys[] = {
     {cPalette, 'P', ModCtrl | ModShift}, {cRedo, 'Z', ModCtrl | ModShift}, {cOtherPane, VK_F6, 0}, {cPath, VK_F4, 0}, {cPath, 'D', ModAlt},
     {cRefresh, 'R', ModCtrl}, {cFilter, VK_F3, 0}, {cInvert, VK_MULTIPLY, 0}};
+static void OnRun(Ui& ui, RunMsg* m);
 static const CmdInfo* FindCmd(Cmd c) { for (auto& i : kCmds) if (i.id == c) return &i; return kCmds; }
 static void Exec(Ui& ui, Cmd c);
+
+// ---------------------------------------------------------------------- keys
+// The user can give any command other keys, and add commands. "who" is either: a Cmd, or one of the user's from kOwn on.
+constexpr int kMostKeys = 3, kOwn = 1000;
+using Keys = Hotkey[kMostKeys];
+struct KeySet { Keys k; wchar_t text[112]; };           // text: as shown, with | between them
+struct OwnCmd { wchar_t name[kRunName], line[kRunLine]; KeySet keys; RunHow how; bool menu; };
+static KeySet* g_keys[cCount];                          // null: the usual ones
+static Arr<OwnCmd*> g_own;
+static Arr<wchar_t*> g_unknown;                         // keys in the settings for commands that only a newer version has
+
+static bool HasKey(const Keys& k, Hotkey x) { for (Hotkey y : k) if (x.vk && x == y) return true; return false; }
+// Those without a line in the table can't be changed: they are what the arrows and so on do in a list.
+static void UsualKeys(const CmdInfo& c, Keys& k) {
+    int n = 0;
+    for (Hotkey& x : k) x = {};
+    if (c.vk) k[n++] = {c.vk, c.mods};
+    if (c.vk2) k[n++] = {c.vk2, c.mods};
+    for (auto& m : kMoreKeys) if (m.c == c.id && n < kMostKeys) k[n++] = {m.vk, m.mods};
+}
+static void KeysNow(const CmdInfo& c, Keys& k) { if (KeySet* s = g_keys[c.id]) memcpy(k, s->k, sizeof k); else UsualKeys(c, k); }
+static void KeysNow(int who, Keys& k) { if (who >= kOwn) memcpy(k, g_own[who - kOwn]->keys.k, sizeof k); else KeysNow(*FindCmd((Cmd)who), k); }
+static const wchar_t* NameOf(int who) { return who >= kOwn ? g_own[who - kOwn]->name : FindCmd((Cmd)who)->name; }
+static Str KeysOf(const CmdInfo& c) { return g_keys[c.id] ? Str{g_keys[c.id]->text} : c.keys ? Str{c.keys} : Str{}; }
+static Str KeysOf(Cmd c) { return KeysOf(*FindCmd(c)); }
+static Str FirstKey(Cmd c) { Str s = KeysOf(c); return s.substr(0, Min(s.find(L'|'), s.size())); }
+
+static void SetKeys(int who, const Keys& from) {
+    Keys k{}, usual{};
+    int n = 0, same = 0;
+    for (Hotkey x : from) if (x.vk && !HasKey(k, x)) k[n++] = x;
+    KeySet* s;
+    if (who >= kOwn) s = &g_own[who - kOwn]->keys;
+    else {
+        UsualKeys(*FindCmd((Cmd)who), usual);
+        for (Hotkey x : usual) if (x.vk) same += HasKey(k, x) ? 1 : 100;
+        if (same == n) { free(g_keys[who]); g_keys[who] = nullptr; return; }
+        s = g_keys[who] ? g_keys[who] : (KeySet*)malloc(sizeof(KeySet));
+        if (!s) abort();
+        g_keys[who] = s;
+    }
+    memcpy(s->k, k, sizeof k);
+    s->text[0] = 0;
+    auto put = [&](const wchar_t* t) { if (s->text[0]) wcscat_s(s->text, L"|"); wcscat_s(s->text, t); };
+    wchar_t b[48];
+    for (int i = 0; i < n; i++) put(KeyText(k[i], b).data());
+    if (n < 2 && who == cUp) put(L"Left|Backspace");
+    if (n < 3 && who == cMark) put(L"Space");
+    if (n < 3 && (who == cOpen || who == cRestore)) put(L"Enter");
+}
+// The first other one that has this key, or cNone.
+static int KeyOwner(Hotkey x, int but) {
+    Keys k;
+    for (const CmdInfo& c : kCmds) if (c.id != but) { KeysNow(c, k); if (HasKey(k, x)) return c.id; }
+    for (int i = kOwn; i < kOwn + g_own.n; i++) if (i != but && HasKey(g_own[i - kOwn]->keys.k, x)) return i;
+    return cNone;
+}
+static void DropKey(int who, Hotkey x) {
+    Keys k;
+    KeysNow(who, k);
+    for (Hotkey& y : k) if (y == x) y = {};
+    SetKeys(who, k);
+}
+// Keys that who no longer wants go back to the command that usually has them, if it only lost some.
+static void GiveBack(const Keys& free_ones, int who) {
+    for (Hotkey x : free_ones) {
+        if (!x.vk || KeyOwner(x, -1)) continue;
+        for (const CmdInfo& c : kCmds) {
+            Keys usual, k;
+            UsualKeys(c, usual);
+            if (!g_keys[c.id] || c.id == who || !HasKey(usual, x)) continue;
+            KeysNow(c, k);
+            bool lost = true;
+            for (Hotkey y : k) lost &= !y.vk || HasKey(usual, y);
+            for (Hotkey& y : k) if (lost && !y.vk) { y = x; break; }
+            if (lost) SetKeys(c.id, k);
+        }
+    }
+}
+// Each key does one thing, so others lose the ones given here.
+static void TakeKeys(int who, const Keys& k) {
+    for (Hotkey x : k) if (x.vk) while (int o = KeyOwner(x, who)) DropKey(o, x);
+    SetKeys(who, k);
+}
+static void GiveKeys(int who, const Keys& k) {
+    Keys old, gone{};
+    KeysNow(who, old);
+    TakeKeys(who, k);
+    for (int i = 0; i < kMostKeys; i++) if (!HasKey(k, old[i])) gone[i] = old[i];
+    GiveBack(gone, who);
+}
+
+// Texts say what the usual key is. This puts in the one that the command has now, or its name if it has none.
+static const wchar_t* Say(const wchar_t* text) {
+    bool any = false;
+    for (KeySet* s : g_keys) any |= s != nullptr;
+    if (!any) return text;
+    static wchar_t ring[4][400];
+    static int turn;
+    wchar_t* out = ring[turn++ & 3];
+    int n = 0;
+    auto put = [&](Str s) { for (wchar_t c : s) if (n < (int)ARRAYSIZE(ring[0]) - 1) out[n++] = c; };
+    auto part = [](wchar_t c) { return c == '+' || IsCharAlphaNumericW(c); };
+    for (const wchar_t* p = text; *p;) {
+        const CmdInfo* hit = nullptr;
+        size_t len = 0;
+        if (p == text || !part(p[-1])) for (const CmdInfo& c : kCmds) {
+            if (!g_keys[c.id] || !c.keys || !c.vk || c.id == cUp) continue;
+            size_t k = wcscspn(c.keys, L"|");
+            if (!wcsncmp(p, c.keys, k) && !part(p[k])) { hit = &c; len = k; }
+        }
+        if (!hit) { put({p++, 1}); continue; }
+        Str key = FirstKey(hit->id);
+        bool aside = key.empty() && n > 1 && out[n - 1] == '(' && p[len] == ')';        // "Refresh (F5)" is just "Refresh"
+        p += len + aside;
+        if (aside) n -= 2;
+        else if (key.empty()) { put(L"\u201C"); put(hit->name); put(L"\u201D"); }
+        else put(key);
+    }
+    out[n] = 0;
+    return out;
+}
 
 // ---------------------------------------------------------------------- tabs
 static Tab& Cur(Pane* p = nullptr) { if (!p) p = g_focus; return *p->tabs[p->active]; }
@@ -280,10 +412,12 @@ static bool IsList(Pane* p) { return p && p->tabs.n && Cur(p).kind == Kind::File
 static bool IsFiles(Pane* p) { return IsList(p) && !Cur(p).arc && !Cur(p).net; }      // a real folder, which things can be put in
 static bool NotHere(const CmdInfo& c, const Tab& t) { return t.kind == Kind::Files && c.when & FilesOnly && ((t.arc && !(c.when & InArc)) || (t.net && !(c.when & InNet))); }
 static bool ServerOf(const wchar_t* path, wchar_t (&out)[80]);
-static Standard g_standard;             // as last read
+static bool g_standard;                 // as last read
+static WinE g_win_e;
 static bool Allowed(const CmdInfo& c, const Tab& t) {
-    if (c.id == cStandard) return g_standard != Standard::Yes;
-    if (c.id == cNotStandard) return g_standard != Standard::No;
+    if (c.id == cNotStandard) return g_standard;
+    if (c.id == cWinE) return g_win_e != WinE::On && g_settings_on;
+    if (c.id == cNotWinE) return g_win_e != WinE::Off && g_settings_on;
     bool bin = InBinTab(t);
     if (c.when & BinOnly) return bin;
     if (NotHere(c, t)) return false;
@@ -920,6 +1054,15 @@ static void ChooseApp(Ui& ui, const wchar_t* path) {
     if (g_apps.n) ui.OpenPalette(kApps, g_pal);
     else ui.Toast(L"No app is set up to open this file", icon::Info);
 }
+// Programs of Windows by their full path: a bare name would be looked for in the folder that is shown first.
+static const wchar_t* WindowsProgram(const wchar_t* name) {
+    static wchar_t p[MAX_PATH];
+    UINT n = GetSystemWindowsDirectoryW(p, MAX_PATH - 64);
+    if (!n || n > MAX_PATH - 64) return name;
+    wcscat_s(p, L"\\");
+    wcscat_s(p, name);
+    return p;
+}
 // Without Windows' own message if it fails.
 static bool Start(Ui& ui, const wchar_t* verb, const wchar_t* file, const wchar_t* args, const wchar_t* dir) {
     SHELLEXECUTEINFOW x{sizeof x};
@@ -1263,6 +1406,7 @@ static void OnPost(Ui& ui, void* msg) {
         break;
     }
     case MsgKind::Signed: OnSigned(ui, (SignedMsg*)m); break;
+    case MsgKind::Run: OnRun(ui, (RunMsg*)m); return;
     case MsgKind::Eject: {
         EjectMsg* x = (EjectMsg*)m;
         wchar_t b[120];
@@ -1302,15 +1446,15 @@ static void OnPost(Ui& ui, void* msg) {
             Str r = Reason(d->hr, why);
             ui.Toast(Fmt(b, d->turn == Turn::Undo ? L"Could not undo %s %d %s. %.*s" : L"Could not %s %d %s. %.*s", d->turn == Turn::Undo ? doing[(int)d->op] : fail[(int)d->op], d->count, noun, Min((int)r.size(), 110), r.data()), icon::Info);
         }
-        else if (d->hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(steps ? L"The drive is full, so not everything was copied. Ctrl+Z takes the copies back" : L"The drive is full, so nothing was changed", icon::Info);
-        else if (d->aborted) ui.Toast(steps ? L"Stopped before finishing. Ctrl+Z undoes what was done" : L"Stopped, and nothing was changed", icon::Info);
+        else if (d->hr == HRESULT_FROM_WIN32(ERROR_DISK_FULL)) ui.Toast(Say(steps ? L"The drive is full, so not everything was copied. Ctrl+Z takes the copies back" : L"The drive is full, so nothing was changed"), icon::Info);
+        else if (d->aborted) ui.Toast(Say(steps ? L"Stopped before finishing. Ctrl+Z undoes what was done" : L"Stopped, and nothing was changed"), icon::Info);
         else if (d->blocked) {
             wchar_t why[200];
             Str r = d->why ? Reason(d->why, why) : Str(L"Something else has the name now");
             ui.Toast(Fmt(b, L"%d %s could not be put back. %.*s", d->blocked, d->blocked == 1 ? L"item" : L"items", Min((int)r.size(), 110), r.data()), icon::Info);
         }
-        else if (d->forever && d->op != Op::Erase) ui.Toast(Fmt(b, steps ? L"Deleted %d %s for good. Ctrl+Z brings back the rest" : L"Deleted %d %s for good", d->forever, d->forever == 1 ? L"item" : L"items"), icon::Check);
-        else if (d->skipped) ui.Toast(Fmt(b, steps ? L"Skipped %d %s. Ctrl+Z undoes the rest" : L"Skipped %d %s, so nothing was changed", d->skipped, d->skipped == 1 ? L"item" : L"items"), icon::Info);
+        else if (d->forever && d->op != Op::Erase) ui.Toast(Fmt(b, Say(steps ? L"Deleted %d %s for good. Ctrl+Z brings back the rest" : L"Deleted %d %s for good"), d->forever, d->forever == 1 ? L"item" : L"items"), icon::Check);
+        else if (d->skipped) ui.Toast(Fmt(b, Say(steps ? L"Skipped %d %s. Ctrl+Z undoes the rest" : L"Skipped %d %s, so nothing was changed"), d->skipped, d->skipped == 1 ? L"item" : L"items"), icon::Info);
         else if (d->unsaved) ui.Toast(Fmt(b, L"Copied %d %s. %d could not be saved", d->count, noun, d->unsaved), icon::Info);
         else if (d->inside) ui.Toast(L"A folder can't go inside itself", icon::Info);
         else if (d->unread) ui.Toast(Fmt(b, L"%d %s could not be read, so %s not in the zip file", d->unread, d->unread == 1 ? L"item" : L"items", d->unread == 1 ? L"it is" : L"they are"), icon::Info);
@@ -1328,7 +1472,7 @@ static void OnPost(Ui& ui, void* msg) {
             else if (d->missing) ui.Toast(Fmt(b, L"%s %s %d %s, except %d that could not be found", verb, doing[(int)d->op], d->count, noun, d->missing), icon::Undo);
             else if (replaced) ui.Toast(Fmt(b, L"%s %s %d %s. Files that were replaced for good can't be brought back", verb, doing[(int)d->op], d->count, noun), icon::Undo);
             else ui.Toast(Fmt(b, L"%s %s %d %s", verb, doing[(int)d->op], d->count, noun), icon::Undo);
-        } else if (replaced) ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it, except for %d %s replaced for good" : L"%s %d %s", done[(int)d->op], d->count, noun, replaced, replaced == 1 ? L"file" : L"files"), icon::Check);
+        } else if (replaced) ui.Toast(Fmt(b, Say(steps ? L"%s %d %s. Ctrl+Z undoes it, except for %d %s replaced for good" : L"%s %d %s"), done[(int)d->op], d->count, noun, replaced, replaced == 1 ? L"file" : L"files"), icon::Check);
         else if (pasted && steps) {
             // Show it, and offer to change the name.
             wchar_t up[kMaxPath];
@@ -1343,9 +1487,9 @@ static void OnPost(Ui& ui, void* msg) {
         }
         else if (d->unpacked && steps) {
             const wchar_t* leaf = wcsrchr(made, L'\\');
-            ui.Toast(Fmt(b, L"Unpacked to \u201C%.80s\u201D. Ctrl+Z undoes it", leaf ? leaf + 1 : made), icon::Check);
+            ui.Toast(Fmt(b, Say(L"Unpacked to \u201C%.80s\u201D. Ctrl+Z undoes it"), leaf ? leaf + 1 : made), icon::Check);
         }
-        else ui.Toast(Fmt(b, steps ? L"%s %d %s. Ctrl+Z undoes it" : L"%s %d %s", done[(int)d->op], d->count, noun), icon::Check);
+        else ui.Toast(Fmt(b, Say(steps ? L"%s %d %s. Ctrl+Z undoes it" : L"%s %d %s"), done[(int)d->op], d->count, noun), icon::Check);
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files) {
             t->changed_at = ui.time - 1;
             if (t->dupes && d->turn != Turn::First) { t->changed_at = 0; Load(ui, *t); }       // files may be back that the list no longer has
@@ -2009,7 +2153,7 @@ static void SideTo(Ui& ui, const SideRow& row, int at) {
 }
 static void EnterSidebar(Ui& ui, int sec) {
     if (ui.window.W() <= kSideMin) { ui.Toast(L"The window is too narrow for the sidebar", icon::Info); return; }
-    if (sec == 0 && !g_bookmarks.n) { ui.Toast(L"No bookmarks yet. Ctrl+D adds this folder", icon::Star); return; }
+    if (sec == 0 && !g_bookmarks.n) { ui.Toast(Say(L"No bookmarks yet. Ctrl+D adds this folder"), icon::Star); return; }
     g_side = true;
     (sec == 0 ? g_open_marks : sec == 1 ? g_open_drives : g_open_places) = true;
     Arr<SideRow>& rows = SideRows();
@@ -2117,6 +2261,8 @@ static bool OnTab(Ui& ui, Str s, Vec2 at) {
     return true;
 }
 
+#include "custom.inl"
+
 static void Exec(Ui& ui, Cmd c) {
     if (!g_focus->tabs.n) return;
     Tab& t = Cur();
@@ -2136,6 +2282,8 @@ static void Exec(Ui& ui, Cmd c) {
 
     switch (c) {
     case cPalette: ui.OpenPalette(kCmdPalette, g_pal); break;
+    case cCustomize: OpenKeyList(ui, true); break;
+    case cNewOwn: OpenOwn(ui, kNewOwn, false); break;
     case cGoTo: ui.OpenPalette(kGoTo, g_pal); break;
     case cGoMarks: case cGoDrives: case cGoPlaces: EnterSidebar(ui, c - cGoMarks); break;
     case cRenameAll: OpenRename(ui, t); break;
@@ -2190,7 +2338,7 @@ static void Exec(Ui& ui, Cmd c) {
         if (!Start(ui, L"edit", p, nullptr, t.path) && GetLastError() != ERROR_CANCELLED) {
             wchar_t q[kMaxPath + 4];
             Fmt(q, L"\"%s\"", p);
-            if (!Start(ui, nullptr, L"notepad.exe", q, t.path)) ChooseApp(ui, p);
+            if (!Start(ui, nullptr, WindowsProgram(L"notepad.exe"), q, t.path)) ChooseApp(ui, p);
         }
         break;
     case cCopyRight: case cCopyLeft: case cMoveRight: case cMoveLeft: {
@@ -2246,17 +2394,23 @@ static void Exec(Ui& ui, Cmd c) {
         if (all > 1 && OpenWindow(ui, t, false)) CloseTab(ui, g_focus, g_focus->active);
         break;
     }
-    case cStandard: case cNotStandard: {
-        bool on = c == cStandard, ok = SetStandard(on);
+    case cWinE: case cNotWinE: {
+        g_win_e = SetWinE(c == cWinE);
+        bool ok = c == cWinE ? g_win_e != WinE::Off : g_win_e == WinE::Off;
+        ui.Toast(!ok ? L"Windows did not allow that" : c == cNotWinE ? L"Win+E opens File Explorer again" : g_win_e == WinE::On ? L"Win+E opens Dirk now, and after each sign-in. Keep dirk.exe where it is" : L"Win+E opens Dirk from the next sign-in on", ok ? info.icon : icon::Info);
+        break;
+    }
+    case cNotStandard: {
+        bool ok = DropStandard();
         g_standard = IsStandard();
-        ui.Toast(!ok ? L"Windows did not allow all of that" : on ? L"Folders and Win+E open in Dirk now. Keep dirk.exe where it is" : L"Folders open as they did before", ok ? info.icon : icon::Info);
+        ui.Toast(ok ? L"Folders open as they did before" : L"Windows did not allow all of that", ok ? info.icon : icon::Info);
         break;
     }
     case cUndo: case cRedo: Undo(ui, c == cRedo); break;
     case cQuit: ui.Quit(); break;
     case cOtherPane: SetFocus(ui, other); break;
     case cSplit: {
-        if (other) { ui.Toast(L"There are two panes already. Ctrl+Shift+W closes this one", icon::Info); break; }
+        if (other) { ui.Toast(Say(L"There are two panes already. Ctrl+Shift+W closes this one"), icon::Info); break; }
         Pane* n = NewPane();
         NewTab(ui, n, Kind::Files, here);
         SetFocus(ui, n);
@@ -2426,13 +2580,13 @@ static void Exec(Ui& ui, Cmd c) {
         if (!e) { Start(ui, L"open", t.path, nullptr, nullptr); break; }      // this verb stays with Explorer, also if Dirk is the default
         wchar_t arg[kMaxPath + 16];
         Fmt(arg, L"/select,\"%s\"", p);
-        Start(ui, nullptr, L"explorer.exe", arg, nullptr);
+        Start(ui, nullptr, WindowsProgram(L"explorer.exe"), arg, nullptr);
         break;
     }
     case cTerminal: {
-        wchar_t arg[kMaxPath + 16];
+        wchar_t arg[kMaxPath + 16], wt[kMaxPath];
         Fmt(arg, L"-d \"%s\\.\"", t.path);      // the trailing dot keeps "C:\" from escaping the quote
-        if (!Start(ui, nullptr, L"wt.exe", arg, t.path)) Start(ui, nullptr, L"powershell.exe", nullptr, t.path);
+        if (!InPath(L"wt.exe", wt, false) || !Start(ui, nullptr, wt, arg, t.path)) Start(ui, nullptr, WindowsProgram(L"System32\\WindowsPowerShell\\v1.0\\powershell.exe"), nullptr, t.path);
         break;
     }
     case cProperties: {
@@ -2520,18 +2674,18 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
     wchar_t up[kMaxPath];
     r = r.Inset(4, 3);
     if (!files) { ui.Text(r.Inset(8, 0), t.title, {}, th.muted); return; }
-    if (ui.IconButton(r.CutLeft(26), icon::Back, L"Back (Alt+Left)", t.back.n, 12)) Exec(ui, cBack);
-    if (ui.IconButton(r.CutLeft(26), icon::Forward, L"Forward (Alt+Right)", t.fwd.n, 12)) Exec(ui, cForward);
+    if (ui.IconButton(r.CutLeft(26), icon::Back, Say(L"Back (Alt+Left)"), t.back.n, 12)) Exec(ui, cBack);
+    if (ui.IconButton(r.CutLeft(26), icon::Forward, Say(L"Forward (Alt+Right)"), t.fwd.n, 12)) Exec(ui, cForward);
     if (ui.IconButton(r.CutLeft(26), icon::Up, L"Up (Backspace)", ParentOf(t.path, up), 12)) Exec(ui, cUp);
     bool star = IsBookmark(t.path);
-    if (ui.IconButton(r.CutLeft(26), star ? icon::StarFill : icon::Star, star ? L"Remove bookmark (Ctrl+D)" : L"Bookmark this folder (Ctrl+D)", true, 12)) Exec(ui, cBookmark);
+    if (ui.IconButton(r.CutLeft(26), star ? icon::StarFill : icon::Star, star ? Say(L"Remove bookmark (Ctrl+D)") : Say(L"Bookmark this folder (Ctrl+D)"), true, 12)) Exec(ui, cBookmark);
     r.CutLeft(4);
     if (InBinTab(t)) {
         if (ui.IconButton(r.CutRight(26), icon::Delete, L"Empty the Recycle Bin", t.list && t.list->bin && t.list->items.n, 12)) Exec(ui, cEmptyBin);
         if (ui.IconButton(r.CutRight(26), icon::Undo, L"Restore (Enter)", t.cursor >= 0, 12)) Exec(ui, cRestore);
     }
-    if (ui.IconButton(r.CutRight(26), icon::More, L"Item menu (F10)", true, 12)) ui.OpenMenu(kContext, {r.x1 + 26, r.y1 + 4});
-    if (ui.IconButton(r.CutRight(26), t.zoom < 3 ? icon::Grid : icon::List, t.zoom < 3 ? L"Thumbnails (Alt+G)" : L"Details (Alt+G)", true, 12)) Exec(ui, cGrid);
+    if (ui.IconButton(r.CutRight(26), icon::More, Say(L"Item menu (F10)"), true, 12)) ui.OpenMenu(kContext, {r.x1 + 26, r.y1 + 4});
+    if (ui.IconButton(r.CutRight(26), t.zoom < 3 ? icon::Grid : icon::List, t.zoom < 3 ? Say(L"Thumbnails (Alt+G)") : Say(L"Details (Alt+G)"), true, 12)) Exec(ui, cGrid);
     r.CutRight(4);
 
     // The branch, how far it is from the one it follows, and how much has changed.
@@ -2608,7 +2762,7 @@ static void NavBar(Ui& ui, Rect r, Tab& t) {
         if (i < n - 1 && r.W() > 12) ui.Icon(r.CutLeft(12), icon::ChevronRight, 7, th.faint);
     }
     Signal rest = ui.Interact(ui.MakeId(999), r);
-    ui.Tooltip(rest, 0, L"Click to type a path (Ctrl+L)");
+    ui.Tooltip(rest, 0, Say(L"Click to type a path (Ctrl+L)"));
     if (rest.hot) ui.SetCursor(Cursor::Text);
     ui.PopId();
     ui.PopClip();
@@ -2677,9 +2831,9 @@ static void SidebarView(Ui& ui, Rect r) {
     ui.Fill({top.x0, top.y1 - 1, top.x1, top.y1}, th.border);
     ui.PushId(0x51DE);
     top = top.Inset(4, 3);
-    if (ui.IconButton(top.CutLeft(28), icon::Sidebar, L"Hide sidebar (Ctrl+B)", true, 13)) Exec(ui, cSidebar);
-    if (ui.IconButton(top.CutRight(28), icon::Bolt, L"All commands (F1)", true, 13)) Exec(ui, cPalette);
-    if (ui.IconButton(top.CutRight(28), icon::Search, L"Go to folder (Ctrl+P)", true, 13)) Exec(ui, cGoTo);
+    if (ui.IconButton(top.CutLeft(28), icon::Sidebar, Say(L"Hide sidebar (Ctrl+B)"), true, 13)) Exec(ui, cSidebar);
+    if (ui.IconButton(top.CutRight(28), icon::Bolt, Say(L"All commands (F1)"), true, 13)) Exec(ui, cPalette);
+    if (ui.IconButton(top.CutRight(28), icon::Search, Say(L"Go to folder (Ctrl+P)"), true, 13)) Exec(ui, cGoTo);
 
     if (g_perf) {
         static double sampled = -10;
@@ -2721,7 +2875,7 @@ static void SidebarView(Ui& ui, Rect r) {
     in.y1 = in.y0 + 10000;
     ui.Section(in.CutTop(26), L"Bookmarks", icon::Star, g_open_marks);
     if (g_open_marks) {
-        if (!g_bookmarks.n) ui.Text(in.CutTop(24).Inset(30, 0), L"Ctrl+D adds this folder", {Font::Text, 11.5f}, th.faint);
+        if (!g_bookmarks.n) ui.Text(in.CutTop(24).Inset(30, 0), Say(L"Ctrl+D adds this folder"), {Font::Text, 11.5f}, th.faint);
         for (int i = 0; i < g_bookmarks.n; i++) {
             const wchar_t* p = g_bookmarks[i];
             PlaceRow(ui, in.CutTop(24), 5000 + i, LeafOf(p), p, IsNet(p) ? icon::Network : icon::Folder, nullptr, row++ == at);
@@ -3059,12 +3213,12 @@ message:
     } else if (ArcError arc = (ArcError)t.list->arc; arc != ArcError::None) {
         bool word = arc == ArcError::Password || arc == ArcError::Wrong;
         ui.Empty(r, word || arc == ArcError::NoCrypt ? icon::Lock : icon::Zip, word ? L"This archive has a password" : ArcText(arc),
-                   word ? L"Press Enter to type it." : arc == ArcError::NotOne || arc == ArcError::Odd || arc == ArcError::NoCrypt ? L"Go up, and Shift+Enter opens it with its own app." : L"What is in it can't be listed.");
+                   word ? L"Press Enter to type it." : arc == ArcError::NotOne || arc == ArcError::Odd || arc == ArcError::NoCrypt ? Say(L"Go up, and Shift+Enter opens it with its own app.") : L"What is in it can't be listed.");
     } else if (t.list->error) {
         if (NetMessage(ui, r, t)) return;
         if (t.list->error == (DWORD)FVE_E_LOCKED_VOLUME) {
             wchar_t b[64];
-            ui.Empty(r, icon::Lock, Fmt(b, L"Drive %c: is locked with BitLocker", t.path[0]), L"Unlock it in File Explorer, then press F5 here.");
+            ui.Empty(r, icon::Lock, Fmt(b, L"Drive %c: is locked with BitLocker", t.path[0]), Say(L"Unlock it in File Explorer, then press F5 here."));
             return;
         }
         if (t.path[1] == ':' && !(DriveMask() >> ((FoldCase(t.path[0]) - 'a') & 31) & 1)) {
@@ -3078,21 +3232,21 @@ message:
     } else if (t.list->bin && !t.filter.len) ui.Empty(r, icon::Delete, L"The Recycle Bin is empty", L"What you delete can be restored from here.");
     else if (t.list->bin) ui.Empty(r, icon::Search, L"No matches", L"Press Esc to show everything in the Recycle Bin.");
     else if (t.net && t.filter.len) ui.Empty(r, icon::Search, L"No matches", L"Press Esc to show everything.");
-    else if (t.net && t.list->more) ui.Empty(r, icon::Network, L"Looking for computers\u2026", L"Ctrl+L and a name goes straight to one.");
-    else if (t.net && !t.path[2]) ui.Empty(r, icon::Network, L"No computers show themselves here", L"Most can still be opened: Ctrl+L, and the name after \\\\.");
-    else if (t.net) ui.Empty(r, icon::Folder, L"Nothing is shared here for everyone to see", L"Hidden shares can be opened by name: Ctrl+L and the path.");
+    else if (t.net && t.list->more) ui.Empty(r, icon::Network, L"Looking for computers\u2026", Say(L"Ctrl+L and a name goes straight to one."));
+    else if (t.net && !t.path[2]) ui.Empty(r, icon::Network, L"No computers show themselves here", Say(L"Most can still be opened: Ctrl+L, and the name after \\\\."));
+    else if (t.net) ui.Empty(r, icon::Folder, L"Nothing is shared here for everyone to see", Say(L"Hidden shares can be opened by name: Ctrl+L and the path."));
     else if (t.dupes && (t.job || t.unsorted)) ui.Empty(r, icon::Copy, L"Looking for duplicates\u2026", t.path);
-    else if (t.dupes && !t.filter.len) ui.Empty(r, icon::Check, L"No duplicates", t.list->skipped ? L"Files ignored by git were left out. Ctrl+I includes them." : L"No two files here or below have the same content.");
+    else if (t.dupes && !t.filter.len) ui.Empty(r, icon::Check, L"No duplicates", t.list->skipped ? Say(L"Files ignored by git were left out. Ctrl+I includes them.") : L"No two files here or below have the same content.");
     else if (t.job || t.unsorted) ui.Empty(r, icon::Search, L"Searching\u2026", t.path);
     else if (t.arc && t.filter.len && t.search) ui.Empty(r, icon::Search, L"No matches in this archive", L"Press Esc to leave the search.");
     else if (t.arc && !t.filter.len) ui.Empty(r, icon::Zip, L"There is nothing in here", {});
     else if (t.filter.len && t.search) ui.Empty(r, icon::Search, L"No matches",
-        t.list->skipped ? g_hidden ? L"Files ignored by git were skipped. Ctrl+I includes them." : L"Hidden and git-ignored files were skipped. Ctrl+H and Ctrl+I include them." :
-        g_hidden ? L"Press Esc to leave the search." : L"Hidden folders were skipped. Ctrl+H includes them.");
+        t.list->skipped ? g_hidden ? Say(L"Files ignored by git were skipped. Ctrl+I includes them.") : Say(L"Hidden and git-ignored files were skipped. Ctrl+H and Ctrl+I include them.") :
+        g_hidden ? L"Press Esc to leave the search." : Say(L"Hidden folders were skipped. Ctrl+H includes them."));
     else if (WantsGit(ParseQuery(t.filter.View()))) ui.Empty(r, icon::Check, GitOf(t.path) ? L"Git sees no changes here" : L"Not in a git repository", L"Press Esc to show everything.");
-    else if (t.filter.len) ui.Empty(r, icon::Search, L"No matches in this folder", L"Press Ctrl+F to search subfolders too.");
-    else if (t.list->ignored) ui.Empty(r, icon::Folder, L"Git ignores everything in this folder", L"Press Ctrl+I to show it.");
-    else ui.Empty(r, icon::Folder, L"This folder is empty", L"Press Ctrl+Shift+N to create a folder in it.");
+    else if (t.filter.len) ui.Empty(r, icon::Search, L"No matches in this folder", Say(L"Press Ctrl+F to search subfolders too."));
+    else if (t.list->ignored) ui.Empty(r, icon::Folder, L"Git ignores everything in this folder", Say(L"Press Ctrl+I to show it."));
+    else ui.Empty(r, icon::Folder, L"This folder is empty", Say(L"Press Ctrl+Shift+N to create a folder in it."));
 }
 
 // Why a folder on a server can't be shown, and what to do about it. False if that is no matter of the network.
@@ -3106,10 +3260,10 @@ static bool NetMessage(Ui& ui, Rect r, Tab& t) {
         if (t.net) ui.Empty(r, icon::Lock, Fmt(a, L"%s doesn't let you in", s), L"Press Enter to sign in with another name.");
         else ui.Empty(r, icon::Lock, p && !t.path[3] ? L"You don't have access to this drive" : AtTop(t.path) ? L"You don't have access to this share" : L"You don't have access to this folder", Fmt(b, L"Press Enter to sign in to %s with another name.", s));
         return true;
-    case NetWhy::Conflict: ui.Empty(r, icon::Lock, Fmt(a, L"Windows uses another name on %s", s), L"Close what is open from there, then press F5."); return true;
+    case NetWhy::Conflict: ui.Empty(r, icon::Lock, Fmt(a, L"Windows uses another name on %s", s), Say(L"Close what is open from there, then press F5.")); return true;
     case NetWhy::NoShare: ui.Empty(r, icon::Folder, Fmt(a, L"%s has no such share", s), p ? Str{p->share} : Str{L"Backspace shows those that it has."}); return true;
-    case NetWhy::NoNetwork: ui.Empty(r, icon::Network, L"This PC has no network connection", L"Press F5 to try again."); return true;
-    case NetWhy::NoAnswer: ui.Empty(r, icon::Network, Fmt(a, L"%s doesn't answer", s), p ? L"It may be off, or on another network. Press F5 to try again." : L"Is the name right, and is it on? Press F5 to try again."); return true;
+    case NetWhy::NoNetwork: ui.Empty(r, icon::Network, L"This PC has no network connection", Say(L"Press F5 to try again.")); return true;
+    case NetWhy::NoAnswer: ui.Empty(r, icon::Network, Fmt(a, L"%s doesn't answer", s), Say(p ? L"It may be off, or on another network. Press F5 to try again." : L"Is the name right, and is it on? Press F5 to try again.")); return true;
     default: break;
     }
     if (!t.net) return false;
@@ -3300,6 +3454,20 @@ static bool FromSidebar(const CmdInfo& c) {
     for (Cmd k : {cPath, cBack, cForward, cRefresh, cBookmark, cFilter, cSearch}) if (c.id == k) return true;
     return false;
 }
+// While a text field has the keys, those that it needs itself are its own. numpad: this key also types a character.
+static bool TookKey(Ui& ui, const Keys& keys, bool typing, bool& numpad) {
+    for (Hotkey k : keys) {
+        bool ctrl = k.mods & ModCtrl, alt = k.mods & ModAlt, shift = k.mods & ModShift, sign = !ctrl && !alt && (k.vk == VK_ADD || k.vk == VK_SUBTRACT || k.vk == VK_MULTIPLY || k.vk == VK_DIVIDE), field = sign || (!alt && k.vk == VK_DELETE);
+        if (ctrl && !alt) {
+            for (int vk : {VK_LEFT, VK_RIGHT, VK_HOME, VK_END, VK_BACK}) field |= k.vk == vk;
+            for (int vk : {'A', 'C', 'V', 'X', 'Y', 'Z'}) field |= k.vk == vk && !shift;
+        }
+        if (!k.vk || (typing && field) || !ui.Key(k.vk, k.mods)) continue;
+        numpad |= sign;
+        return true;
+    }
+    return false;
+}
 static void Shortcuts(Ui& ui) {
     if (ui.MouseButton(3)) Exec(ui, cBack);
     if (ui.MouseButton(4)) Exec(ui, cForward);
@@ -3308,21 +3476,17 @@ static void Shortcuts(Ui& ui) {
     bool typing = ui.Typing();
     bool numpad = false;
     for (const CmdInfo& c : kCmds) {
-        if (!c.vk || (typing && c.when & NotTyping)) continue;
-        if (NotHere(c, Cur()) && !side && (ui.Key(c.vk, c.mods) || (c.vk2 && ui.Key(c.vk2, c.mods)))) { ui.Toast(Cur().net ? L"That only works inside a share. Open one first" : L"That doesn't work inside an archive. Copy the files out first", icon::Info); continue; }
-        if (!Allowed(c, Cur()) || (side && !FromSidebar(c))) continue;
-        if (!ui.Key(c.vk, c.mods) && !(c.vk2 && ui.Key(c.vk2, c.mods))) continue;
-        numpad |= c.vk == VK_ADD;
+        if (typing && c.when & NotTyping) continue;
+        bool fits = Allowed(c, Cur()) && (!side || FromSidebar(c));
+        if (!fits && (side || !NotHere(c, Cur()))) continue;
+        Keys k;
+        KeysNow(c, k);
+        if (!TookKey(ui, k, typing, numpad)) continue;
+        if (!fits) { ui.Toast(Cur().net ? L"That only works inside a share. Open one first" : L"That doesn't work inside an archive. Copy the files out first", icon::Info); continue; }
         Exec(ui, c.id);
         if (!g_focus->tabs.n) return;
     }
-    for (auto& k : kMoreKeys) {
-        const CmdInfo& c = *FindCmd(k.c);
-        if ((typing && c.when & NotTyping) || !Allowed(c, Cur()) || (side && !FromSidebar(c)) || !ui.Key(k.vk, k.mods)) continue;
-        numpad |= k.vk == VK_MULTIPLY;
-        Exec(ui, k.c);
-        if (!g_focus->tabs.n) return;
-    }
+    for (int i = 0; i < g_own.n; i++) if (TookKey(ui, g_own[i]->keys.k, typing, numpad)) { RunOwn(ui, *g_own[i]); break; }
     if (!typing) for (int i = 0; i < 9; i++) if (ui.Key('1' + i, ModCtrl)) g_focus->active = i == 8 ? g_focus->tabs.n - 1 : Min(i, g_focus->tabs.n - 1);
     if (side) {
         Str s = ui.Typed();         // typing filters, from here too
@@ -3340,15 +3504,15 @@ static void Popups(Ui& ui) {
     // Context menu: the same commands as everywhere else, with their keys beside them.
     if (ui.IsOpen(kContext) && InBinTab(t)) {
         bool e = At(t, t.cursor);
-        MenuItem items[] = {{icon::Undo, L"Restore", L"Enter", false, !e}, {icon::Delete, L"Delete permanently", L"Del", false, !e}, {icon::Copy, L"Copy original path", L"Ctrl+Shift+C", false, !e},
+        MenuItem items[] = {{icon::Undo, L"Restore", L"Enter", false, !e}, {icon::Delete, L"Delete permanently", KeysOf(cDelete), false, !e}, {icon::Copy, L"Copy original path", KeysOf(cCopyPath), false, !e},
                             {0, {}, {}, true}, {icon::Delete, L"Empty the Recycle Bin", {}, false, !t.list || !t.list->items.n}};
         static const Cmd cmds[] = {cRestore, cDelete, cCopyPath, cNone, cEmptyBin};
         int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
         if (pick >= 0) { Exec(ui, cmds[pick]); return; }
     } else if (ui.IsOpen(kContext) && t.net) {
         bool e = At(t, t.cursor), top = !t.path[2];
-        MenuItem items[] = {{icon::Folder, L"Open", L"Enter", false, !e}, {icon::OpenNew, L"Open in new tab", L"Ctrl+O", false, !e}, {icon::OpenNew, L"Open in other pane", L"Ctrl+Enter", false, !e}, {0, {}, {}, true},
-                            {icon::Copy, L"Copy path", L"Ctrl+Shift+C"}, {icon::Star, L"Bookmark this page", L"Ctrl+D"}, {icon::Refresh, L"Refresh", L"F5"}, {icon::Lock, L"Sign in to this server\u2026", {}, false, top}};
+        MenuItem items[] = {{icon::Folder, L"Open", L"Enter", false, !e}, {icon::OpenNew, L"Open in new tab", KeysOf(cOpenTab), false, !e}, {icon::OpenNew, L"Open in other pane", KeysOf(cOpenOther), false, !e}, {0, {}, {}, true},
+                            {icon::Copy, L"Copy path", KeysOf(cCopyPath)}, {icon::Star, L"Bookmark this page", KeysOf(cBookmark)}, {icon::Refresh, L"Refresh", KeysOf(cRefresh)}, {icon::Lock, L"Sign in to this server\u2026", {}, false, top}};
         static const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, cNone, cCopyPath, cBookmark, cRefresh, cSignIn};
         int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
         if (pick >= 0) { Exec(ui, cmds[pick]); return; }
@@ -3364,48 +3528,51 @@ static void Popups(Ui& ui) {
             used[n] = cmds[i];
             if (!cmds[i]) { items[n++] = {0, {}, {}, true}; continue; }
             bool off = (!e && cmds[i] != cUnpack && cmds[i] != cCopyPath) || ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !(e && Enterable(*t.list, *e, true)));
-            items[n++] = {c.icon, cmds[i] == cUnpack ? L"Unpack the whole archive next to it" : c.name, c.keys ? Str{c.keys} : Str{}, false, off};
+            items[n++] = {c.icon, cmds[i] == cUnpack ? L"Unpack the whole archive next to it" : c.name, KeysOf(c), false, off};
         }
         int pick = ui.Menu(kContext, items, n);
         if (pick >= 0) { Exec(ui, used[pick]); return; }
     } else if (ui.IsOpen(kContext)) {
         Entry* e = At(t, t.cursor);
         bool dir = e && e->dir, arc = e && !dir && IsArchive(t.list->Name(*e), true);
-        const Cmd cmds[] = {cOpen, cOpenTab, cOpenOther, arc ? cUnpack : cEdit, cPack, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
-                                   cNewFolder, cNewFile, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone, cWinMenu};
-        MenuItem items[ARRAYSIZE(cmds)];
-        for (int i = 0; i < (int)ARRAYSIZE(cmds); i++) {
-            const CmdInfo& c = *FindCmd(cmds[i]);
+        static Arr<int> cmds;
+        static Arr<MenuItem> items;
+        cmds.Clear();
+        const Cmd usual[] = {cOpen, cOpenTab, cOpenOther, arc ? cUnpack : cEdit, cPack, cNone, Across(false), Across(true), cCopy, cCut, cPaste, cNone, cRename, cDelete,
+                      cNewFolder, cNewFile, cNone, cCopyPath, cExplorer, cTerminal, cProperties, cNone};
+        for (Cmd c : usual) cmds.Push(c);
+        for (int i = 0; i < g_own.n; i++) if (g_own[i]->menu) cmds.Push(kOwn + i);
+        if (cmds[cmds.n - 1]) cmds.Push(cNone);
+        cmds.Push(cWinMenu);
+        items.n = 0;
+        items.Grow(cmds.n);
+        for (int i = 0; i < cmds.n; i++) {
+            if (cmds[i] >= kOwn) {
+                const OwnCmd& o = *g_own[cmds[i] - kOwn];
+                items[i] = {icon::Terminal, o.name, o.keys.text, false, !e && HasMark(o.line, true)};
+                continue;
+            }
+            const CmdInfo& c = *FindCmd((Cmd)cmds[i]);
             if (!cmds[i]) { items[i] = {0, {}, {}, true}; continue; }
             bool off = (!e && cmds[i] != cPaste && cmds[i] != cNewFolder && cmds[i] != cNewFile && cmds[i] != cTerminal && cmds[i] != cExplorer && cmds[i] != cProperties && cmds[i] != cCopyPath) ||
                        ((cmds[i] == cOpenTab || cmds[i] == cOpenOther) && !dir && !arc) || (cmds[i] == cEdit && dir);
-            items[i] = {c.icon, c.name, c.keys ? Str{c.keys} : Str{}, false, off};
+            items[i] = {c.icon, c.name, KeysOf(c), false, off};
         }
-        int pick = ui.Menu(kContext, items, ARRAYSIZE(items));
-        if (pick >= 0) { Exec(ui, cmds[pick]); return; }
+        int pick = ui.Menu(kContext, items.data, items.n);
+        if (pick >= 0) { Do(ui, cmds[pick]); return; }
     }
 
     if (ui.IsOpen(kCmdPalette)) {
-        struct Hit { int score, at; u64 marks; };
-        Hit hits[ARRAYSIZE(kCmds)];
-        PaletteItem items[ARRAYSIZE(kCmds)];
-        int n = 0;
-        for (int i = 0; i < (int)ARRAYSIZE(kCmds); i++) {
-            if (!kCmds[i].name || kCmds[i].id == cPalette || !Allowed(kCmds[i], t)) continue;
-            if (Cmd c = kCmds[i].id; c >= cCopyRight && c <= cMoveLeft && c != Across(false) && c != Across(true)) continue;
-            u64 m;
-            int s = FuzzyMatch(kCmds[i].name, g_pal.query.View(), &m);
-            if (s >= 0) hits[n++] = {s, i, m};
+        for (int i = 0; i < g_own.n; i++) if (OwnFits(*g_own[i])) Offer(kOwn + i, icon::Terminal, g_own[i]->name, g_own[i]->line, g_own[i]->keys.text);
+        for (const CmdInfo& c : kCmds) {
+            if (c.id == cPalette || !Allowed(c, t)) continue;
+            if (c.id >= cCopyRight && c.id <= cMoveLeft && c.id != Across(false) && c.id != Across(true)) continue;
+            Offer(c.id, c.icon, c.name, {}, KeysOf(c));
         }
-        Sort(hits, n, [](const Hit& a, const Hit& b) { return a.score != b.score ? a.score > b.score : a.at < b.at; });
-        for (int i = 0; i < n; i++) {
-            const CmdInfo& c = kCmds[hits[i].at];
-            items[i] = {c.icon, 0, c.name, {}, c.keys ? Str{c.keys} : Str{}, hits[i].marks};
-        }
-        int pick = ui.Palette(kCmdPalette, g_pal, L"Run a command", items, n);
-        if (pick >= 0) { Exec(ui, kCmds[hits[pick].at].id); return; }
+        if (int who = Choose(ui, kCmdPalette, L"Run a command")) { Do(ui, who); return; }
     }
 
+    Customizing(ui);
     if (ui.IsOpen(kMenuExts)) {
         struct Hit { int score, at; u64 marks; };
         static Arr<Hit> hits;
@@ -3834,7 +4001,7 @@ static void PaneView(Ui& ui, Rect r, Pane* p) {
     ui.Fill({bar.x0, bar.y1 - 1, bar.x1, bar.y1}, th.border);
     if (Caption(ui, bar)) bar.CutRight(16);
     if (!g_side && r.x0 == 0 && bar.y0 == 0) {
-        if (ui.IconButton(bar.CutLeft(34).Center(28, 26), icon::Sidebar, L"Show sidebar (Ctrl+B)", true, 13)) Exec(ui, cSidebar);
+        if (ui.IconButton(bar.CutLeft(34).Center(28, 26), icon::Sidebar, Say(L"Show sidebar (Ctrl+B)"), true, 13)) Exec(ui, cSidebar);
     }
     Arr<TabItem> items;
     for (Tab* t : p->tabs) {
@@ -4174,16 +4341,21 @@ static void ShortcutBar(Ui& ui, Rect r) {
     ui.Fill(r, th.window);
     ui.Fill({r.x0, r.y0, r.x1, r.y0 + 1}, th.border);
     bool right = Across(false) != cCopyLeft;
-    const struct { Cmd c; const wchar_t *key, *label; } keys[] = {
+    struct { Cmd c; Str key, label; } keys[] = {
         {cPalette, L"F1", L"Commands"}, {Across(false), right ? L"Ctrl \u2192" : L"Ctrl \u2190", L"Copy"}, {Across(true), right ? L"Ctrl Shift \u2192" : L"Ctrl Shift \u2190", L"Move"},
         {cOtherPane, L"Tab", L"Other pane"}, {cDelete, L"Del", L"Delete"}, {cRename, L"F2", L"Rename"}, {cRefresh, L"F5", L"Refresh"},
         {cNewFolder, L"Ctrl Shift N", L"New folder"}, {cContext, L"F10", L"Menu"}};
     constexpr int kKeys = (int)ARRAYSIZE(keys);
+    wchar_t own[kKeys][48];
+    for (int i = 0; i < kKeys; i++) if (g_keys[keys[i].c]) {
+        Str k = keys[i].key = Fmt(own[i], L"%.*s", (int)FirstKey(keys[i].c).size(), FirstKey(keys[i].c).data());
+        for (size_t c = 0; c + 1 < k.size(); c++) if (own[i][c] == '+') own[i][c] = ' ';
+    }
     TextStyle ts{Font::Text, 12}, ks{Font::Semibold, 11};
     float cap[kKeys], w[kKeys], sum = 0;
     int n = 0;
     for (; n < kKeys; n++) {
-        cap[n] = Max(27.0f, ui.TextWidth(keys[n].key, ks) + 12);
+        cap[n] = keys[n].key.empty() ? 0 : Max(27.0f, ui.TextWidth(keys[n].key, ks) + 12);
         w[n] = cap[n] + 6 + ui.TextWidth(keys[n].label, ts) + 12;
         if (sum + w[n] > r.W()) break;
         sum += w[n];
@@ -4197,7 +4369,7 @@ static void ShortcutBar(Ui& ui, Rect r) {
         bool off = !Allowed(*FindCmd(keys[i].c), Cur()) || (keys[i].c == cOtherPane && g_panes.n < 2);
         Rect in = c.Center(w[i] - 12, c.H());
         Rect k = in.CutLeft(cap[i]).Center(cap[i], 17);
-        ui.Fill(k, th.press, 3);
+        if (cap[i]) ui.Fill(k, th.press, 3);
         ui.Text(k, keys[i].key, ks, off ? th.faint : th.accent, Align::Center);
         in.CutLeft(6);
         ui.Text({in.x0, in.y0, in.x1 + 4, in.y1}, keys[i].label, ts, off ? th.faint : s.hot ? th.text : th.muted);
@@ -4332,11 +4504,6 @@ static Arr<wchar_t> g_session;      // as text; what will be restored, or was sa
 static bool g_keep_session;         // started for particular folders: leave the saved layout alone
 static WindowPlace g_place;         // as it was saved
 
-template <class... A> static void Put(Arr<wchar_t>& out, const wchar_t* f, A... args) {
-    wchar_t b[kMaxPath + 64];
-    Str s = Fmt(b, f, args...);
-    memcpy(out.Grow((int)s.size()), s.data(), s.size() * sizeof(wchar_t));
-}
 static void PutPanes(Arr<wchar_t>& out) {
     if (g_panes.n > 1) Put(out, L"s 0 %d\n", (int)(g_split * 1000));
     for (Pane* p : g_panes) {
@@ -4461,6 +4628,7 @@ static Read ReadSettings(int tries, bool layout_only = false) {
         g_bookmarks.Clear();
         g_skip.Clear();
         g_views.Clear();
+        ClearCustom();
     }
     while (fgetws(line, ARRAYSIZE(line), f)) {
         size_t n = wcslen(line);
@@ -4481,6 +4649,7 @@ static Read ReadSettings(int tries, bool layout_only = false) {
             break;
         case 'x': g_skip.Push(_wcsdup(line + 2)); break;
         case 'b': g_bookmarks.Push(_wcsdup(line + 2)); break;
+        case 'k': case 'o': ReadCustom(line); break;
         case 'n': case 'v': {
             FolderView x{};
             x.zoom = Clamp((int)wcstol(end, &end, 10), 0, kMaxZoom);
@@ -4514,6 +4683,7 @@ static void PutSettings(Arr<wchar_t>& o) {
     Put(o, L"t %d\nz %d\nw %d\ni %d\nc %d %d %d\nf %d\n", g_theme, g_scale, (int)g_side_w, (int)g_info_w, (int)g_col_w[1], (int)g_col_w[2], (int)g_col_w[3], shown | closed << 5);
     for (wchar_t* b : g_bookmarks) Put(o, L"b %s\n", b);
     for (wchar_t* x : g_skip) Put(o, L"x %s\n", x);
+    PutCustom(o);
     Put(o, L"n %d %d %d\n", g_normal.zoom, g_normal.sort, (int)g_normal.asc | g_normal.grouped << 1);
     for (FolderView& v : g_views) Put(o, L"v %d %d %d %s\n", v.zoom, v.sort, (int)v.asc | v.grouped << 1 | v.below << 2, v.path);
 }
@@ -4610,7 +4780,8 @@ static void SaveSettings(int tries) {
 }
 
 // ------------------------------------------------- folders from other programs
-// Windows starts "dirk --open folder". If a window is open already, that one gets the folder, as a tab.
+// Windows starts "dirk --open folder". If a window is open already, that one gets the folder, as a tab. Without a folder, as from
+// Win+E, there is always a new window.
 static Arr<wchar_t> g_handed;       // paths, each with its null; an empty one only asks for the window
 static u32 WindowId() {             // the same for all that use the same settings
     wchar_t p[MAX_PATH];
@@ -4660,7 +4831,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     static const wchar_t* start[2];
     static Kind kind = Kind::Files;
     static bool window;                 // one more, with the tab that StartTab has
-    bool plain = false, open = false, at_mouse = false;
+    bool plain = false, open = false, at_mouse = false, win_e = false;
     const wchar_t* folder = nullptr;
     int argc = 0, paths = 0, theme = -1;
     LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
@@ -4673,18 +4844,22 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
         else if (!wcscmp(argv[i], L"--settings") && more) wcsncpy_s(g_settings, argv[++i], _TRUNCATE);
         else if (!wcscmp(argv[i], L"--window")) window = true;
         else if (!wcscmp(argv[i], L"--at-mouse")) at_mouse = true;
+        else if (!wcscmp(argv[i], L"--win-e")) win_e = true;
         else if (!wcscmp(argv[i], L"--open")) { open = true; if (more && argv[i + 1][0] != '-') folder = argv[++i]; }
         else if (!wcscmp(argv[i], L"--theme") && more) theme = Clamp(_wtoi(argv[++i]), 0, (int)ThemeMode::Count - 1);
         else if (argv[i][0] != '-' && paths < 2) start[paths++] = argv[i];
     }
     static HANDLE starting;             // several folders opened at once: the first makes the window, and the others wait for it
     u32 id = plain ? 0 : WindowId();
+    WinEFor(id, g_settings);
+    if (win_e) return WaitForWinE();
     if (open) {
         wchar_t p[kMaxPath] = L"", name[40];
         if (folder && !HandedPath(folder, p)) p[0] = 0;
         if (id && (starting = CreateMutexW(nullptr, FALSE, Fmt(name, L"dirk-%08x", id).data()))) WaitForSingleObject(starting, 5000);
-        if (HandOver(id, p)) return 0;
-        AddHanded(p);                   // to ourselves, for the first frame
+        if (!folder) window = OpenWindows(id) > 0;     // the first one has the layout of the last time
+        else if (HandOver(id, p)) return 0;
+        else AddHanded(p);              // to ourselves, for the first frame
         paths = 0;
     }
     Warm();
@@ -4707,7 +4882,12 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app.on_handed = OnHanded;
     app.on_tab = OnTab;
     app.place = g_place;
-    if (window) { app.place.x += 32; app.place.y += 32; app.place.max = false; }        // next to the one it came from
+    if (window) {                       // next to the one it came from, and not right on top of another
+        int by = 32 * ((Max(OpenWindows(id), 1) - 1) % 8 + 1);
+        app.place.x += by;
+        app.place.y += by;
+        app.place.max = false;
+    }
     float zoom = g_scale / 100.0f;
     if (at_mouse) app.at_mouse = {((g_side ? g_side_w : 0) + 70) * zoom, ux::Title / 2 * zoom};       // on its tab
     app.on_told = [](Ui&) { g_reread = true; };
@@ -4715,6 +4895,7 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app.on_render = [](Ui&, u32 format) { ClipboardRender(format, [](Arr<wchar_t>& paths) { return Fetch(*g_ui, paths); }); };
     app.on_activate = [](Ui& ui) {
         ReadDrives(false);
+        g_win_e = HasWinE();
         g_reread = true;
         for (Pane* p : g_panes) for (Tab* t : p->tabs) if (t->kind == Kind::Files && IsLoose(t->path)) t->changed_at = ui.time - 1;     // these are not watched
         if (g_panes.n) WatchFolders(true);      // git only reports what happens at the top of its own folder
@@ -4722,14 +4903,15 @@ int WINAPI wWinMain(HINSTANCE, HINSTANCE, PWSTR, int) {
     app.on_start = [](Ui& ui) {
         g_ui = &ui;
         ReadDrives(true);
-        if (g_settings_on) RepairStandard();
+        if (g_settings_on) { RepairStandard(); RepairWinE(); }
+        g_win_e = HasWinE();
         g_standard = IsStandard();
         TrySubmitThreadpoolCallback([](PTP_CALLBACK_INSTANCE, void*) { CleanTemp(false); }, nullptr, nullptr);
         ui.SetTheme((ThemeMode)g_theme);
         ui.SetZoom(g_scale / 100.0f);
         g_focus = NewPane();
         if (kind != Kind::Files) NewTab(ui, g_focus, kind, nullptr);
-        else if (window && AddTab(ui, g_focus, StartTab())) {}
+        else if (window) { if (!AddTab(ui, g_focus, StartTab())) NewTab(ui, g_focus, Kind::Files, start[0]); }
         else if (g_session.n && !g_keep_session) {
             wchar_t* text = _wcsdup(g_session.data);
             MakePanes(ui, text);
