@@ -2,7 +2,7 @@
 
 The text under a version becomes the text of its release on GitHub.
 
-## Next
+## 0.5.0
 
 - Commands of your own: give one a name and what it runs, such as `code {folder}`, and it is in the command list, on the keys you want and,
   if you like, in the item menu. It can be given the folder, the file, all marked files or the folder in the other pane, and run without a
